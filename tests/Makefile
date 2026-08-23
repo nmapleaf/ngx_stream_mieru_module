@@ -18,6 +18,10 @@ run: $(TESTS)
 	done; \
 	exit $$fail
 
+# test_replay_security 用 #include 方式编译 mieru_replay.c（内部可见性 +
+# malloc 故障注入宏），不能再链接 CORE_SRCS 中的 mieru_replay.c。
+bin/test_replay_security: override CORE_SRCS := $(filter-out ../src/mieru_replay.c,$(CORE_SRCS))
+
 bin/test_%: test_%.c $(CORE_SRCS) | bin
 	$(CC) $(CFLAGS) $(SODIUM_CFLAGS) -o $@ $< $(CORE_SRCS) $(SODIUM_LIBS)
 

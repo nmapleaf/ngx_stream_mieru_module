@@ -9,7 +9,8 @@
  * Go IsDuplicate 语义（本实现逐条对齐）：
  *   0. capacity == 0 → 缓存禁用，永不判重；
  *   1. now > expire_time + expire_interval（严格大于）
- *      → current/previous 整体清空，expire_time = now + expire_interval；
+ *      → current/previous 整体清空（释放回最小表，见下），
+ *        expire_time = now + expire_interval；
  *   2. current 条目数 >= capacity 或 now > expire_time（严格大于）
  *      → 轮换：previous = current，current 清空，
  *        expire_time = now + expire_interval；
@@ -17,8 +18,12 @@
  *      命中也算重复（key 同时被"提升"进 current，与 Go 一致）。
  * 清理是访问时惰性触发（对齐 Go：无后台定时器）。
  *
- * 时间由调用方以 now（unix 秒）注入，便于测试；首次 is_dup 的 now
- * 用于初始化 expire_time（对齐 Go NewCache 内的 time.Now()）。 */
+ * 时钟约定：expire_time 在构造时用 initial_now 设定
+ * （对齐 Go NewCache 内的 time.Now().Add(expireInterval)）。
+ * 传给 is_dup 的 now 必须与 initial_now 来自同一单调时钟域，
+ * 且单调非递减（nginx 接线用 ngx_current_msec，天然满足）；
+ * 注入墙钟（受 NTP 前跳影响）会使双过期提前触发、清空两张表，
+ * 刚刚记录过的 key 会被再次接受——调用方必须避免。 */
 #ifndef MIERU_REPLAY_H
 #define MIERU_REPLAY_H
 
@@ -32,16 +37,24 @@
 typedef struct mieru_replay_cache mieru_replay_cache_t; /* 不透明 */
 
 /* 创建缓存。capacity = 单 map 最大条目数（达到即轮换）；
- * expire_interval_sec = 轮换/清理周期秒数。
+ * expire_interval_sec = 轮换/清理周期秒数；
+ * initial_now = 构造时刻（秒），expire_time = initial_now +
+ * expire_interval_sec（对齐 Go NewCache）。
  * 返回 NULL：OOM，或 expire_interval_sec == 0（对齐 Go 的 panic，
  * 不静默接受非法参数）。capacity == 0 合法，返回禁用态缓存。 */
 mieru_replay_cache_t *mieru_replay_new(size_t capacity,
-                                       uint64_t expire_interval_sec);
+                                       uint64_t expire_interval_sec,
+                                       uint64_t initial_now);
 void mieru_replay_free(mieru_replay_cache_t *rc); /* NULL 安全 */
 
 /* 判重并记录。key = encryptedMeta 前 16 字节（不透明定长串）。
+ * now 必须来自与 initial_now 相同的单调时钟域且非递减（见文件头）。
  * 返回 1 = 重复（拒绝）；0 = 新条目（已记录进 current）。
- * 内部扩容 OOM 时返回 1（fail-closed：防重放功能宁可误拒不可放行）。
+ * 以下内部失败一律返回 1（fail-closed：防重放宁可误拒不可放行）：
+ *   - 扩容 OOM 或探测次数越限：进入粘性降级态，本轮换窗口内
+ *     不再逐请求重试大额分配，新 key 全部按重复拒绝；
+ *     窗口轮换/双过期后降级态解除（新表新机会）。
+ *   - 双过期重建最小表 OOM：同样进入粘性降级态。
  * rc == NULL 或 capacity == 0（禁用）时恒返回 0，对齐 Go。 */
 int mieru_replay_is_dup(mieru_replay_cache_t *rc, const uint8_t key[16],
                         uint64_t now);
