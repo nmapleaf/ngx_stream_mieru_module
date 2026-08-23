@@ -1,6 +1,6 @@
-/* Security/regression tests for src/mieru_replay.c（修复轮 1）。
+/* Security/regression tests for src/mieru_replay.c（修复轮 1 + 2）。
  * 通过 #include 实现文件获得内部可见性，并用宏替换 malloc/calloc/free
- * 做 fault-injection。main() returns non-zero on failure.
+ * 与 open/read 做 fault-injection。main() returns non-zero on failure.
  *
  * 覆盖：
  *   A. new() 分配故障注入：部分失败返回 NULL 且不 double-free/泄漏
@@ -14,15 +14,26 @@
  *      窗口轮换后自动恢复。
  *   E. 双过期：释放峰值内存并重建最小表（攻击者无法钉住内存）；
  *      重建 OOM → 粘性降级；下个轮换窗口尝试一次重建并恢复。
- *   F. 每缓存种子来自 /dev/urandom 且互不相同。 */
+ *   F. seed=0 时种子来自 /dev/urandom，两个缓存互不相同。
+ *   G. 渐进式 rehash 中途正确性（修复轮 2 Critical 回归）：10 万条
+ *      key 触发多次扩容，迁移按 256 槽/次分摊到每次 is_dup；每批
+ *      推进后断言全部已插条目可查重（无漏查）、未插入 key 不误报
+ *      （不重），且单批迁移槽数有硬上限。
+ *   H. 种子 fail-closed（修复轮 2）：seed=0 且 urandom open/read
+ *      失败 → new 返回 NULL；显式非 0 种子不触碰 urandom；禁用态
+ *      缓存不触碰 urandom。 */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
 
-/* --- 分配包装器：先于宏定义，故内部调用的是真实 libc 函数 --- */
+/* --- 故障注入包装器：先于宏定义，故内部调用的是真实 libc 函数 --- */
 static long ft_alloc_seq;     /* 已发生的分配调用序号 */
 static long ft_fail_at = -1;  /* 第 N 次（0 起）分配失败；-1 不失败 */
 static int  ft_fail_all = 0;  /* 置 1 后一切分配失败 */
+static int  ft_open_fail = 0; /* 置 1 后 open 失败 */
+static int  ft_read_fail = 0; /* 置 1 后 read 失败 */
 
 static void *ft_malloc(size_t sz) {
     if (ft_fail_all || (ft_fail_at >= 0 && ft_alloc_seq >= ft_fail_at)) {
@@ -46,15 +57,33 @@ static void ft_free(void *p) {
     free(p);
 }
 
+static int ft_open(const char *path, int flags) {
+    if (ft_open_fail) {
+        return -1;
+    }
+    return open(path, flags);
+}
+
+static ssize_t ft_read(int fd, void *buf, size_t n) {
+    if (ft_read_fail) {
+        return -1;
+    }
+    return read(fd, buf, n);
+}
+
 #define malloc(sz)   ft_malloc(sz)
 #define calloc(n, s) ft_calloc(n, s)
 #define free(p)      ft_free(p)
+#define open(p, f)   ft_open(p, f)
+#define read(f, b, n) ft_read(f, b, n)
 
 #include "../src/mieru_replay.c"
 
 #undef malloc
 #undef calloc
 #undef free
+#undef open
+#undef read
 
 static int failures = 0;
 
@@ -86,11 +115,11 @@ static uint64_t find_colliding_key(const replay_map_t *m, uint64_t home10,
     for (;; i++) {
         uint64_t h;
         candidate_key(i, out);
-        h = hash_home(m, out);
+        h = hash_home(m->seed, out);
         if ((h & 1023) != home10) {
             continue;
         }
-        if (need_step && (hash_step(m, out) & 511) != step9) {
+        if (need_step && (hash_step(m->seed, out) & 511) != step9) {
             continue;
         }
         return i;
@@ -107,7 +136,7 @@ static void test_fault_injection_new(void) {
     /* 先跑一次成功路径，统计分配次数（rc + 两表 used/keys = 5）。 */
     ft_alloc_seq = 0;
     ft_fail_at = -1;
-    rc = mieru_replay_new(64, 360, 1000);
+    rc = mieru_replay_new(64, 360, 1000, UINT64_C(0xa110c8eed0000001));
     check_true("A: baseline new succeeds", rc != NULL);
     n_alloc = ft_alloc_seq;
     check_true("A: baseline alloc count sane", n_alloc == 5);
@@ -120,7 +149,7 @@ static void test_fault_injection_new(void) {
     for (k = 0; k < n_alloc; k++) {
         ft_alloc_seq = 0;
         ft_fail_at = k;
-        rc = mieru_replay_new(64, 360, 1000);
+        rc = mieru_replay_new(64, 360, 1000, UINT64_C(0xa110c8eed0000001));
         if (rc != NULL) {
             printf("FAIL A: fail_at=%ld expected NULL\n", k);
             failures++;
@@ -145,9 +174,9 @@ static void test_probe_cap_adversarial(void) {
 
     /* 第一个 key 决定链的 home 与 step。 */
     next = find_colliding_key(&m, 7, 0, 0, next, key);
-    home10 = hash_home(&m, key) & 1023;
-    step9 = hash_step(&m, key) & 511;
-    check_true("B: crafted home matches", (hash_home(&m, key) & 1023) == 7);
+    home10 = hash_home(m.seed, key) & 1023;
+    step9 = hash_step(m.seed, key) & 511;
+    check_true("B: crafted home matches", (hash_home(m.seed, key) & 1023) == 7);
     (void)home10;
 
     /* 前 REPLAY_MAX_PROBES 个 key：同一探测序列，第 i 个插入恰好
@@ -235,7 +264,7 @@ static void test_grow_oom_sticky(void) {
     int n;
 
     ft_fail_all = 0;
-    rc = mieru_replay_new(64, 360, 1000);
+    rc = mieru_replay_new(64, 360, 1000, UINT64_C(0xd000000000000001));
     check_true("D: new", rc != NULL);
     for (i = 0; i < 40; i++) {
         candidate_key(5000000 + i, keys[i]);
@@ -275,7 +304,7 @@ static void test_double_expire_release(void) {
     uint8_t key[16];
     int i;
 
-    rc = mieru_replay_new(100000, 360, 1000);
+    rc = mieru_replay_new(100000, 360, 1000, UINT64_C(0xe000000000000001));
     check_true("E: new", rc != NULL);
     for (i = 0; i < 5000; i++) {
         candidate_key((uint64_t)(9000000 + i), key);
@@ -286,6 +315,7 @@ static void test_double_expire_release(void) {
     }
     printf("ok   E: 5000 inserts\n");
     check_true("E: grew to 16384 slots", rc->current.nslots == 16384);
+    check_true("E: rehash settled", rc->current.rehashing == 0);
 
     /* 静默超过两个 interval → 双过期：释放峰值内存，重建最小表。 */
     candidate_key(9000000, key);
@@ -297,7 +327,7 @@ static void test_double_expire_release(void) {
     mieru_replay_free(rc);
 
     /* OOM 变体：重建失败 → 双表清零 + 粘性降级；同窗口不重试。 */
-    rc = mieru_replay_new(100000, 360, 1000);
+    rc = mieru_replay_new(100000, 360, 1000, UINT64_C(0xe000000000000002));
     for (i = 0; i < 100; i++) {
         candidate_key((uint64_t)(9500000 + i), key);
         (void)mieru_replay_is_dup(rc, key, 1000);
@@ -322,15 +352,155 @@ static void test_double_expire_release(void) {
     mieru_replay_free(rc);
 }
 
-/* F：种子来自 /dev/urandom，两个缓存互不相同。 */
+/* F：seed=0 时种子来自 /dev/urandom，两个缓存互不相同。 */
 static void test_seed_randomness(void) {
-    mieru_replay_cache_t *a = mieru_replay_new(64, 360, 1000);
-    mieru_replay_cache_t *b = mieru_replay_new(64, 360, 1000);
+    mieru_replay_cache_t *a = mieru_replay_new(64, 360, 1000, 0);
+    mieru_replay_cache_t *b = mieru_replay_new(64, 360, 1000, 0);
     check_true("F: two caches", a != NULL && b != NULL);
+    check_true("F: seeds nonzero",
+               a->current.seed != 0 && b->current.seed != 0);
     check_true("F: distinct per-cache seeds",
                a->current.seed != b->current.seed);
     mieru_replay_free(a);
     mieru_replay_free(b);
+}
+
+/* G：渐进式 rehash 中途正确性（修复轮 2 Critical 回归）。
+ * 100000 条 key 触发 64→…→262144 共 11 次扩容；每次扩容的迁移
+ * 按 REPLAY_MIGRATE_BATCH 槽/次分摊到后续 is_dup 调用。
+ * 每个迁移批次推进后断言：
+ *   1. 全部已插条目可查重（先新后旧，无漏查）；
+ *   2. 未插入的 key 不误报（不重）；
+ *   3. 单次调用迁移槽数 <= REPLAY_MIGRATE_BATCH（工作量有界）。 */
+#define G_N 100000
+#define G_KEY_BASE 20000000ULL
+static uint8_t g_keys[G_N][REPLAY_KEY_LEN];
+
+static void test_progressive_rehash(void) {
+    mieru_replay_cache_t *rc;
+    int i, j;
+    long batches = 0;
+    int ok_scan = 1;
+    int ok_bound = 1;
+    int ok_fresh = 1;
+    int saw_growth = 0;
+
+    rc = mieru_replay_new(G_N * 2, 360, 1000, UINT64_C(0x60cc011dbabe0001));
+    check_true("G: new", rc != NULL);
+    if (rc == NULL) {
+        return;
+    }
+    for (i = 0; i < G_N; i++) {
+        candidate_key(G_KEY_BASE + (uint64_t)i, g_keys[i]);
+    }
+    for (i = 0; i < G_N; i++) {
+        size_t idx_before = rc->current.migrate_idx;
+        int was_rehashing = rc->current.rehashing;
+        if (mieru_replay_is_dup(rc, g_keys[i], 1000) != 0) {
+            printf("FAIL G: insert #%d false positive\n", i);
+            ok_scan = 0;
+            break;
+        }
+        if (rc->current.rehashing && !was_rehashing) {
+            saw_growth = 1; /* 本次调用触发了扩容（插入路径启动迁移） */
+        }
+        if (was_rehashing) {
+            /* 本次调用推进了一个迁移批次。 */
+            uint8_t fresh[REPLAY_KEY_LEN];
+            batches++;
+            if (rc->current.rehashing &&
+                rc->current.migrate_idx >
+                    idx_before + REPLAY_MIGRATE_BATCH) {
+                printf("FAIL G: batch migrated %zu slots > cap\n",
+                       rc->current.migrate_idx - idx_before);
+                ok_bound = 0;
+                break;
+            }
+            /* 全部已插条目必须可查重（跨新旧两表，无漏查）。 */
+            for (j = 0; j <= i; j++) {
+                if (!map_contains(&rc->current, g_keys[j])) {
+                    printf("FAIL G: key #%d lost mid-rehash (batch %ld)\n",
+                           j, batches);
+                    ok_scan = 0;
+                    break;
+                }
+            }
+            if (!ok_scan) {
+                break;
+            }
+            /* 未插入的 key 不得误报（不重）。 */
+            candidate_key(G_KEY_BASE + G_N + (uint64_t)batches, fresh);
+            if (map_contains(&rc->current, fresh)) {
+                printf("FAIL G: fresh key false positive (batch %ld)\n",
+                       batches);
+                ok_fresh = 0;
+                break;
+            }
+        }
+    }
+    check_true("G: 100k inserts, no false positive", ok_scan);
+    check_true("G: growth observed", saw_growth);
+    check_true("G: batch size bounded", ok_bound);
+    check_true("G: fresh keys not misreported", ok_fresh);
+    /* 最大一次扩容（131072 槽） alone 需 512 批，累计应更多。 */
+    check_true("G: migration amortized in batches", batches >= 512);
+    check_true("G: rehash settled after inserts", rc->current.rehashing == 0);
+
+    /* 迁移全部完成后：100k 条仍全部判重（is_dup 语义）。 */
+    if (ok_scan) {
+        int ok_final = 1;
+        for (i = 0; i < G_N; i++) {
+            if (mieru_replay_is_dup(rc, g_keys[i], 1000) != 1) {
+                printf("FAIL G: key #%d not dup after rehash\n", i);
+                ok_final = 0;
+                break;
+            }
+        }
+        check_true("G: all keys still dup after settle", ok_final);
+    }
+    printf("     G: batches=%ld final_nslots=%zu\n",
+           batches, rc->current.nslots);
+    mieru_replay_free(rc);
+}
+
+/* H：种子 fail-closed（修复轮 2）：seed=0 且 urandom 不可用 → NULL；
+ * 显式种子与禁用态缓存不触碰 urandom。 */
+static void test_seed_fail_closed(void) {
+    mieru_replay_cache_t *rc;
+
+    /* 显式非 0 种子：urandom 失败也不受影响（根本不调用 open）。 */
+    ft_open_fail = 1;
+    ft_read_fail = 1;
+    rc = mieru_replay_new(64, 360, 1000, UINT64_C(0xdeadbeefcafebabe));
+    check_true("H: explicit seed bypasses urandom", rc != NULL);
+    check_true("H: explicit seed used as-is",
+               rc != NULL &&
+                   rc->current.seed == UINT64_C(0xdeadbeefcafebabe));
+    mieru_replay_free(rc);
+
+    /* seed == 0 且 open 失败 → NULL（fail-closed，无弱回退）。 */
+    rc = mieru_replay_new(64, 360, 1000, 0);
+    check_true("H: seed=0 + open fail -> NULL", rc == NULL);
+    ft_open_fail = 0;
+
+    /* seed == 0 且 read 失败 → NULL。 */
+    rc = mieru_replay_new(64, 360, 1000, 0);
+    check_true("H: seed=0 + read fail -> NULL", rc == NULL);
+    ft_read_fail = 0;
+
+    /* seed == 0 且 urandom 正常 → 成功。 */
+    rc = mieru_replay_new(64, 360, 1000, 0);
+    check_true("H: seed=0 + urandom ok", rc != NULL);
+    mieru_replay_free(rc);
+
+    /* 禁用态缓存（capacity=0）不触碰 urandom。 */
+    ft_open_fail = 1;
+    ft_read_fail = 1;
+    rc = mieru_replay_new(0, 360, 1000, 0);
+    check_true("H: disabled cache ignores urandom", rc != NULL);
+    mieru_replay_free(rc);
+    ft_open_fail = 0;
+    ft_read_fail = 0;
 }
 
 int main(void) {
@@ -340,6 +510,8 @@ int main(void) {
     test_grow_oom_sticky();
     test_double_expire_release();
     test_seed_randomness();
+    test_progressive_rehash();
+    test_seed_fail_closed();
 
     if (failures) {
         printf("%d test(s) FAILED\n", failures);

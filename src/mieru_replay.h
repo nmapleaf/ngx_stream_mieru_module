@@ -40,11 +40,16 @@ typedef struct mieru_replay_cache mieru_replay_cache_t; /* 不透明 */
  * expire_interval_sec = 轮换/清理周期秒数；
  * initial_now = 构造时刻（秒），expire_time = initial_now +
  * expire_interval_sec（对齐 Go NewCache）。
- * 返回 NULL：OOM，或 expire_interval_sec == 0（对齐 Go 的 panic，
- * 不静默接受非法参数）。capacity == 0 合法，返回禁用态缓存。 */
+ * seed = 哈希种子（抗远端定向构造碰撞）：非 0 时直接使用（测试
+ * 可传固定值保证确定性）；为 0 时从 /dev/urandom 读取，读取失败
+ * 则构造失败返回 NULL——fail-closed，无时间/地址等可预测回退。
+ * 返回 NULL：OOM、expire_interval_sec == 0（对齐 Go 的 panic，
+ * 不静默接受非法参数），或 seed == 0 且 urandom 不可用。
+ * capacity == 0 合法，返回禁用态缓存（不触碰 urandom）。 */
 mieru_replay_cache_t *mieru_replay_new(size_t capacity,
                                        uint64_t expire_interval_sec,
-                                       uint64_t initial_now);
+                                       uint64_t initial_now,
+                                       uint64_t seed);
 void mieru_replay_free(mieru_replay_cache_t *rc); /* NULL 安全 */
 
 /* 判重并记录。key = encryptedMeta 前 16 字节（不透明定长串）。
@@ -55,6 +60,11 @@ void mieru_replay_free(mieru_replay_cache_t *rc); /* NULL 安全 */
  *     不再逐请求重试大额分配，新 key 全部按重复拒绝；
  *     窗口轮换/双过期后降级态解除（新表新机会）。
  *   - 双过期重建最小表 OOM：同样进入粘性降级态。
+ * 扩容采用渐进式 rehash：每次 is_dup 调用最多迁移 256 个旧槽，
+ * 单次调用工作量有界（256 x 64 次探测封顶），不会在事件循环内
+ * 一次性重哈希整表；迁移期间读路径先查新表后查旧表，插入只进
+ * 新表，语义不重不漏。轮换/双过期的整体丢弃不受渐进 rehash
+ * 影响（直接中止迁移）。
  * rc == NULL 或 capacity == 0（禁用）时恒返回 0，对齐 Go。 */
 int mieru_replay_is_dup(mieru_replay_cache_t *rc, const uint8_t key[16],
                         uint64_t now);
