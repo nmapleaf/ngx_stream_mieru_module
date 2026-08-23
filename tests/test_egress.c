@@ -264,6 +264,8 @@ static void test_rule_validation(void) {
     static const char *const empty_dom[] = {""};
     static const char *const ok_dom[] = {"example.com"};
     static const char *const undef_proxy[] = {"ghost"};
+    static const char *const multi_dom_dot[] = {"ok.example", ".bad"};
+    static const char *const multi_dom_null[] = {"ok.example", NULL};
 
     check_int("rule: proxy must be registered first",
               mieru_egress_add_rule(eg, ok_cidr, 1, NULL, 0,
@@ -300,6 +302,18 @@ static void test_rule_validation(void) {
               MIERU_EGRESS_ERR_INVALID);
     check_int("rule domain empty",
               mieru_egress_add_rule(eg, NULL, 0, empty_dom, 1,
+                                    MIERU_EGRESS_DIRECT, NULL, 0),
+              MIERU_EGRESS_ERR_INVALID);
+    /* 泄漏回归（修复轮 1）：多元素域名数组第 2 项非法（含首点或
+     * NULL）时，错误路径必须一并释放已 strdup 的第 1 项。旧代码在
+     * goto invalid 时 n_domains 仍为 0，rule_reset 漏放第 1 项，
+     * ASan/LSan 下应报泄漏。 */
+    check_int("rule multi-domain 2nd leading dot",
+              mieru_egress_add_rule(eg, NULL, 0, multi_dom_dot, 2,
+                                    MIERU_EGRESS_DIRECT, NULL, 0),
+              MIERU_EGRESS_ERR_INVALID);
+    check_int("rule multi-domain 2nd null",
+              mieru_egress_add_rule(eg, NULL, 0, multi_dom_null, 2,
                                     MIERU_EGRESS_DIRECT, NULL, 0),
               MIERU_EGRESS_ERR_INVALID);
     check_int("rule invalid action",

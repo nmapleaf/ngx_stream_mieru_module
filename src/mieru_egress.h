@@ -221,7 +221,8 @@ int mieru_egress_add_rule(mieru_egress_t *eg,
 
 /* 出口决策。语义见文件头注释。
  * rand32：PROXY 规则含多个候选代理时的选择随机源
- * （idx = rand32 % n_proxy_names，对齐 Go mrand.Intn 的均匀选取；
+ * （idx = rand32 % n_proxy_names，对齐 Go mrand.Intn 的选取语义；
+ * 取模存在模偏差，上界 ~n/2^32，n 很小可忽略，有意不做拒绝采样；
  * 调用方每次调用应传入新鲜随机数，nginx 接线用 ngx_random()；
  * 测试可传固定值保证确定性）。
  * out 恒被填充（out 为 NULL 除外，直接返回）。防御性回退对齐

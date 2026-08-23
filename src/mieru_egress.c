@@ -344,7 +344,8 @@ static const egress_proxy_t *find_proxy(const mieru_egress_t *eg,
 
 /* 解析 CIDR 文本。"*" 由调用方先行识别。对齐 net.ParseCIDR 的实用
  * 子集：恰好一个 '/'；地址部分 v4/v6 文本；前缀为纯十进制数字
- * （允许前导零，对齐 Go strconv.Atoi；不接受符号）且 <= 32/128。
+ * （允许前导零；不接受符号——Go strconv.Atoi 接受符号，此处为
+ * 更严格子集）且 <= 32/128。
  * 非规范形式（主机位非零，如 10.0.0.1/8）合法，匹配时按掩码比较
  * （对齐 IPNet.Contains 对掩码后网络号的比较语义）。 */
 static int parse_cidr(const char *s, egress_cidr_t *out) {
@@ -459,6 +460,10 @@ int mieru_egress_add_rule(mieru_egress_t *eg,
             rule_reset(&tmp);
             return MIERU_EGRESS_ERR_NOMEM;
         }
+        /* calloc 成功后立即登记 n_domains：校验失败走 goto invalid
+         * 时也由 rule_reset 释放已 strdup 的前缀；尾部未填充槽位
+         * 为 calloc 零值，free(NULL) 安全。 */
+        tmp.n_domains = n_domains;
         for (i = 0; i < n_domains; i++) {
             size_t dl;
             if (domains[i] == NULL) {
@@ -471,12 +476,10 @@ int mieru_egress_add_rule(mieru_egress_t *eg,
             }
             tmp.domains[i] = xstrdup(domains[i]);
             if (tmp.domains[i] == NULL) {
-                tmp.n_domains = i; /* 只释放已初始化的前缀 */
                 rule_reset(&tmp);
                 return MIERU_EGRESS_ERR_NOMEM;
             }
         }
-        tmp.n_domains = n_domains;
     }
 
     if (n_proxy_names > 0) {
@@ -669,7 +672,9 @@ void mieru_egress_decide(const mieru_egress_t *eg,
         }
         out->action = r->action;
         if (r->action == MIERU_EGRESS_PROXY) {
-            /* 对齐 Go mrand.Intn 均匀选取；add_rule 已保证
+            /* 对齐 Go mrand.Intn 的选取语义；rand32 % n 存在模偏差
+             * （上界 ~n/2^32），n 为代理个数（很小）时偏差可忽略，
+             * 有意接受之而不做拒绝采样。add_rule 已保证
              * n_proxy_names > 0 且名字均已注册，find_proxy 理论
              * 不可达 NULL（保留 fail-closed 路径）。 */
             size_t idx = (size_t)(rand32 % (uint32_t)r->n_proxy_names);
