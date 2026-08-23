@@ -579,8 +579,32 @@ static void test_stream_fifo_without_packet_mechanisms(void) {
     check_bytes("ungated stream output", out.payload,
                 (const uint8_t *)"reply", 5);
     check_long("stream output has no cumulative ACK state", out.unack_seq, 0);
-    check_long("stream output has no receive-window state", out.window_size,
-               0);
+    check_long("stream output advertises an empty receive queue",
+               out.window_size, 4096);
+    mieru_session_output_release(&out);
+
+    meta = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER, s.id, 999,
+                     UINT32_MAX, 0, 255, 4);
+    check_long("queue one unread stream chunk for window metadata",
+               mieru_session_handle_data(
+                   &s, &meta, (const uint8_t *)"held", 4, 10010),
+               MIERU_SESSION_OK);
+    check_long("queue output while one receive slot is occupied",
+               mieru_session_queue_upstream_data(
+                   &s, (const uint8_t *)"next", 4, 0, 10011),
+               MIERU_SESSION_OK);
+    memset(&got, 0, sizeof(got));
+    check_long("drain unread chunk after output is queued",
+               mieru_session_pop_data(&s, &got), MIERU_SESSION_OK);
+    mieru_session_data_release(&got);
+    memset(&out, 0, sizeof(out));
+    check_long("pop output with receive-window snapshot",
+               mieru_session_pop_output(&s, &out, 10012),
+               MIERU_SESSION_OK);
+    check_long("occupied stream queue still leaves unack at zero",
+               out.unack_seq, 0);
+    check_long("one occupied receive slot advertises window 4095",
+               out.window_size, 4095);
     mieru_session_output_release(&out);
 
     check_long("long tick has no idle timeout or heartbeat",
@@ -757,6 +781,75 @@ static void test_close_state_machine(void) {
     mieru_session_destroy(&s);
 }
 
+static void test_saturated_data_queue_close(void) {
+    static const uint8_t byte = 'x';
+    mieru_session_t s;
+    callback_log_t log;
+    mieru_session_meta_t close;
+    mieru_session_output_t out;
+    size_t i;
+    int fill_rc = MIERU_SESSION_OK;
+
+    check_long("saturated-close setup",
+               establish_session(&s, &log, 110, 35000), MIERU_SESSION_OK);
+    for (i = 0; i < MIERU_SESSION_QUEUE_CAPACITY - 1U; i++) {
+        fill_rc = mieru_session_queue_upstream_data(
+            &s, &byte, 1, 1, 35004 + i);
+        if (fill_rc != MIERU_SESSION_OK) {
+            break;
+        }
+    }
+    check_long("fill first 4095 data queue slots", fill_rc,
+               MIERU_SESSION_OK);
+    check_size("data queue reaches old control reservation boundary",
+               mieru_session_output_count(&s), 4095);
+    check_long("separate data queue accepts its final slot",
+               mieru_session_queue_upstream_data(
+                   &s, &byte, 1, 1,
+                   35004 + MIERU_SESSION_QUEUE_CAPACITY),
+               MIERU_SESSION_OK);
+    check_size("data queue is fully saturated",
+               mieru_session_output_count(&s), 4096);
+
+    close = session_meta(MIERU_PROTOCOL_CLOSE_SESSION_REQUEST, s.id, 1,
+                         MIERU_SESSION_STATUS_QUOTA_EXHAUSTED, 0);
+    check_long("remote close survives saturated data queue",
+               mieru_session_handle_close(&s, &close, 40000),
+               MIERU_SESSION_OK);
+    check_long("saturated remote close remains graceful", s.state,
+               MIERU_SESSION_CLOSING);
+    check_long("saturated close is not a session error", log.error_calls, 0);
+    check_long("saturated close notifies upstream once", log.close_calls, 1);
+    check_size("two control segments are independent of saturated data",
+               mieru_session_output_count(&s), 4098);
+
+    memset(&out, 0, sizeof(out));
+    check_long("control response bypasses saturated data",
+               mieru_session_pop_output(&s, &out, 40001),
+               MIERU_SESSION_OK);
+    check_long("saturated close response is first", out.protocol,
+               MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE);
+    check_long("saturated close response status is zero", out.status_code,
+               MIERU_SESSION_STATUS_OK);
+    check_long("response keeps saturated session closing", s.state,
+               MIERU_SESSION_CLOSING);
+    mieru_session_output_release(&out);
+
+    check_long("local close request is second control output",
+               mieru_session_pop_output(&s, &out, 40002),
+               MIERU_SESSION_OK);
+    check_long("saturated local request protocol", out.protocol,
+               MIERU_PROTOCOL_CLOSE_SESSION_REQUEST);
+    check_long("saturated local request keeps remote status", out.status_code,
+               MIERU_SESSION_STATUS_QUOTA_EXHAUSTED);
+    check_long("flushed saturated close reaches CLOSED", s.state,
+               MIERU_SESSION_CLOSED);
+    check_size("flushed close discards remaining saturated data",
+               mieru_session_output_count(&s), 0);
+    mieru_session_output_release(&out);
+    mieru_session_destroy(&s);
+}
+
 static void test_callback_reentry(void) {
     mieru_session_t s;
     callback_log_t log;
@@ -885,6 +978,7 @@ int main(void) {
     test_stream_fifo_without_packet_mechanisms();
     test_send_fragment_countdown_only();
     test_close_state_machine();
+    test_saturated_data_queue_close();
     test_callback_reentry();
     test_invalid_initialization();
 

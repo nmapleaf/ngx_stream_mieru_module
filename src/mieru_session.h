@@ -74,9 +74,10 @@ typedef struct {
 typedef struct mieru_session_output_queue mieru_session_output_queue_t;
 typedef struct mieru_session_data_queue mieru_session_data_queue_t;
 
-/* One plaintext segment for the mux to serialize and encrypt.  unack_seq and
- * window_size are always zero for this stream-only state machine; the fields
- * remain in the transfer object because data metadata has those wire slots. */
+/* One plaintext segment for the mux to serialize and encrypt.  Stream data
+ * keeps unack_seq at zero, as Go's nextRecv is not advanced on this path, and
+ * snapshots window_size as 4096 minus the occupied receive FIFO slots when the
+ * segment is queued.  Control segments leave both fields at zero. */
 typedef struct {
     uint8_t protocol;
     uint32_t session_id;
@@ -101,6 +102,9 @@ struct mieru_session {
     mieru_session_state_t state;
     uint32_t send_next_seq;
 
+    /* Control and data use independent FIFO capacities.  Consumers always
+     * drain control_outgoing first, so data cannot crowd out close traffic. */
+    mieru_session_output_queue_t *control_outgoing;
     mieru_session_output_queue_t *outgoing;
     mieru_session_data_queue_t *delivered;
 
@@ -127,9 +131,10 @@ struct mieru_session {
     int upstream_close_notified;
 };
 
-/* id 0 is reserved by the protocol.  On success the state is OPENING and both
- * FIFO queues are initialized.  initial_now_ms is accepted for a uniform event
- * API; stream sessions have no creation-time idle deadline. */
+/* id 0 is reserved by the protocol.  On success the state is OPENING and the
+ * control-output, data-output, and receive FIFO queues are initialized.
+ * initial_now_ms is accepted for a uniform event API; stream sessions have no
+ * creation-time idle deadline. */
 int mieru_session_init(mieru_session_t *s, uint32_t id,
                        uint64_t initial_now_ms,
                        const mieru_session_callbacks_t *callbacks);
@@ -170,7 +175,8 @@ int mieru_session_handle_close(mieru_session_t *s,
 
 /* Queue plaintext read from the upstream.  Input is split into max-PDU chunks
  * (32768) and then into max_fragment_payload pieces; 0 selects 32768.  Sending
- * retains Go writeChunk's n-1..0 fragment countdown. */
+ * retains Go writeChunk's n-1..0 fragment countdown and snapshots the current
+ * receive FIFO capacity into each data segment's window_size. */
 int mieru_session_queue_upstream_data(mieru_session_t *s,
                                       const uint8_t *data, size_t len,
                                       size_t max_fragment_payload,
@@ -184,8 +190,9 @@ int mieru_session_close(mieru_session_t *s, uint8_t status_code,
                         uint64_t now_ms);
 int mieru_session_tick(mieru_session_t *s, uint64_t now_ms);
 
-/* Queue consumers.  On AGAIN, out/data are unchanged.  Successful pop
- * transfers payload ownership to the caller. */
+/* Queue consumers.  Control output is FIFO and always drains before data.
+ * On AGAIN, out/data are unchanged.  Successful pop transfers payload
+ * ownership to the caller. */
 int mieru_session_pop_output(mieru_session_t *s,
                              mieru_session_output_t *out,
                              uint64_t now_ms);
