@@ -27,18 +27,29 @@ typedef struct {
     char     username[MIERU_MAX_USERNAME_LEN + 1];  /* 空串 = 不加 hint */
 } mieru_cipher_t;
 
-void mieru_cipher_init(mieru_cipher_t *c, const uint8_t key[MIERU_KEY_LEN],
+/* 初始化。返回 0 成功；-1：sodium_init() 失败，或 username 超过
+ * MIERU_MAX_USERNAME_LEN 字节（对齐 Go addUserHintToNonce 对超长用户名
+ * 的拒绝行为，不做静默截断）。失败时 c 保持原状、未被写入。 */
+int  mieru_cipher_init(mieru_cipher_t *c, const uint8_t key[MIERU_KEY_LEN],
                        const char *username);
-/* TCP implicit nonce 模式：首段从 in 读取 24B nonce，之后自动 increaseNonce */
+/* TCP implicit nonce 模式：首段从 in 读取 24B nonce，之后自动 increaseNonce。
+ * 返回 0 ok / -1 AEAD 失败或 sodium_init() 失败；失败时不写 out/outlen。 */
 int  mieru_cipher_decrypt(mieru_cipher_t *c, const uint8_t *in, size_t inlen,
-                          uint8_t *out, size_t *outlen);  /* 0 ok / -1 AEAD 失败 */
+                          uint8_t *out, size_t *outlen);
+/* 首段写出 nonce。返回 0 ok / -1：sodium_init() 失败、长度预检失败
+ * （首段要求 inlen <= SIZE_MAX-40，后续段 <= SIZE_MAX-16，且均不得超过
+ * crypto_aead_xchacha20poly1305_ietf_messagebytes_max()）或 AEAD 失败；
+ * 失败时 nonce 状态不变且不设置 *outlen。 */
 int  mieru_cipher_encrypt(mieru_cipher_t *c, const uint8_t *in, size_t inlen,
-                          uint8_t *out, size_t *outlen);  /* 首段写出 nonce */
-/* UDP/无状态：in = nonce(24) || AEAD(pt)。v1 仅存根测试，接线在 v2。 */
+                          uint8_t *out, size_t *outlen);
+/* UDP/无状态：in = nonce(24) || AEAD(pt)。v1 仅存根测试，接线在 v2。
+ * 返回 0 ok / -1 AEAD 失败或 sodium_init() 失败。 */
 int  mieru_cipher_decrypt_with_nonce(const uint8_t key[MIERU_KEY_LEN],
                                      const uint8_t *in, size_t inlen,
                                      uint8_t *out, size_t *outlen);
-/* hint = SHA256(username || nonce_prefix[16])[:4]，对齐 addUserHintToNonce。 */
+/* hint = SHA256(username || nonce_prefix[16])[:4]，对齐 addUserHintToNonce。
+ * 前置条件：strlen(username) <= MIERU_MAX_USERNAME_LEN（本 helper 不做
+ * 检查，长度约束由 mieru_cipher_init 拒绝超长用户名保证）。 */
 void mieru_cipher_nonce_user_hint(const char *username, const uint8_t nonce_prefix[16],
                                   uint8_t hint[4]);
 /* 用后清零 key/nonce/username 等敏感材料（volatile，防编译器消除）。 */

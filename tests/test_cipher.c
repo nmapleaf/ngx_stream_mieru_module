@@ -53,6 +53,12 @@ static void check_int(const char *name, int got, int want) {
     }
 }
 
+/* mieru_cipher_init 返回 int（修复轮 1）：包装为带断言的调用。 */
+static void mieru_cipher_init_rc(const char *username, const char *name,
+                                 mieru_cipher_t *c) {
+    check_int(name, mieru_cipher_init(c, goldvec_cipher_key, username), 0);
+}
+
 /* 期望的 implicit nonce 推进序列：first_nonce 大端 +i。
  * first_nonce 末 3 字节 00 ff ff → 第 2 段触发跨两字节进位（...01 00 00）。
  * 末 3 字节逐字硬编码，不调用被测的 increaseNonce，避免循环论证。 */
@@ -151,7 +157,7 @@ static void test_implicit_decrypt(void) {
     char name[128];
     uint8_t want_nonce[GV_NONCE_LEN];
 
-    mieru_cipher_init(&c, goldvec_cipher_key, "");
+    mieru_cipher_init_rc("", "implicit decrypt init", &c);
     for (i = 0; i < 5; i++) {
         const gv_implicit_segment_t *s = &goldvec_implicit_segments[i];
         uint8_t wire[GV_NONCE_LEN + 512];
@@ -217,7 +223,7 @@ static void test_implicit_encrypt(void) {
     size_t i;
     char name[128];
 
-    mieru_cipher_init(&c, goldvec_cipher_key, "");
+    mieru_cipher_init_rc("", "implicit encrypt init", &c);
     memcpy(c.implicit_nonce, goldvec_implicit_first_nonce, GV_NONCE_LEN);
     c.implicit_nonce[GV_NONCE_LEN - 1] = 0xfe; /* first_nonce - 1 */
     c.has_implicit_nonce = 1;
@@ -255,7 +261,7 @@ static void test_encrypt_first_wire_hint(void) {
     uint8_t pt[512];
     size_t ptlen = 0;
 
-    mieru_cipher_init(&enc, goldvec_cipher_key, "alice");
+    mieru_cipher_init_rc("alice", "hint enc init", &enc);
     check_int("hint encrypt[0] rc",
               mieru_cipher_encrypt(&enc, s->plaintext, s->plaintext_len,
                                    out, &outlen),
@@ -285,7 +291,7 @@ static void test_encrypt_first_wire_hint(void) {
 
     /* 解密侧（空用户名）直接用线路 nonce Open：hint 后 nonce 参与 Seal 才
      * 能解出原文。 */
-    mieru_cipher_init(&dec, goldvec_cipher_key, "");
+    mieru_cipher_init_rc("", "hint dec init", &dec);
     check_int("hint decrypt rc",
               mieru_cipher_decrypt(&dec, out, outlen, pt, &ptlen), 0);
     check_size("hint decrypt len", ptlen, s->plaintext_len);
@@ -324,13 +330,120 @@ static void test_user_hint_vectors(void) {
     }
 }
 
+/* 修复轮 1 发现 2：超长用户名 init 拒绝（-1），不静默截断；
+ * 恰好 64B 边界仍可接受。 */
+static void test_username_length(void) {
+    mieru_cipher_t c;
+    char name65[66];
+    char name64[65];
+    uint8_t before[sizeof(mieru_cipher_t)];
+
+    memset(name65, 'u', 65);
+    name65[65] = '\0';
+    memset(name64, 'v', 64);
+    name64[64] = '\0';
+
+    memset(&c, 0xA5, sizeof(c));
+    memcpy(before, &c, sizeof(c));
+    check_int("init 65B username rc",
+              mieru_cipher_init(&c, goldvec_cipher_key, name65), -1);
+    check_bytes("init 65B username state untouched", (const uint8_t *)&c,
+                before, sizeof(c));
+    check_int("init 64B username rc",
+              mieru_cipher_init(&c, goldvec_cipher_key, name64), 0);
+    mieru_cipher_clean(&c);
+}
+
+/* 修复轮 1 发现 1：encrypt 长度预检在 nonce 状态变化与写输出之前。
+ * 拒绝后 rc=-1、*outlen 不动、nonce/has_implicit_nonce 不变。 */
+static void test_encrypt_length_reject(void) {
+    mieru_cipher_t c;
+    uint8_t in[16] = {0};
+    uint8_t out[64];
+    size_t outlen;
+    uint8_t nonce_before[GV_NONCE_LEN];
+    size_t msgmax = crypto_aead_xchacha20poly1305_ietf_messagebytes_max();
+
+    /* 首段语境：inlen > SIZE_MAX-40 拒绝，has_implicit_nonce 仍为 0。 */
+    mieru_cipher_init_rc("", "len reject first init", &c);
+    outlen = 0xDEAD;
+    check_int("len reject first rc",
+              mieru_cipher_encrypt(&c, in, SIZE_MAX - 39, out, &outlen), -1);
+    check_size("len reject first outlen untouched", outlen, 0xDEAD);
+    check_int("len reject first has_nonce unchanged", c.has_implicit_nonce, 0);
+
+    /* 后续段语境：inlen > SIZE_MAX-16 拒绝，nonce 不递增。 */
+    memset(c.implicit_nonce, 0x11, GV_NONCE_LEN);
+    c.has_implicit_nonce = 1;
+    memcpy(nonce_before, c.implicit_nonce, GV_NONCE_LEN);
+    outlen = 0xBEEF;
+    check_int("len reject later rc",
+              mieru_cipher_encrypt(&c, in, SIZE_MAX - 15, out, &outlen), -1);
+    check_size("len reject later outlen untouched", outlen, 0xBEEF);
+    check_bytes("len reject later nonce unchanged", c.implicit_nonce,
+                nonce_before, GV_NONCE_LEN);
+
+    /* 超过 libsodium MESSAGEBYTES_MAX 同样拒绝（不触碰 in/out）。 */
+    outlen = 0xCAFE;
+    check_int("len reject msgmax rc",
+              mieru_cipher_encrypt(&c, in, msgmax + 1, out, &outlen), -1);
+    check_size("len reject msgmax outlen untouched", outlen, 0xCAFE);
+    check_bytes("len reject msgmax nonce unchanged", c.implicit_nonce,
+                nonce_before, GV_NONCE_LEN);
+    mieru_cipher_clean(&c);
+}
+
+/* 修复轮 1 Minor：全 0xff nonce 递增翻转为全 0x00。 */
+static void test_nonce_wraparound(void) {
+    mieru_cipher_t c;
+    uint8_t in[4] = {1, 2, 3, 4};
+    uint8_t out[64];
+    size_t outlen = 0;
+    uint8_t zeros[GV_NONCE_LEN];
+
+    memset(zeros, 0, sizeof(zeros));
+    mieru_cipher_init_rc("", "nonce wrap init", &c);
+    memset(c.implicit_nonce, 0xFF, GV_NONCE_LEN);
+    c.has_implicit_nonce = 1;
+    check_int("nonce wrap encrypt rc",
+              mieru_cipher_encrypt(&c, in, sizeof(in), out, &outlen), 0);
+    check_size("nonce wrap encrypt len", outlen, sizeof(in) + GV_TAG_LEN);
+    check_bytes("nonce wrap ff->00", c.implicit_nonce, zeros, GV_NONCE_LEN);
+    mieru_cipher_clean(&c);
+}
+
+/* 修复轮 1 Minor：mieru_cipher_clean() 后结构体全零。 */
+static void test_clean_zeroed(void) {
+    mieru_cipher_t c;
+    uint8_t zeros[sizeof(mieru_cipher_t)];
+    uint8_t in[4] = {9, 8, 7, 6};
+    uint8_t out[64];
+    size_t outlen = 0;
+
+    memset(zeros, 0, sizeof(zeros));
+    mieru_cipher_init_rc("carol", "clean init", &c);
+    check_int("clean encrypt rc",
+              mieru_cipher_encrypt(&c, in, sizeof(in), out, &outlen), 0);
+    mieru_cipher_clean(&c);
+    check_bytes("clean all zero", (const uint8_t *)&c, zeros, sizeof(c));
+}
+
 int main(void) {
+    /* 在任何 libsodium 调用之前完成 sodium_init()（修复轮 1 Minor）。 */
+    if (sodium_init() < 0) {
+        fprintf(stderr, "sodium_init failed\n");
+        return 1;
+    }
     test_aead_explicit();
     test_aead_bad_tag();
     test_implicit_decrypt();
     test_implicit_encrypt();
     test_encrypt_first_wire_hint();
     test_user_hint_vectors();
+    test_username_length();
+    test_encrypt_length_reject();
+    test_nonce_wraparound();
+    test_clean_zeroed();
 
     if (failures) {
         printf("%d test(s) FAILED\n", failures);

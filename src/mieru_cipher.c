@@ -73,18 +73,27 @@ static int open_into(const uint8_t key[MIERU_KEY_LEN],
     return 0;
 }
 
-void mieru_cipher_init(mieru_cipher_t *c, const uint8_t key[MIERU_KEY_LEN],
-                       const char *username) {
-    int rc = sodium_init(); /* 幂等；失败时后续 AEAD 调用返回错误 */
-    (void)rc;
-    memcpy(c->key, key, MIERU_KEY_LEN);
-    memset(c->implicit_nonce, 0, MIERU_NONCE_LEN);
-    c->has_implicit_nonce = 0;
+/* 修复轮 1：返回 int。拒绝超长用户名（对齐 Go panic，不静默截断）；
+ * sodium_init() 失败明确上报。两项检查都在任何状态写入之前完成。 */
+int mieru_cipher_init(mieru_cipher_t *c, const uint8_t key[MIERU_KEY_LEN],
+                      const char *username) {
+    size_t ulen;
+
+    if (sodium_init() < 0) {
+        return -1;
+    }
     if (username == NULL) {
         username = "";
     }
-    strncpy(c->username, username, MIERU_MAX_USERNAME_LEN);
-    c->username[MIERU_MAX_USERNAME_LEN] = '\0';
+    ulen = strlen(username);
+    if (ulen > MIERU_MAX_USERNAME_LEN) {
+        return -1;
+    }
+    memcpy(c->key, key, MIERU_KEY_LEN);
+    memset(c->implicit_nonce, 0, MIERU_NONCE_LEN);
+    c->has_implicit_nonce = 0;
+    memcpy(c->username, username, ulen + 1);
+    return 0;
 }
 
 int mieru_cipher_decrypt(mieru_cipher_t *c, const uint8_t *in, size_t inlen,
@@ -92,6 +101,9 @@ int mieru_cipher_decrypt(mieru_cipher_t *c, const uint8_t *in, size_t inlen,
     const uint8_t *ct;
     size_t ctlen;
 
+    if (sodium_init() < 0) {
+        return -1; /* 幂等检查；须在 nonce 状态变化前返回 */
+    }
     if (!c->has_implicit_nonce) {
         /* 首段：从线路读取 24B nonce（hint 已含其中，直接用）。 */
         if (inlen < MIERU_NONCE_LEN + MIERU_TAG_LEN) {
@@ -115,6 +127,25 @@ int mieru_cipher_encrypt(mieru_cipher_t *c, const uint8_t *in, size_t inlen,
     unsigned long long clen;
     uint8_t *dst = out;
     int send_nonce = 0;
+    size_t overhead;
+    int rc;
+
+    if (sodium_init() < 0) {
+        return -1; /* 幂等检查；须在 nonce 状态变化前返回 */
+    }
+    /* 长度预检（先于 nonce 生成/递增与任何写输出）：
+     * 首段输出 24 + inlen + 16 字节，要求 inlen <= SIZE_MAX-40；
+     * 后续段输出 inlen + 16 字节，要求 inlen <= SIZE_MAX-16；
+     * 两者均不得超过 libsodium MESSAGEBYTES_MAX（否则 sodium_misuse()）。 */
+    overhead = c->has_implicit_nonce
+                   ? MIERU_TAG_LEN
+                   : (size_t)MIERU_NONCE_LEN + MIERU_TAG_LEN;
+    if (inlen > SIZE_MAX - overhead) {
+        return -1;
+    }
+    if (inlen > crypto_aead_xchacha20poly1305_ietf_messagebytes_max()) {
+        return -1;
+    }
 
     if (!c->has_implicit_nonce) {
         /* 首段：随机 nonce → 加 hint → 写出 nonce，并以改写后的 nonce Seal。 */
@@ -132,8 +163,11 @@ int mieru_cipher_encrypt(mieru_cipher_t *c, const uint8_t *in, size_t inlen,
     if (in == NULL) {
         in = &empty;
     }
-    crypto_aead_xchacha20poly1305_ietf_encrypt(
+    rc = crypto_aead_xchacha20poly1305_ietf_encrypt(
         dst, &clen, in, inlen, NULL, 0, NULL, c->implicit_nonce, c->key);
+    if (rc != 0) {
+        return -1; /* 失败不设置 *outlen */
+    }
     *outlen = (size_t)(dst - out) + (size_t)clen;
     return 0;
 }
@@ -141,8 +175,9 @@ int mieru_cipher_encrypt(mieru_cipher_t *c, const uint8_t *in, size_t inlen,
 int mieru_cipher_decrypt_with_nonce(const uint8_t key[MIERU_KEY_LEN],
                                     const uint8_t *in, size_t inlen,
                                     uint8_t *out, size_t *outlen) {
-    int rc = sodium_init();
-    (void)rc;
+    if (sodium_init() < 0) {
+        return -1;
+    }
     if (inlen < MIERU_NONCE_LEN + MIERU_TAG_LEN) {
         return -1;
     }
