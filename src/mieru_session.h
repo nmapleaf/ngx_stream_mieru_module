@@ -102,8 +102,10 @@ struct mieru_session {
     mieru_session_state_t state;
     uint32_t send_next_seq;
 
-    /* Control and data use independent FIFO capacities.  Consumers always
-     * drain control_outgoing first, so data cannot crowd out close traffic. */
+    /* Ordinary control and data outputs have independent FIFO capacities and
+     * are merged by seq when drained.  urgent_outgoing holds at most one
+     * closeSessionResponse, the only segment allowed to bypass seq order. */
+    mieru_session_output_queue_t *urgent_outgoing;
     mieru_session_output_queue_t *control_outgoing;
     mieru_session_output_queue_t *outgoing;
     mieru_session_data_queue_t *delivered;
@@ -127,14 +129,15 @@ struct mieru_session {
     /* Internal lifecycle flags; public only because task 9 requires a concrete
      * session structure.  Callers must not modify them. */
     int close_requested;
+    int close_request_sent;
     int remote_close_seen;
     int upstream_close_notified;
 };
 
 /* id 0 is reserved by the protocol.  On success the state is OPENING and the
- * control-output, data-output, and receive FIFO queues are initialized.
- * initial_now_ms is accepted for a uniform event API; stream sessions have no
- * creation-time idle deadline. */
+ * urgent-output, control-output, data-output, and receive FIFO queues are
+ * initialized.  initial_now_ms is accepted for a uniform event API; stream
+ * sessions have no creation-time idle deadline. */
 int mieru_session_init(mieru_session_t *s, uint32_t id,
                        uint64_t initial_now_ms,
                        const mieru_session_callbacks_t *callbacks);
@@ -182,15 +185,17 @@ int mieru_session_queue_upstream_data(mieru_session_t *s,
                                       size_t max_fragment_payload,
                                       uint64_t now_ms);
 
-/* Graceful close queues closeSessionRequest and does not wait for a response.
- * Popping that request completes close; tick provides a one-second fallback.
- * Tick also enforces the 10-second SOCKS read deadline, but performs no idle or
- * heartbeat processing. */
+/* Graceful close queues closeSessionRequest in global seq order and does not
+ * wait for a response.  The session closes after that request and all accepted
+ * output have been popped; tick provides a one-second fallback that discards
+ * anything still pending.  Tick also enforces the 10-second SOCKS read
+ * deadline, but performs no idle or heartbeat processing. */
 int mieru_session_close(mieru_session_t *s, uint8_t status_code,
                         uint64_t now_ms);
 int mieru_session_tick(mieru_session_t *s, uint64_t now_ms);
 
-/* Queue consumers.  Control output is FIFO and always drains before data.
+/* Queue consumers.  A best-effort closeSessionResponse drains first; all
+ * other output is merged globally by seq while retaining each FIFO's capacity.
  * On AGAIN, out/data are unchanged.  Successful pop transfers payload
  * ownership to the caller. */
 int mieru_session_pop_output(mieru_session_t *s,

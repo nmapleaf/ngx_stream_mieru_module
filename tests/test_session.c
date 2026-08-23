@@ -684,20 +684,28 @@ static void test_close_state_machine(void) {
                mieru_session_handle_data(
                    &s, &in, (const uint8_t *)"tail", 4, 30004),
                MIERU_SESSION_OK);
+    check_long("queue first older output before remote close",
+               mieru_session_queue_upstream_data(
+                   &s, (const uint8_t *)"old-a", 5, 0, 30005),
+               MIERU_SESSION_OK);
+    check_long("queue second older output before remote close",
+               mieru_session_queue_upstream_data(
+                   &s, (const uint8_t *)"old-b", 5, 0, 30006),
+               MIERU_SESSION_OK);
     close = session_meta(MIERU_PROTOCOL_CLOSE_SESSION_REQUEST, s.id, 1,
                          MIERU_SESSION_STATUS_QUOTA_EXHAUSTED, 0);
     check_long("remote close request accepted",
-               mieru_session_handle_close(&s, &close, 30005),
+               mieru_session_handle_close(&s, &close, 30007),
                MIERU_SESSION_OK);
     check_long("remote request starts local graceful close", s.state,
                MIERU_SESSION_CLOSING);
     check_long("remote request notifies upstream once", log.close_calls, 1);
-    check_size("response and local request are queued",
-               mieru_session_output_count(&s), 2);
+    check_size("response, old data, and local request are pending",
+               mieru_session_output_count(&s), 4);
 
     memset(&out, 0, sizeof(out));
     check_long("pop best-effort close response",
-               mieru_session_pop_output(&s, &out, 30006),
+               mieru_session_pop_output(&s, &out, 30008),
                MIERU_SESSION_OK);
     check_long("close response comes first", out.protocol,
                MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE);
@@ -705,13 +713,40 @@ static void test_close_state_machine(void) {
     check_long("response alone does not finish graceful close", s.state,
                MIERU_SESSION_CLOSING);
     mieru_session_output_release(&out);
-    check_long("pop local close request",
-               mieru_session_pop_output(&s, &out, 30007),
+
+    check_long("pop first older data after urgent response",
+               mieru_session_pop_output(&s, &out, 30009),
                MIERU_SESSION_OK);
-    check_long("local close request follows response", out.protocol,
+    check_long("first older output remains data", out.protocol,
+               MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT);
+    check_long("first older data keeps sequence order", out.seq, 1);
+    check_bytes("first older data is preserved", out.payload,
+                (const uint8_t *)"old-a", 5);
+    check_long("data flush keeps session closing", s.state,
+               MIERU_SESSION_CLOSING);
+    mieru_session_output_release(&out);
+
+    check_long("pop second older data after urgent response",
+               mieru_session_pop_output(&s, &out, 30010),
+               MIERU_SESSION_OK);
+    check_long("second older output remains data", out.protocol,
+               MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT);
+    check_long("second older data keeps sequence order", out.seq, 2);
+    check_bytes("second older data is preserved", out.payload,
+                (const uint8_t *)"old-b", 5);
+    check_long("all old data flush before local request", s.state,
+               MIERU_SESSION_CLOSING);
+    mieru_session_output_release(&out);
+
+    check_long("pop local close request last",
+               mieru_session_pop_output(&s, &out, 30011),
+               MIERU_SESSION_OK);
+    check_long("local close request follows all old data", out.protocol,
                MIERU_PROTOCOL_CLOSE_SESSION_REQUEST);
     check_long("flushed local request closes without waiting", s.state,
                MIERU_SESSION_CLOSED);
+    check_size("graceful close leaves no output",
+               mieru_session_output_count(&s), 0);
     mieru_session_output_release(&out);
     memset(&data, 0, sizeof(data));
     check_long("delivered data remains readable after close",
@@ -740,6 +775,56 @@ static void test_close_state_machine(void) {
                MIERU_PROTOCOL_CLOSE_SESSION_REQUEST);
     check_long("local request flush completes close", s.state,
                MIERU_SESSION_CLOSED);
+    mieru_session_output_release(&out);
+    mieru_session_destroy(&s);
+
+    check_long("cross-close setup",
+               establish_session(&s, &log, 111, 31500), MIERU_SESSION_OK);
+    check_long("cross-close queues older data",
+               mieru_session_queue_upstream_data(
+                   &s, (const uint8_t *)"cross", 5, 0, 31504),
+               MIERU_SESSION_OK);
+    check_long("cross-close starts locally",
+               mieru_session_close(&s, MIERU_SESSION_STATUS_OK, 31505),
+               MIERU_SESSION_OK);
+    close = session_meta(MIERU_PROTOCOL_CLOSE_SESSION_REQUEST, s.id, 9,
+                         MIERU_SESSION_STATUS_QUOTA_EXHAUSTED, 0);
+    check_long("remote request crosses queued local request",
+               mieru_session_handle_close(&s, &close, 31506),
+               MIERU_SESSION_OK);
+    check_size("cross-close keeps response, data, and request",
+               mieru_session_output_count(&s), 3);
+
+    memset(&out, 0, sizeof(out));
+    check_long("cross-close pops urgent response first",
+               mieru_session_pop_output(&s, &out, 31507),
+               MIERU_SESSION_OK);
+    check_long("cross-close first output is response", out.protocol,
+               MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE);
+    check_long("cross-close response keeps session closing", s.state,
+               MIERU_SESSION_CLOSING);
+    mieru_session_output_release(&out);
+
+    check_long("cross-close then pops older data",
+               mieru_session_pop_output(&s, &out, 31508),
+               MIERU_SESSION_OK);
+    check_long("cross-close preserves data protocol", out.protocol,
+               MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT);
+    check_bytes("cross-close preserves accepted data", out.payload,
+                (const uint8_t *)"cross", 5);
+    check_long("cross-close data flush remains closing", s.state,
+               MIERU_SESSION_CLOSING);
+    mieru_session_output_release(&out);
+
+    check_long("cross-close pops local request last",
+               mieru_session_pop_output(&s, &out, 31509),
+               MIERU_SESSION_OK);
+    check_long("cross-close final output is local request", out.protocol,
+               MIERU_PROTOCOL_CLOSE_SESSION_REQUEST);
+    check_long("cross-close completes only after all output", s.state,
+               MIERU_SESSION_CLOSED);
+    check_size("cross-close loses no queued output",
+               mieru_session_output_count(&s), 0);
     mieru_session_output_release(&out);
     mieru_session_destroy(&s);
 
@@ -835,16 +920,48 @@ static void test_saturated_data_queue_close(void) {
                MIERU_SESSION_CLOSING);
     mieru_session_output_release(&out);
 
-    check_long("local close request is second control output",
-               mieru_session_pop_output(&s, &out, 40002),
+    {
+        size_t data_popped = 0;
+        int data_fifo_ok = 1;
+
+        for (i = 0; i < MIERU_SESSION_QUEUE_CAPACITY; i++) {
+            memset(&out, 0, sizeof(out));
+            if (mieru_session_pop_output(&s, &out, 40002 + i) !=
+                    MIERU_SESSION_OK ||
+                out.protocol != MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT ||
+                out.seq != (uint32_t)(i + 1U) || out.payload_len != 1 ||
+                out.payload == NULL || out.payload[0] != byte) {
+                data_fifo_ok = 0;
+                if (out.protocol != 0 || out.payload != NULL) {
+                    mieru_session_output_release(&out);
+                }
+                break;
+            }
+            data_popped++;
+            mieru_session_output_release(&out);
+        }
+        check_size("saturated close flushes every accepted data segment",
+                   data_popped, MIERU_SESSION_QUEUE_CAPACITY);
+        check_true("saturated close preserves data FIFO and sequence order",
+                   data_fifo_ok);
+    }
+    check_long("saturated data flush keeps session CLOSING", s.state,
+               MIERU_SESSION_CLOSING);
+    check_size("only saturated local request remains after data flush",
+               mieru_session_output_count(&s), 1);
+
+    memset(&out, 0, sizeof(out));
+    check_long("saturated local close request is last",
+               mieru_session_pop_output(
+                   &s, &out, 40002 + MIERU_SESSION_QUEUE_CAPACITY),
                MIERU_SESSION_OK);
     check_long("saturated local request protocol", out.protocol,
                MIERU_PROTOCOL_CLOSE_SESSION_REQUEST);
     check_long("saturated local request keeps remote status", out.status_code,
                MIERU_SESSION_STATUS_QUOTA_EXHAUSTED);
-    check_long("flushed saturated close reaches CLOSED", s.state,
+    check_long("fully flushed saturated close reaches CLOSED", s.state,
                MIERU_SESSION_CLOSED);
-    check_size("flushed close discards remaining saturated data",
+    check_size("fully flushed saturated close leaves no output",
                mieru_session_output_count(&s), 0);
     mieru_session_output_release(&out);
     mieru_session_destroy(&s);

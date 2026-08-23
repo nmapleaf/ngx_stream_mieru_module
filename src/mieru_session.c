@@ -65,6 +65,7 @@ static void output_clear(mieru_session_t *s) {
     if (s == NULL) {
         return;
     }
+    output_queue_clear(s->urgent_outgoing);
     output_queue_clear(s->control_outgoing);
     output_queue_clear(s->outgoing);
 }
@@ -160,6 +161,25 @@ static int queue_control(mieru_session_t *s, uint8_t protocol,
         return MIERU_SESSION_ERR_NOMEM;
     }
     output_append_chain(s->control_outgoing, node, node, 1);
+    s->send_next_seq++;
+    return MIERU_SESSION_OK;
+}
+
+static int queue_urgent_close_response(mieru_session_t *s) {
+    mieru_output_node_t *node;
+
+    if (s == NULL || s->urgent_outgoing == NULL ||
+        s->urgent_outgoing->count != 0 ||
+        s->send_next_seq == UINT32_MAX) {
+        return MIERU_SESSION_ERR_LIMIT;
+    }
+    node = output_node_new(MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE, s->id,
+                           s->send_next_seq, MIERU_SESSION_STATUS_OK,
+                           0, NULL, 0);
+    if (node == NULL) {
+        return MIERU_SESSION_ERR_NOMEM;
+    }
+    output_append_chain(s->urgent_outgoing, node, node, 1);
     s->send_next_seq++;
     return MIERU_SESSION_OK;
 }
@@ -366,10 +386,26 @@ static int start_graceful_close(mieru_session_t *s, uint8_t status_code,
     return MIERU_SESSION_OK;
 }
 
+static void finish_graceful_close_if_flushed(mieru_session_t *s) {
+    if (s == NULL || s->state != MIERU_SESSION_CLOSING ||
+        !s->close_requested || !s->close_request_sent ||
+        s->urgent_outgoing == NULL ||
+        s->urgent_outgoing->head != NULL ||
+        s->control_outgoing == NULL ||
+        s->control_outgoing->head != NULL || s->outgoing == NULL ||
+        s->outgoing->head != NULL) {
+        return;
+    }
+    s->socks_buffer_len = 0;
+    s->upstream_ready = 0;
+    s->state = MIERU_SESSION_CLOSED;
+}
+
 int mieru_session_init(mieru_session_t *s, uint32_t id,
                        uint64_t initial_now_ms,
                        const mieru_session_callbacks_t *callbacks) {
     mieru_session_t initialized;
+    mieru_session_output_queue_t *urgent_outgoing;
     mieru_session_output_queue_t *control_outgoing;
     mieru_session_output_queue_t *outgoing;
     mieru_session_data_queue_t *delivered;
@@ -378,10 +414,13 @@ int mieru_session_init(mieru_session_t *s, uint32_t id,
     if (s == NULL || id == 0) {
         return MIERU_SESSION_ERR_INVALID;
     }
+    urgent_outgoing = calloc(1, sizeof(*urgent_outgoing));
     control_outgoing = calloc(1, sizeof(*control_outgoing));
     outgoing = calloc(1, sizeof(*outgoing));
     delivered = calloc(1, sizeof(*delivered));
-    if (control_outgoing == NULL || outgoing == NULL || delivered == NULL) {
+    if (urgent_outgoing == NULL || control_outgoing == NULL ||
+        outgoing == NULL || delivered == NULL) {
+        free(urgent_outgoing);
         free(control_outgoing);
         free(outgoing);
         free(delivered);
@@ -391,6 +430,7 @@ int mieru_session_init(mieru_session_t *s, uint32_t id,
     memset(&initialized, 0, sizeof(initialized));
     initialized.id = id;
     initialized.state = MIERU_SESSION_OPENING;
+    initialized.urgent_outgoing = urgent_outgoing;
     initialized.control_outgoing = control_outgoing;
     initialized.outgoing = outgoing;
     initialized.delivered = delivered;
@@ -408,6 +448,7 @@ void mieru_session_destroy(mieru_session_t *s) {
     }
     output_clear(s);
     delivered_clear(s->delivered);
+    free(s->urgent_outgoing);
     free(s->control_outgoing);
     free(s->outgoing);
     free(s->delivered);
@@ -560,10 +601,9 @@ int mieru_session_handle_close(mieru_session_t *s,
         }
         s->remote_close_seen = 1;
         /* Go writes this response directly before starting local Close().
-         * The control FIFO is drained before data, preserving that ordering
-         * without consuming a data-queue slot. */
-        rc = queue_control(s, MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE,
-                           MIERU_SESSION_STATUS_OK);
+         * Keep one best-effort emergency output outside both normal queues so
+         * it is the only segment allowed to bypass sequence order. */
+        rc = queue_urgent_close_response(s);
         if (!s->close_requested) {
             close_rc = start_graceful_close(s, meta->status_code, now_ms);
         }
@@ -718,12 +758,19 @@ int mieru_session_pop_output(mieru_session_t *s,
     mieru_output_node_t *node;
 
     (void)now_ms;
-    if (s == NULL || out == NULL || s->control_outgoing == NULL ||
-        s->outgoing == NULL) {
+    if (s == NULL || out == NULL || s->urgent_outgoing == NULL ||
+        s->control_outgoing == NULL || s->outgoing == NULL) {
         return MIERU_SESSION_ERR_INVALID;
     }
-    queue = s->control_outgoing;
-    if (queue->head == NULL) {
+    if (s->urgent_outgoing->head != NULL) {
+        queue = s->urgent_outgoing;
+    } else if (s->control_outgoing->head == NULL) {
+        queue = s->outgoing;
+    } else if (s->outgoing->head == NULL ||
+               s->control_outgoing->head->value.seq <
+                   s->outgoing->head->value.seq) {
+        queue = s->control_outgoing;
+    } else {
         queue = s->outgoing;
     }
     node = queue->head;
@@ -741,12 +788,10 @@ int mieru_session_pop_output(mieru_session_t *s,
 
     if (out->protocol == MIERU_PROTOCOL_CLOSE_SESSION_REQUEST &&
         s->state == MIERU_SESSION_CLOSING && s->close_requested) {
-        output_clear(s);
-        s->socks_buffer_len = 0;
-        s->upstream_ready = 0;
-        s->state = MIERU_SESSION_CLOSED;
+        s->close_request_sent = 1;
     }
     free(node);
+    finish_graceful_close_if_flushed(s);
     return MIERU_SESSION_OK;
 }
 
@@ -792,6 +837,9 @@ size_t mieru_session_output_count(const mieru_session_t *s) {
 
     if (s == NULL) {
         return 0;
+    }
+    if (s->urgent_outgoing != NULL) {
+        count += s->urgent_outgoing->count;
     }
     if (s->control_outgoing != NULL) {
         count += s->control_outgoing->count;
