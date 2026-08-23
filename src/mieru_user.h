@@ -25,7 +25,23 @@ typedef struct {
     size_t n;
 } mieru_user_table_t;
 
-/* Return the first user whose hint matches nonce, or NULL when none matches. */
+/* Published user tables must be created with mieru_user_table_new() and
+ * populated only with mieru_user_table_add(). Every nonempty username is
+ * unique by its complete, case-sensitive byte sequence. Callers must treat
+ * users and n as read-only after publication and must not ignore add errors. */
+mieru_user_table_t *mieru_user_table_new(const mieru_user_t *initial,
+                                         size_t n);
+/* Add one identity before publication. Duplicate/invalid names or allocation
+ * failure return -1 without changing the table; success returns 0. */
+int mieru_user_table_add(
+    mieru_user_table_t *t, const char *name,
+    const uint8_t hashed_password[MIERU_SHA256_LEN]);
+/* Wipe credentials and release a constructed table. NULL-safe. */
+void mieru_user_table_free(mieru_user_table_t *t);
+
+/* Return the first user whose hint matches nonce, or NULL when none matches.
+ * SECURITY: the public 4-byte hint is compared with memcmp, not in constant
+ * time, matching upstream. AEAD authentication remains the identity check. */
 mieru_user_t *mieru_user_find_by_hint(mieru_user_table_t *t,
                                       const uint8_t nonce[MIERU_NONCE_LEN]);
 

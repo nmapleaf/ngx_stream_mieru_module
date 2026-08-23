@@ -1,5 +1,6 @@
 /* Server-side mieru user discovery: hint-first authentication with optional
  * full-table fallback and lazily refreshed three-window keys. */
+#include <stdlib.h>
 #include <string.h>
 #include "mieru_user.h"
 
@@ -16,6 +17,92 @@ static void mieru_wipe(void *p, size_t len) {
 static int valid_user_name(const mieru_user_t *user) {
     const char *end = memchr(user->name, '\0', sizeof(user->name));
     return end != NULL && end != user->name;
+}
+
+int mieru_user_table_add(
+    mieru_user_table_t *t, const char *name,
+    const uint8_t hashed_password[MIERU_SHA256_LEN]) {
+    mieru_user_t candidate;
+    mieru_user_t *grown;
+    size_t name_len;
+    size_t new_count;
+    size_t i;
+
+    if (t == NULL || name == NULL || hashed_password == NULL ||
+        (t->n != 0 && t->users == NULL)) {
+        return -1;
+    }
+    name_len = strlen(name);
+    if (name_len == 0 || name_len > MIERU_MAX_USERNAME_LEN) {
+        return -1;
+    }
+    for (i = 0; i < t->n; i++) {
+        const char *end = memchr(t->users[i].name, '\0',
+                                 sizeof(t->users[i].name));
+        size_t existing_len;
+
+        if (end == NULL || end == t->users[i].name) {
+            return -1;
+        }
+        existing_len = (size_t)(end - t->users[i].name);
+        if (existing_len == name_len &&
+            memcmp(t->users[i].name, name, name_len) == 0) {
+            return -1;
+        }
+    }
+    if (t->n >= SIZE_MAX / sizeof(*t->users)) {
+        return -1;
+    }
+
+    memset(&candidate, 0, sizeof(candidate));
+    memcpy(candidate.name, name, name_len + 1);
+    memcpy(candidate.hashed_password, hashed_password, MIERU_SHA256_LEN);
+    new_count = t->n + 1;
+    grown = realloc(t->users, new_count * sizeof(*grown));
+    if (grown == NULL) {
+        mieru_wipe(&candidate, sizeof(candidate));
+        return -1;
+    }
+    t->users = grown;
+    t->users[t->n] = candidate;
+    t->n = new_count;
+    mieru_wipe(&candidate, sizeof(candidate));
+    return 0;
+}
+
+mieru_user_table_t *mieru_user_table_new(const mieru_user_t *initial,
+                                         size_t n) {
+    mieru_user_table_t *t;
+    size_t i;
+
+    if (n != 0 && initial == NULL) {
+        return NULL;
+    }
+    t = calloc(1, sizeof(*t));
+    if (t == NULL) {
+        return NULL;
+    }
+    for (i = 0; i < n; i++) {
+        if (!valid_user_name(&initial[i]) ||
+            mieru_user_table_add(t, initial[i].name,
+                                 initial[i].hashed_password) != 0) {
+            mieru_user_table_free(t);
+            return NULL;
+        }
+    }
+    return t;
+}
+
+void mieru_user_table_free(mieru_user_table_t *t) {
+    if (t == NULL) {
+        return;
+    }
+    if (t->users != NULL) {
+        mieru_wipe(t->users, t->n * sizeof(*t->users));
+        free(t->users);
+    }
+    mieru_wipe(t, sizeof(*t));
+    free(t);
 }
 
 static int user_hint_matches(const mieru_user_t *user,
@@ -35,8 +122,14 @@ static int user_hint_matches(const mieru_user_t *user,
 }
 
 static uint64_t key_epoch(uint64_t now) {
-    uint64_t remainder = now % MIERU_KEY_REFRESH_SEC;
-    uint64_t rounded = now - remainder;
+    uint64_t remainder;
+    uint64_t rounded;
+
+    if (now > MIERU_MAX_GO_UNIX_SEC) {
+        now = MIERU_MAX_GO_UNIX_SEC;
+    }
+    remainder = now % MIERU_KEY_REFRESH_SEC;
+    rounded = now - remainder;
     if (remainder >= MIERU_KEY_REFRESH_SEC / 2) {
         rounded += MIERU_KEY_REFRESH_SEC;
     }

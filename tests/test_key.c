@@ -92,6 +92,25 @@ int main(void) {
         wipe(salts, sizeof(salts));
     }
 
+    /* Catches uint64 overflow in the old ((now + 60) / 120) formula. Values
+     * outside Go's signed Unix-second range have one documented clamp point. */
+    {
+        uint8_t limit[3][MIERU_SHA256_LEN];
+        uint8_t near_wrap[3][MIERU_SHA256_LEN];
+        uint8_t at_wrap[3][MIERU_SHA256_LEN];
+
+        mieru_time_salts(MIERU_MAX_GO_UNIX_SEC, limit);
+        mieru_time_salts(UINT64_MAX - 59U, near_wrap);
+        mieru_time_salts(UINT64_MAX, at_wrap);
+        check_bytes("time salts near uint64 wrap clamp", &near_wrap[0][0],
+                    &limit[0][0], sizeof(limit));
+        check_bytes("time salts at uint64 wrap clamp", &at_wrap[0][0],
+                    &limit[0][0], sizeof(limit));
+        wipe(limit, sizeof(limit));
+        wipe(near_wrap, sizeof(near_wrap));
+        wipe(at_wrap, sizeof(at_wrap));
+    }
+
     if (failures) {
         printf("%d test(s) FAILED\n", failures);
         return 1;
