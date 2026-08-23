@@ -1,14 +1,27 @@
 /* mieru v3.36 metadata, low-entropy body codec, and padding generation.
- * Ground truth: pkg/protocol/metadata.go, low_entropy.go, and padding.go.
- * libc only; no nginx headers. */
-#include "mieru_segment.h"
+ * Ground truth: pkg/protocol/metadata.go, low_entropy.go, padding.go, and
+ * pkg/rng/rng.go. libc only; no nginx headers. */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 
+#include "mieru_segment.h"
+#include "mieru_sha256.h"
+
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
-#define MIERU_LOW_ENTROPY_CHUNK_LEN 8U
-#define MIERU_RECOMMENDED_ASCII_MIN 24U
+#define MIERU_LOW_ENTROPY_CHUNK_LEN       8U
+#define MIERU_RECOMMENDED_ASCII_BASE      24U
+#define MIERU_FIXED_INT_VERSION           "3.36.0"
+#ifdef HOST_NAME_MAX
+#define MIERU_HOSTNAME_BUFFER_LEN         (HOST_NAME_MAX + 1)
+#else
+#define MIERU_HOSTNAME_BUFFER_LEN         (_POSIX_HOST_NAME_MAX + 1)
+#endif
 
 static uint16_t load_u16be(const uint8_t *p) {
     return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
@@ -17,6 +30,38 @@ static uint16_t load_u16be(const uint8_t *p) {
 static uint32_t load_u32be(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
            ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+int mieru_fixed_int_v(int n, const char *hint) {
+    static const uint8_t separator = (uint8_t)' ';
+    static const char version[] = MIERU_FIXED_INT_VERSION;
+    mieru_sha256_ctx_t ctx;
+    uint8_t digest[MIERU_SHA256_LEN];
+    uint32_t value;
+
+    if (n <= 0) {
+        return 0;
+    }
+    if (hint == NULL) {
+        hint = "";
+    }
+    mieru_sha256_init(&ctx);
+    mieru_sha256_update(&ctx, (const uint8_t *)hint, strlen(hint));
+    mieru_sha256_update(&ctx, &separator, 1);
+    mieru_sha256_update(&ctx, (const uint8_t *)version, strlen(version));
+    mieru_sha256_final(&ctx, digest);
+    digest[0] &= UINT8_C(0x7f);
+    value = load_u32be(digest);
+    return (int)(value % (uint32_t)n);
+}
+
+int mieru_fixed_int_vh(int n) {
+    char hostname[MIERU_HOSTNAME_BUFFER_LEN] = {0};
+
+    if (gethostname(hostname, sizeof(hostname)) != 0) {
+        hostname[0] = '\0';
+    }
+    return mieru_fixed_int_v(n, hostname);
 }
 
 static uint64_t load_u64be(const uint8_t *p) {
@@ -610,7 +655,8 @@ size_t mieru_padding_generate(uint8_t *out, size_t maxlen,
     }
 
     {
-        size_t min_ascii = MIERU_RECOMMENDED_ASCII_MIN;
+        size_t min_ascii = MIERU_RECOMMENDED_ASCII_BASE +
+                           (size_t)mieru_fixed_int_vh(17);
         size_t begin = 0;
         if (min_ascii > effective_max) {
             min_ascii = effective_max;

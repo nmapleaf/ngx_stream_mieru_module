@@ -84,9 +84,15 @@ int mieru_low_entropy_decode(const mieru_data_meta_t *m,
                              const uint8_t *in, size_t inlen,
                              uint8_t *out, size_t *outlen);
 
+/* Stable rng values matching pkg/rng.FixedIntV and FixedIntVH for mieru
+ * AppVersion 3.36.0. NULL hint is treated as the empty string. */
+int mieru_fixed_int_v(int n, const char *hint);
+int mieru_fixed_int_vh(int n);
+
 /* Generate 0..min(maxlen,255) bytes. prefer_ascii selects the upstream-style
- * ASCII strategy (a random length containing at least 24 consecutive printable
- * bytes, capped by maxlen); otherwise random binary padding is generated. */
+ * ASCII strategy. Its minimum printable run is host/version-stable at
+ * 24 + mieru_fixed_int_vh(17), capped by maxlen; otherwise random binary
+ * padding is generated. */
 size_t mieru_padding_generate(uint8_t *out, size_t maxlen, int prefer_ascii);
 
 #endif /* MIERU_SEGMENT_H */

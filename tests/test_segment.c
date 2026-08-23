@@ -388,6 +388,10 @@ static void expect_decode_reject(const char *name,
 }
 
 static void test_low_entropy_vectors(void) {
+    static const uint8_t trailing_canary[GV_TAG_LEN] = {
+        0x63, 0x91, 0x2e, 0xa7, 0x54, 0xc8, 0x0d, 0xf2,
+        0x39, 0xb5, 0x76, 0x1a, 0xe4, 0x80, 0x4b, 0xdd,
+    };
     int coverage[5][2][2] = {{{0}}};
     int padding_bits[2] = {0, 0};
     size_t i;
@@ -398,9 +402,8 @@ static void test_low_entropy_vectors(void) {
         const gv_data_meta_vector_t *mv =
             &goldvec_data_meta_vectors[v->data_meta_index];
         mieru_data_meta_t m = data_meta_from_vector(mv);
-        uint8_t encoded[64];
+        uint8_t encoded[64 + GV_TAG_LEN];
         uint8_t decoded[64];
-        uint8_t wire[80];
         size_t encoded_len = (size_t)-1;
         size_t decoded_len = (size_t)-1;
         size_t capacity = (size_t)v->mode + 3;
@@ -408,6 +411,8 @@ static void test_low_entropy_vectors(void) {
         int partial = v->source_len % capacity == 0 ? 0 : 1;
 
         memset(encoded, 0xa5, sizeof(encoded));
+        memcpy(encoded + v->encoded_len, trailing_canary,
+               sizeof(trailing_canary));
         snprintf(name, sizeof(name), "LE[%zu] %s encode rc", i, v->name);
         check_long(name,
                    mieru_low_entropy_encode(v->mode, v->half_mask,
@@ -419,12 +424,10 @@ static void test_low_entropy_vectors(void) {
         check_size(name, encoded_len, v->encoded_len);
         snprintf(name, sizeof(name), "LE[%zu] %s encoded body", i, v->name);
         check_bytes(name, encoded, v->encoded_wire, v->encoded_len);
-
-        memcpy(wire, encoded, encoded_len);
-        memcpy(wire + encoded_len, v->encoded_wire + v->encoded_len,
-               GV_TAG_LEN);
-        snprintf(name, sizeof(name), "LE[%zu] %s body then tag", i, v->name);
-        check_bytes(name, wire, v->encoded_wire, v->wire_len);
+        snprintf(name, sizeof(name), "LE[%zu] %s trailing canary", i,
+                 v->name);
+        check_bytes(name, encoded + v->encoded_len, trailing_canary,
+                    sizeof(trailing_canary));
         check_size("LE metadata payload_len excludes tag", m.payload_len,
                    v->encoded_len);
 
@@ -619,10 +622,27 @@ static size_t max_printable_run(const uint8_t *p, size_t len) {
     return best;
 }
 
+static void test_fixed_rng_vectors(void) {
+    check_long("FixedIntV matches Go current-host vector",
+               24L + mieru_fixed_int_v(
+                           17, goldvec_fixed_int_vh_hostname),
+               goldvec_recommended_consecutive_ascii_len);
+    check_long("FixedIntVH matches Go current-host vector",
+               24L + mieru_fixed_int_vh(17),
+               goldvec_recommended_consecutive_ascii_len);
+    check_long("FixedIntV nonpositive bound returns zero",
+               mieru_fixed_int_v(0, "ignored"), 0);
+    check_long("FixedIntVH nonpositive bound returns zero",
+               mieru_fixed_int_vh(-1), 0);
+}
+
 static void test_padding_distribution(void) {
     uint8_t buf[300];
     int ascii_lengths[MIERU_MAX_PADDING_LEN + 1] = {0};
     int binary_lengths[MIERU_MAX_PADDING_LEN + 1] = {0};
+    size_t min_run = 24U + (size_t)mieru_fixed_int_vh(17);
+    size_t ascii_max = min_run + 32U;
+    size_t ascii_capacity = ascii_max - min_run + 1U;
     size_t ascii_total_len = 0;
     size_t ascii_printable = 0;
     size_t binary_total_len = 0;
@@ -630,20 +650,25 @@ static void test_padding_distribution(void) {
     size_t binary_nonzero = 0;
     size_t ascii_distinct = 0;
     size_t binary_distinct = 0;
+    size_t expected_twice_mean = min_run + ascii_max;
     int i;
 
+    check_size("ASCII minimum run matches Go vector", min_run,
+               (size_t)goldvec_recommended_consecutive_ascii_len);
     for (i = 0; i < PADDING_SAMPLES; i++) {
         size_t j;
-        size_t len = mieru_padding_generate(buf, 64, 1);
-        if (len < 24 || len > 64) {
-            printf("FAIL ASCII padding sample %d length %zu outside [24,64]\n",
-                   i, len);
+        size_t len = mieru_padding_generate(buf, ascii_max, 1);
+        if (len < min_run || len > ascii_max) {
+            printf("FAIL ASCII padding sample %d length %zu outside "
+                   "[%zu,%zu]\n",
+                   i, len, min_run, ascii_max);
             failures++;
             break;
         }
-        if (max_printable_run(buf, len) < 24) {
-            printf("FAIL ASCII padding sample %d lacks 24-byte printable run\n",
-                   i);
+        if (max_printable_run(buf, len) < min_run) {
+            printf("FAIL ASCII padding sample %d lacks %zu-byte printable "
+                   "run\n",
+                   i, min_run);
             failures++;
             break;
         }
@@ -682,12 +707,18 @@ static void test_padding_distribution(void) {
         binary_distinct += (size_t)binary_lengths[i];
     }
     check_true("ASCII padding has broad length distribution",
-               ascii_distinct >= 35);
+               ascii_distinct + 2U >= ascii_capacity);
+    check_true("ASCII distinct lengths fit interval capacity",
+               ascii_distinct <= ascii_capacity);
     check_true("binary padding has broad length distribution",
                binary_distinct >= 55);
-    check_true("ASCII padding mean length tracks uniform [24,64]",
-               ascii_total_len >= 40U * PADDING_SAMPLES &&
-                   ascii_total_len <= 48U * PADDING_SAMPLES);
+    check_true("ASCII padding mean tracks selected interval",
+               ascii_total_len * 2U >=
+                       (expected_twice_mean - 4U) *
+                           (size_t)PADDING_SAMPLES &&
+                   ascii_total_len * 2U <=
+                       (expected_twice_mean + 4U) *
+                           (size_t)PADDING_SAMPLES);
     check_true("binary padding mean length tracks uniform [0,64]",
                binary_total_len >= 28U * PADDING_SAMPLES &&
                    binary_total_len <= 36U * PADDING_SAMPLES);
@@ -720,6 +751,7 @@ int main(void) {
     test_data_metadata();
     test_low_entropy_vectors();
     test_low_entropy_rejections();
+    test_fixed_rng_vectors();
     test_padding_distribution();
 
     if (failures != 0) {

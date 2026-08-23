@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"os"
 
 	mieruprotocol "github.com/enfein/mieru/v3/pkg/protocol"
+	mierurng "github.com/enfein/mieru/v3/pkg/rng"
 )
 
 const fixedSegmentTimestampMin uint32 = 29_800_000
@@ -286,11 +288,15 @@ func cmdSegment(path string) error {
 	if scenarioCount < 25 {
 		return fmt.Errorf("segment scenario count = %d, want at least 25", scenarioCount)
 	}
+	hostName, _ := os.Hostname()
+	recommendedConsecutiveASCIILen := 24 + mierurng.FixedIntVH(17)
 
 	c, done := newCWriter(path)
 	defer done()
 	c.printf("%s", segmentHeader)
-	c.printf("static const size_t goldvec_segment_scenario_count = %d;\n\n", scenarioCount)
+	c.printf("static const size_t goldvec_segment_scenario_count = %d;\n", scenarioCount)
+	c.printf("static const char goldvec_fixed_int_vh_hostname[] = %s;\n", cString(hostName))
+	c.printf("static const int goldvec_recommended_consecutive_ascii_len = %d;\n\n", recommendedConsecutiveASCIILen)
 	writeSegmentSessionVectors(c, sessionCases)
 	writeSegmentDataVectors(c, dataCases)
 	writeSegmentLEVectors(c, leCases)
