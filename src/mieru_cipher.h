@@ -1,0 +1,47 @@
+/* mieru AEAD cipher：XChaCha20-Poly1305，TCP implicit nonce 模式 + user hint。
+ * 对齐 mieru v3.36 上游（pkg/cipher/cipher.go）。libc + libsodium +
+ * mieru_sha256.h（经 mieru_key.h）；不 include nginx 头。
+ *
+ * 线序（implicit nonce 模式）：首段 = nonce(24) || AEAD(pt)，
+ * 第 i>=1 段 = AEAD(pt)，nonce 由通信双方各自大端 +1 推进。
+ * user hint：username 非空时，首段 nonce[20:24] 被替换为
+ * SHA256(username || nonce[0:16])[:4]，并用改写后的 nonce 做 Seal；
+ * 解密侧直接使用线路上读到的 nonce（hint 已在其中），不再重复计算。 */
+#ifndef MIERU_CIPHER_H
+#define MIERU_CIPHER_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "mieru_key.h" /* MIERU_KEY_LEN */
+
+#define MIERU_NONCE_LEN 24
+#define MIERU_TAG_LEN 16
+#define MIERU_HINT_PREFIX_LEN 16
+#define MIERU_HINT_SUFFIX_LEN 4
+#define MIERU_MAX_USERNAME_LEN 64
+
+typedef struct {
+    uint8_t  key[MIERU_KEY_LEN];
+    uint8_t  implicit_nonce[MIERU_NONCE_LEN];
+    int      has_implicit_nonce;   /* 0 = 下次加/解密先从数据里读 nonce */
+    char     username[MIERU_MAX_USERNAME_LEN + 1];  /* 空串 = 不加 hint */
+} mieru_cipher_t;
+
+void mieru_cipher_init(mieru_cipher_t *c, const uint8_t key[MIERU_KEY_LEN],
+                       const char *username);
+/* TCP implicit nonce 模式：首段从 in 读取 24B nonce，之后自动 increaseNonce */
+int  mieru_cipher_decrypt(mieru_cipher_t *c, const uint8_t *in, size_t inlen,
+                          uint8_t *out, size_t *outlen);  /* 0 ok / -1 AEAD 失败 */
+int  mieru_cipher_encrypt(mieru_cipher_t *c, const uint8_t *in, size_t inlen,
+                          uint8_t *out, size_t *outlen);  /* 首段写出 nonce */
+/* UDP/无状态：in = nonce(24) || AEAD(pt)。v1 仅存根测试，接线在 v2。 */
+int  mieru_cipher_decrypt_with_nonce(const uint8_t key[MIERU_KEY_LEN],
+                                     const uint8_t *in, size_t inlen,
+                                     uint8_t *out, size_t *outlen);
+/* hint = SHA256(username || nonce_prefix[16])[:4]，对齐 addUserHintToNonce。 */
+void mieru_cipher_nonce_user_hint(const char *username, const uint8_t nonce_prefix[16],
+                                  uint8_t hint[4]);
+/* 用后清零 key/nonce/username 等敏感材料（volatile，防编译器消除）。 */
+void mieru_cipher_clean(mieru_cipher_t *c);
+
+#endif /* MIERU_CIPHER_H */
