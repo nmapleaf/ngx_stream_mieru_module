@@ -5,6 +5,8 @@
 //	goldvec key <out.c>      hashedPassword / timeSalt / PBKDF2 派生 key 向量
 //	goldvec cipher <out.c>   XChaCha20-Poly1305 显式/隐式 nonce 与 user hint 向量
 //	goldvec segment <out.c>  metadata 与 low-entropy body 向量
+//	goldvec stream <out.c>   真实 StreamUnderlay client→server 线序
+//	goldvec stream-check <wire.bin>  用真实 Go client 校验 C 反向线序
 //
 // 权威来源约定：
 //   - 优先使用 mieru 导出 API：cipher.HashPassword、cipher.BlockCipherFromPassword、
@@ -721,8 +723,8 @@ func cmdCipher(path string) error {
 
 func main() {
 	log.SetFlags(0)
-	if len(os.Args) != 3 || (os.Args[1] != "key" && os.Args[1] != "cipher" && os.Args[1] != "segment") {
-		fmt.Fprintf(os.Stderr, "usage: goldvec key|cipher|segment <out.c>\n")
+	if len(os.Args) != 3 {
+		fmt.Fprintf(os.Stderr, "usage: goldvec key|cipher|segment|stream <out.c> | stream-check <wire.bin>\n")
 		os.Exit(2)
 	}
 	var err error
@@ -733,6 +735,13 @@ func main() {
 		err = cmdCipher(os.Args[2])
 	case "segment":
 		err = cmdSegment(os.Args[2])
+	case "stream":
+		err = cmdStream(os.Args[2])
+	case "stream-check":
+		err = cmdStreamCheck(os.Args[2])
+	default:
+		fmt.Fprintf(os.Stderr, "usage: goldvec key|cipher|segment|stream <out.c> | stream-check <wire.bin>\n")
+		os.Exit(2)
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "goldvec: %v\n", err)

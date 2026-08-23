@@ -22,6 +22,9 @@ run: $(TESTS)
 # malloc 故障注入宏），不能再链接 CORE_SRCS 中的 mieru_replay.c。
 bin/test_replay_security: override CORE_SRCS := $(filter-out ../src/mieru_replay.c,$(CORE_SRCS))
 
+# test_mux directly includes the generated static stream fixture.
+bin/test_mux: vectors/stream_vectors.c vectors/vectors.h
+
 bin/test_%: test_%.c $(CORE_SRCS) | bin
 	$(CC) $(CFLAGS) $(SODIUM_CFLAGS) -o $@ $< $(CORE_SRCS) $(SODIUM_LIBS)
 

@@ -32,6 +32,12 @@ vectors:
 	# 去掉仅用于让源片段避开 tools/goldvec package main 的 build tag。
 	sed '1d' $(GOLDVEC_EXPORT) > $(GOLDVEC_MIERU_SRC)/pkg/protocol/export_goldvec.go
 	cd tools/goldvec && go run . segment ../../tests/vectors/segment_vectors.c
+	cd tools/goldvec && go run . stream ../../tests/vectors/stream_vectors.c
+	# 反向自检：C mux 生成 server→client 线序，再由真实 Go client
+	# StreamUnderlay 解密并从 Session 回读 32768+249 字节。
+	$(MAKE) -B -C tests bin/test_mux CORE_SRCS="$(addprefix ../,$(CORE_SRCS))"
+	./tests/bin/test_mux --emit-server-wire build/goldvec-server-stream.bin
+	cd tools/goldvec && go run . stream-check ../../build/goldvec-server-stream.bin
 
 test:
 	$(MAKE) -C tests run CORE_SRCS="$(addprefix ../,$(CORE_SRCS))"

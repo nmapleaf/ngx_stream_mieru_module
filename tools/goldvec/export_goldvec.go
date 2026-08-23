@@ -7,11 +7,18 @@ package protocol
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
+	"io"
+	"net"
+	"sync"
+	"time"
 
 	"github.com/enfein/mieru/v3/pkg/appctl/appctlpb"
+	"github.com/enfein/mieru/v3/pkg/cipher"
 	"github.com/enfein/mieru/v3/pkg/mathext"
+	"github.com/enfein/mieru/v3/pkg/protocol/serveruser"
 )
 
 // GoldvecSessionMeta is the exported, deterministic view of sessionStruct used
@@ -271,4 +278,252 @@ func GoldvecSelfCheckLowEntropy(src []byte, mode uint8, halfMask uint32, rotatio
 		return fmt.Errorf("original low-entropy decoder did not recover wrapper input")
 	}
 	return nil
+}
+
+// GoldvecStreamCapture records one real client StreamUnderlay exchange. Wire is
+// the concatenated client-to-server byte stream and SegmentLengths preserves
+// every writeOneSegment wire boundary observed by the recording connection.
+type GoldvecStreamCapture struct {
+	Wire           []byte
+	SegmentLengths []int
+	UnixSec        int64
+}
+
+type goldvecRecordingConn struct {
+	net.Conn
+	mu     sync.Mutex
+	writes [][]byte
+}
+
+func (c *goldvecRecordingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		copyOfWrite := append([]byte(nil), p[:n]...)
+		c.mu.Lock()
+		c.writes = append(c.writes, copyOfWrite)
+		c.mu.Unlock()
+	}
+	return n, err
+}
+
+func (c *goldvecRecordingConn) snapshot() ([]byte, []int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var wire []byte
+	lengths := make([]int, 0, len(c.writes))
+	for _, write := range c.writes {
+		wire = append(wire, write...)
+		lengths = append(lengths, len(write))
+	}
+	return wire, lengths
+}
+
+func goldvecUserRegistry(username, password string) *serveruser.Registry {
+	nameCopy := username
+	passwordCopy := password
+	registry := &serveruser.Registry{}
+	registry.SetUsers(map[string]*appctlpb.User{
+		username: {
+			Name:     &nameCopy,
+			Password: &passwordCopy,
+		},
+	})
+	return registry
+}
+
+// GoldvecCaptureClientStream drives the upstream Session and StreamUnderlay on
+// both ends of net.Pipe. The server-side Session is read back through the real
+// underlay dispatch path, so generation fails unless the recorded wire opens
+// the requested session and reproduces the exact application byte stream.
+func GoldvecCaptureClientStream(username, password string, sessionID uint32, mtu int, socksRequest []byte, dataChunks [][]byte) (GoldvecStreamCapture, error) {
+	var capture GoldvecStreamCapture
+	if username == "" || password == "" || sessionID == 0 || len(socksRequest) == 0 {
+		return capture, fmt.Errorf("invalid stream capture parameters")
+	}
+
+	credential := cipher.HashPassword([]byte(password), []byte(username))
+	block, err := cipher.BlockCipherFromPassword(credential, false)
+	if err != nil {
+		return capture, fmt.Errorf("BlockCipherFromPassword: %w", err)
+	}
+	block.SetBlockContext(cipher.BlockContext{UserName: username})
+
+	clientPipe, serverPipe := net.Pipe()
+	recorder := &goldvecRecordingConn{Conn: clientPipe}
+	client := &StreamUnderlay{
+		baseUnderlay:       *newBaseUnderlay(true, mtu, nil),
+		conn:               recorder,
+		block:              block,
+		sessionCleanTicker: time.NewTicker(time.Hour),
+	}
+	registry := goldvecUserRegistry(username, password)
+	server := &StreamUnderlay{
+		baseUnderlay:       *newBaseUnderlay(false, mtu, nil),
+		conn:               serverPipe,
+		sessionCleanTicker: time.NewTicker(time.Hour),
+		serverUsers:        registry,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		_ = clientPipe.Close()
+		_ = serverPipe.Close()
+		_ = client.Close()
+		_ = server.Close()
+	}()
+
+	clientLoopErr := make(chan error, 1)
+	serverLoopErr := make(chan error, 1)
+	go func() { clientLoopErr <- client.RunEventLoop(ctx) }()
+	go func() { serverLoopErr <- server.RunEventLoop(ctx) }()
+
+	clientSession := NewSession(sessionID, true, mtu, nil, nil)
+	if err := client.AddSession(clientSession, nil); err != nil {
+		return capture, fmt.Errorf("client AddSession: %w", err)
+	}
+	capture.UnixSec = time.Now().Unix()
+	if n, err := clientSession.Write(socksRequest); err != nil || n != len(socksRequest) {
+		return capture, fmt.Errorf("client socks Write = (%d, %v), want (%d, nil)", n, err, len(socksRequest))
+	}
+
+	acceptedCh := make(chan net.Conn, 1)
+	acceptErrCh := make(chan error, 1)
+	go func() {
+		conn, err := server.Accept()
+		if err != nil {
+			acceptErrCh <- err
+			return
+		}
+		acceptedCh <- conn
+	}()
+	var accepted net.Conn
+	select {
+	case accepted = <-acceptedCh:
+	case err := <-acceptErrCh:
+		return capture, fmt.Errorf("server Accept: %w", err)
+	case err := <-serverLoopErr:
+		return capture, fmt.Errorf("server event loop before Accept: %w", err)
+	case <-time.After(5 * time.Second):
+		return capture, fmt.Errorf("server Accept timed out")
+	}
+
+	for i, chunk := range dataChunks {
+		if len(chunk) == 0 {
+			return capture, fmt.Errorf("data chunk %d is empty", i)
+		}
+		if n, err := clientSession.Write(chunk); err != nil || n != len(chunk) {
+			return capture, fmt.Errorf("client data Write %d = (%d, %v), want (%d, nil)", i, n, err, len(chunk))
+		}
+	}
+
+	want := append([]byte(nil), socksRequest...)
+	for _, chunk := range dataChunks {
+		want = append(want, chunk...)
+	}
+	got := make([]byte, len(want))
+	_ = accepted.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(accepted, got); err != nil {
+		return capture, fmt.Errorf("server Session readback: %w", err)
+	}
+	if !bytes.Equal(got, want) {
+		return capture, fmt.Errorf("server Session readback differs from client writes")
+	}
+	_ = accepted.SetReadDeadline(time.Time{})
+
+	if err := clientSession.Close(); err != nil {
+		return capture, fmt.Errorf("client Session Close: %w", err)
+	}
+	_ = accepted.SetReadDeadline(time.Now().Add(5 * time.Second))
+	one := make([]byte, 1)
+	if n, err := accepted.Read(one); n != 0 || err != io.EOF {
+		return capture, fmt.Errorf("server Session close read = (%d, %v), want (0, EOF)", n, err)
+	}
+	capture.Wire, capture.SegmentLengths = recorder.snapshot()
+	if len(capture.SegmentLengths) < len(dataChunks)+2 {
+		return capture, fmt.Errorf("recorded %d stream segments, want at least %d", len(capture.SegmentLengths), len(dataChunks)+2)
+	}
+	return capture, nil
+}
+
+func goldvecVerifyServerStreamWithBlock(block cipher.BlockCipher, username string, sessionID uint32, mtu int, wire, expectedData []byte) error {
+	block.SetBlockContext(cipher.BlockContext{UserName: username})
+	clientPipe, writerPipe := net.Pipe()
+	client := &StreamUnderlay{
+		baseUnderlay:       *newBaseUnderlay(true, mtu, nil),
+		conn:               clientPipe,
+		block:              block,
+		sessionCleanTicker: time.NewTicker(time.Hour),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		_ = clientPipe.Close()
+		_ = writerPipe.Close()
+		_ = client.Close()
+	}()
+	clientSession := NewSession(sessionID, true, mtu, nil, nil)
+	if err := client.AddSession(clientSession, nil); err != nil {
+		return fmt.Errorf("client AddSession: %w", err)
+	}
+	loopErr := make(chan error, 1)
+	go func() { loopErr <- client.RunEventLoop(ctx) }()
+	writeErr := make(chan error, 1)
+	go func() {
+		_, err := writerPipe.Write(wire)
+		writeErr <- err
+	}()
+	readResult := make(chan error, 1)
+	got := make([]byte, len(expectedData))
+	go func() {
+		_, err := io.ReadFull(clientSession, got)
+		readResult <- err
+	}()
+
+	select {
+	case err := <-readResult:
+		if err != nil {
+			return fmt.Errorf("client Session read: %w", err)
+		}
+	case err := <-loopErr:
+		return fmt.Errorf("client event loop: %w", err)
+	case <-time.After(5 * time.Second):
+		return fmt.Errorf("client Session read timed out")
+	}
+	if !bytes.Equal(got, expectedData) {
+		return fmt.Errorf("client Session readback differs from expected server data")
+	}
+	select {
+	case err := <-writeErr:
+		if err != nil {
+			return fmt.Errorf("write server wire: %w", err)
+		}
+	case <-time.After(5 * time.Second):
+		return fmt.Errorf("writing server wire timed out")
+	}
+	return nil
+}
+
+// GoldvecVerifyServerStream feeds a server-to-client wire stream into a real
+// upstream client StreamUnderlay and reads expectedData from its Session. The
+// generator and C verifier can straddle a two-minute key rotation boundary, so
+// each of the exported client's three live key windows is tried; exactly the
+// block retained by the original connection must authenticate the wire.
+func GoldvecVerifyServerStream(username, password string, sessionID uint32, mtu int, wire, expectedData []byte) error {
+	if username == "" || password == "" || sessionID == 0 || len(wire) == 0 || len(expectedData) == 0 {
+		return fmt.Errorf("invalid stream verification parameters")
+	}
+	credential := cipher.HashPassword([]byte(password), []byte(username))
+	blocks, err := cipher.BlockCipherListFromPassword(credential, false)
+	if err != nil {
+		return fmt.Errorf("BlockCipherListFromPassword: %w", err)
+	}
+	var failures []string
+	for i, block := range blocks {
+		if err := goldvecVerifyServerStreamWithBlock(block, username, sessionID, mtu, wire, expectedData); err == nil {
+			return nil
+		} else {
+			failures = append(failures, fmt.Sprintf("window %d: %v", i, err))
+		}
+	}
+	return fmt.Errorf("all client key windows rejected C wire: %v", failures)
 }

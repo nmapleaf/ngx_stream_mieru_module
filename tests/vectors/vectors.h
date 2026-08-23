@@ -127,4 +127,34 @@ typedef struct {
     size_t wire_len;
 } gv_low_entropy_vector_t;
 
+/* One plaintext Write made by the real Go client Session after its SOCKS
+ * request. Stream transport preserves these chunks as individual data
+ * segments for this fixture. */
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+} gv_stream_chunk_t;
+
+/* Real client-to-server StreamUnderlay capture. unix_sec restores the key and
+ * metadata time used when this nondeterministic (nonce/padding) fixture was
+ * generated. segment_lengths records every writeOneSegment wire boundary. */
+typedef struct {
+    const char *username;
+    const char *password;
+    uint64_t unix_sec;
+    uint32_t session_id;
+    uint16_t mtu;
+    const char *target_host;
+    size_t target_host_len;
+    uint16_t target_port;
+    const uint8_t *socks_request;
+    size_t socks_request_len;
+    const gv_stream_chunk_t *client_chunks;
+    size_t client_chunk_count;
+    const size_t *segment_lengths;
+    size_t segment_count;
+    const uint8_t *client_wire;
+    size_t client_wire_len;
+} gv_stream_vector_t;
+
 #endif /* MIERU_GOLDVEC_VECTORS_H */
