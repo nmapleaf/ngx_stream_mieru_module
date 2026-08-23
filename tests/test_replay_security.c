@@ -21,7 +21,13 @@
  *      （不重），且单批迁移槽数有硬上限。
  *   H. 种子 fail-closed（修复轮 2）：seed=0 且 urandom open/read
  *      失败 → new 返回 NULL；显式非 0 种子不触碰 urandom；禁用态
- *      缓存不触碰 urandom。 */
+ *      缓存不触碰 urandom。
+ *   I. 迁移探测失败冻结（修复轮 3 Critical 回归）：迁移中复制进新表
+ *      撞满 64 次探测上限 → 游标冻结在失败槽、旧表保留、不转正；
+ *      多次调用仍 fail-closed 且旧 key 可判重；首次窗口轮换后失败
+ *      key 经旧表仍判重（buggy 版本跳过该槽并转正释放旧表，轮换后
+ *      该 key 会被当作新请求接受——fail-open）。
+ *   I2. 转正防御：count 未移交完毕（不一致状态）时拒绝释放旧表。 */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -120,6 +126,27 @@ static uint64_t find_colliding_key(const replay_map_t *m, uint64_t home10,
             continue;
         }
         if (need_step && (hash_step(m->seed, out) & 511) != step9) {
+            continue;
+        }
+        return i;
+    }
+}
+
+/* 穷举找一个 key，使其在 nslots 槽表中落在 home 槽；need_step 时
+ * 同时要求探测步长 == step（与链中其它 key 完全同一探测序列）。
+ * 与 find_colliding_key 同用途，但槽数/步长参数化（1024 槽以外用）。 */
+static uint64_t find_probe_key(uint64_t seed, size_t nslots, size_t home,
+                               int need_step, size_t step,
+                               uint64_t start_i, uint8_t out[16]) {
+    uint64_t i = start_i;
+    size_t mask = nslots - 1;
+    for (;; i++) {
+        candidate_key(i, out);
+        if (((size_t)hash_home(seed, out) & mask) != home) {
+            continue;
+        }
+        if (need_step &&
+            1 + 2 * ((size_t)hash_step(seed, out) & (nslots / 2 - 1)) != step) {
             continue;
         }
         return i;
@@ -503,6 +530,136 @@ static void test_seed_fail_closed(void) {
     ft_read_fail = 0;
 }
 
+/* I：迁移探测失败 → 冻结不转正（修复轮 3 Critical 回归）。
+ * 构造 65 个在 256 槽下探测序列完全相同（同 home 同步长）的 key
+ * （掩码索引决定它们在 64/128 槽下也同序列，故插入路径上每次
+ * 迁移都在上限内完成，唯有 128→256 这次迁移会复制满 64 条链）。
+ * 时间线（now 恒 1000，expire_time=1360）：
+ *   k[0..31]  入 64 槽表（链长 ≤ 32）；
+ *   k[32]     触发 64→128 扩容并直接入新表；
+ *   k[33]     调用先完成 64→128 迁移（复制 32 条，探测 ≤ 33）并
+ *             转正，随后 k[33..63] 依次入 128 槽表（链长 ≤ 63）；
+ *   k[64]     触发 128→256 扩容并直接入新表（g_count=1）；
+ *   下一调用  迁移把 k[0..63] 按旧槽顺序复制进 256 槽新表：63 条
+ *             成功后第 64 条在新表撞满 64 次探测上限，失败。 */
+static void test_migrate_probe_failure_freezes(void) {
+    mieru_replay_cache_t *rc;
+    uint8_t k[65][REPLAY_KEY_LEN];
+    uint8_t fresh[REPLAY_KEY_LEN];
+    uint8_t victim[REPLAY_KEY_LEN];
+    uint64_t seed = UINT64_C(0x1ce7ea3b10000001);
+    uint64_t next = 70000000ULL;
+    size_t home, step;
+    size_t frozen_idx;
+    int i, j;
+    int ok = 1;
+
+    rc = mieru_replay_new(100000, 360, 1000, seed);
+    check_true("I: new", rc != NULL);
+    if (rc == NULL) {
+        return;
+    }
+
+    /* 65 个 key：在 256 槽下完全同一探测序列。 */
+    next = find_probe_key(seed, 256, 5, 0, 0, next, k[0]);
+    home = (size_t)hash_home(seed, k[0]) & 255;
+    step = 1 + 2 * ((size_t)hash_step(seed, k[0]) & 127);
+    for (i = 1; i <= 64; i++) {
+        next = find_probe_key(seed, 256, home, 1, step, next + 1, k[i]);
+    }
+
+    for (i = 0; i < 64; i++) {
+        if (mieru_replay_is_dup(rc, k[i], 1000) != 0) {
+            printf("FAIL I: insert k[%d] false positive\n", i);
+            ok = 0;
+            break;
+        }
+    }
+    check_true("I: 64 colliding inserts accepted", ok);
+    check_true("I: settled at 128 slots",
+               rc->current.nslots == 128 && rc->current.rehashing == 0 &&
+               rc->current.count == 64);
+
+    /* k[64] 触发 128→256 扩容并直接进新表。 */
+    check_int("I: 65th insert starts rehash",
+              mieru_replay_is_dup(rc, k[64], 1000), 0);
+    check_true("I: rehashing 128->256",
+               rc->current.rehashing == 1 && rc->current.nslots == 128 &&
+               rc->current.g_nslots == 256 && rc->current.g_count == 1);
+
+    /* 下一次调用推进迁移：第 64 条复制探测越限 → 冻结。 */
+    candidate_key(79000000ULL, fresh);
+    check_int("I: migrate probe overflow -> fail closed",
+              mieru_replay_is_dup(rc, fresh, 1000), 1);
+    check_true("I: degraded set", rc->degraded == 1);
+    check_true("I: frozen, no promotion",
+               rc->current.rehashing == 1 && rc->current.nslots == 128);
+    check_true("I: counts not fully handed over",
+               rc->current.count == 1 && rc->current.g_count == 64);
+    frozen_idx = rc->current.migrate_idx;
+    check_true("I: cursor parked on occupied slot",
+               frozen_idx < 128 && rc->current.used[frozen_idx] == 1);
+    memcpy(victim, rc->current.keys + frozen_idx * REPLAY_KEY_LEN,
+           REPLAY_KEY_LEN);
+
+    /* 多次调用：游标保持冻结、旧表保留、不转正；新 key fail-closed。 */
+    ok = 1;
+    for (j = 0; j < 3; j++) {
+        candidate_key(79000001ULL + (uint64_t)j, fresh);
+        if (mieru_replay_is_dup(rc, fresh, 1000) != 1 ||
+            rc->current.migrate_idx != frozen_idx ||
+            rc->current.rehashing != 1 || rc->current.nslots != 128) {
+            printf("FAIL I: call %d advanced frozen migration\n", j);
+            ok = 0;
+            break;
+        }
+    }
+    check_true("I: repeated calls stay frozen", ok);
+
+    /* 旧 key 仍可判重：victim 经旧表，已复制 key 经新表。 */
+    check_int("I: victim still dup via old table",
+              mieru_replay_is_dup(rc, victim, 1000), 1);
+    check_int("I: migrated key still dup via new table",
+              mieru_replay_is_dup(rc, k[0], 1000), 1);
+
+    /* 首次窗口轮换：降级解除，冻结的迁移状态随旧 current 轮转为
+     * previous（只读双查），victim 不得被当作新请求接受。 */
+    candidate_key(79000010ULL, fresh);
+    check_int("I: rotation accepts fresh key",
+              mieru_replay_is_dup(rc, fresh, 1361), 0);
+    check_true("I: degraded cleared on rotation", rc->degraded == 0);
+    check_true("I: frozen migration carried to previous",
+               rc->previous.rehashing == 1 && rc->previous.nslots == 128);
+    check_int("I: victim still dup after first rotation",
+              mieru_replay_is_dup(rc, victim, 1361), 1);
+    check_int("I: migrated key still dup after rotation",
+              mieru_replay_is_dup(rc, k[0], 1361), 1);
+    mieru_replay_free(rc);
+}
+
+/* I2：count 未移交完毕时拒绝转正的防御性兜底（直测不一致状态）。 */
+static void test_migrate_promote_guard(void) {
+    replay_map_t m;
+
+    check_int("I2: map_init", map_init(&m, 64, UINT64_C(0xabcdef0123456789)), 0);
+    check_int("I2: grow", map_grow(&m), 0);
+    /* 伪造不一致状态：游标扫满但计数未移交（逻辑不可达，防御用）。 */
+    m.migrate_idx = m.nslots;
+    m.count = 1;
+    check_int("I2: promote refused while count != 0",
+              map_migrate_step(&m), -1);
+    check_true("I2: old table retained",
+               m.rehashing == 1 && m.nslots == 64 && m.g_nslots == 128);
+    /* 恢复一致性后正常转正。 */
+    m.count = 0;
+    check_int("I2: promote once counts handed over",
+              map_migrate_step(&m), 0);
+    check_true("I2: promoted",
+               m.rehashing == 0 && m.nslots == 128 && m.count == 0 &&
+               m.used != NULL);
+    map_free(&m);
+}
+
 int main(void) {
     test_fault_injection_new();
     test_probe_cap_adversarial();
@@ -512,6 +669,8 @@ int main(void) {
     test_seed_randomness();
     test_progressive_rehash();
     test_seed_fail_closed();
+    test_migrate_probe_failure_freezes();
+    test_migrate_promote_guard();
 
     if (failures) {
         printf("%d test(s) FAILED\n", failures);

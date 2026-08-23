@@ -37,8 +37,10 @@
 
 /* 开放寻址哈希表：16B 定长 key，双重哈希探测，无单条删除故无需墓碑。
  * rehashing != 0 时处于渐进式 rehash 中途：g_* 为新表，
- * migrate_idx 为旧表下一批待迁移槽位；此时 nslots/count/used/keys
- * 描述尚未迁移的旧表残余，逻辑条目 = count + g_count。 */
+ * migrate_idx 为旧表下一批待迁移槽位。迁移是“复制不摘除”：
+ * 已迁移 key 的物理条目仍留在旧表 used/keys 中（摘除会打断旧表
+ * 探测链造成漏查），仅计数从 count 移交 g_count——物理条目可同时
+ * 存在于两表，仅计数与逻辑语义保持一次：逻辑条目 = count + g_count。 */
 typedef struct {
     size_t   nslots; /* 2 的幂；0 = 空表（OOM 降级态） */
     size_t   count;
@@ -236,8 +238,9 @@ static size_t map_total(const replay_map_t *m) {
     return m->count + (m->rehashing ? m->g_count : 0);
 }
 
-/* 查找。迁移期间先查新表后查旧表：任一命中即为重复（不重不漏，
- * 每个条目同一时刻只存在于其中一张表）。 */
+/* 查找。迁移期间先查新表后查旧表：任一命中即为重复（不重不漏）。
+ * 物理上同一 key 可同时存在于两表（复制不摘除，见 map_migrate_step），
+ * 故必须双查；“只计一次”指计数与逻辑语义，而非物理存储。 */
 static int map_contains(const replay_map_t *m, const uint8_t key[REPLAY_KEY_LEN]) {
     int found;
     size_t probes;
@@ -257,8 +260,12 @@ static int map_contains(const replay_map_t *m, const uint8_t key[REPLAY_KEY_LEN]
  * 迁移是“复制不摘除”：旧槽保持占用（开放寻址无墓碑，清空会打断
  * 旧表中其它 key 的探测链造成漏查），只把计数从 count 移到
  * g_count——同一 key 短暂同存两表，读路径先新后旧，语义不重不漏。
- * 返回 -1 = 新表探测越限（fail-closed）：状态保持一致（不丢条目），
- * 由调用方置粘性降级态；轮换/双过期会整体中止迁移。 */
+ * 游标只在空槽处理完或复制成功后推进：新表探测越限时返回 -1
+ * （fail-closed），游标冻结在失败槽、旧槽连同 key 原样保留，
+ * 状态完全一致，后续调用原地重试同一槽——绝不跳过未复制条目；
+ * 转正另有 count == 0 防御把关，计数未移交完毕绝不释放旧表
+ * （遗漏 key 只存在于旧表，此时转正即 fail-open）。
+ * 失败由调用方置粘性降级态；轮换/双过期会整体中止迁移。 */
 static int map_migrate_step(replay_map_t *m) {
     size_t end;
 
@@ -270,7 +277,7 @@ static int map_migrate_step(replay_map_t *m) {
         end = m->nslots;
     }
     while (m->migrate_idx < end) {
-        size_t i = m->migrate_idx++;
+        size_t i = m->migrate_idx;
         if (m->used[i]) {
             int found;
             size_t probes;
@@ -279,6 +286,7 @@ static int map_migrate_step(replay_map_t *m) {
                                       m->keys + i * REPLAY_KEY_LEN,
                                       &found, &probes);
             if (found || slot == REPLAY_SLOT_INVALID) {
+                /* 冻结：游标不推进，失败槽下次调用重试。 */
                 return -1;
             }
             memcpy(m->g_keys + slot * REPLAY_KEY_LEN,
@@ -287,8 +295,14 @@ static int map_migrate_step(replay_map_t *m) {
             m->g_count++;
             m->count--; /* 旧槽保持占用，仅计数移交新表 */
         }
+        m->migrate_idx++; /* 空槽处理完或复制成功后才推进游标 */
     }
     if (m->migrate_idx >= m->nslots) {
+        if (m->count != 0) {
+            /* 防御：计数未移交完毕不得转正（遗漏 key 只在旧表，
+             * 释放旧表即丢条目）。保持迁移状态与旧表，fail-closed。 */
+            return -1;
+        }
         /* 迁移完成：新表转正，释放旧表。 */
         free(m->used);
         free(m->keys);
