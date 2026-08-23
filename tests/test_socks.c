@@ -1,5 +1,6 @@
 /* Tests for src/mieru_socks.c against mieru v3.36 apis/model/socks.go
- * (ReadSocks5Request / Request.ReadFromSocks5) and addr.go
+ * (Request.ReadFromSocks5, 约 57-76 行，含 "invalid version" 校验；
+ * ReadSocks5Request 约 40-53 行本身不校验版本）and addr.go
  * (AddrSpec.ReadFromSocks5) semantics.
  * main() returns non-zero on failure. */
 #include <stdio.h>
@@ -48,6 +49,9 @@ static void check_ok(const char *name, const uint8_t *in, size_t inlen,
     check_int(sub, req.atyp, want_atyp);
     snprintf(sub, sizeof(sub), "%s host", name);
     check_str(sub, req.host, want_host);
+    /* host_len：IPv4/IPv6 文本与无内嵌 NUL 的 FQDN 均 == strlen。 */
+    snprintf(sub, sizeof(sub), "%s host_len", name);
+    check_int(sub, (long)req.host_len, (long)strlen(want_host));
     snprintf(sub, sizeof(sub), "%s port", name);
     check_int(sub, req.port, want_port);
 }
@@ -69,13 +73,21 @@ static void check_prefixes(const char *name, const uint8_t *in,
     printf("ok   %s prefixes[0..%zu) all NEED_MORE\n", name, full_len);
 }
 
+/* 格式错误：除返回码外，头文件承诺"失败时 out 不变"，用独立
+ * snapshot（同模式填充，避免结构体赋值不复制填充字节的未指定
+ * 行为）逐字节 memcmp 验证整个对象未被修改。 */
 static void check_malformed(const char *name, const uint8_t *in,
                             size_t inlen) {
-    mieru_socks_request_t req;
+    mieru_socks_request_t req, snapshot;
     int ret;
+    char sub[160];
     memset(&req, 0xAA, sizeof(req));
+    memset(&snapshot, 0xAA, sizeof(snapshot));
     ret = mieru_socks_read_request(in, inlen, &req);
-    check_int(name, ret, MIERU_SOCKS_ERR_MALFORMED);
+    snprintf(sub, sizeof(sub), "%s ret", name);
+    check_int(sub, ret, MIERU_SOCKS_ERR_MALFORMED);
+    snprintf(sub, sizeof(sub), "%s out-untouched", name);
+    check_int(sub, memcmp(&req, &snapshot, sizeof(req)), 0);
 }
 
 int main(void) {
@@ -132,8 +144,8 @@ int main(void) {
     check_ok("ipv6-v4-mapped", v6_mapped, sizeof(v6_mapped), 22,
              MIERU_SOCKS_CMD_CONNECT, MIERU_ADDR_IPV6, "192.0.2.1", 80);
 
-    /* IPv6 等长零段取首个；仅 >= 2 个分组的零段才压缩：
-     * 1:0:0:2:0:0:0:3 → 压缩后段（len 3 > 前段 len 2）→ "1:0:0:2::3"。 */
+    /* IPv6 最长零段压缩；仅 >= 2 个分组的零段才压缩：
+     * 1:0:0:2:0:0:0:3 → 后段 len 3 > 前段 len 2 → "1:0:0:2::3"。 */
     static const uint8_t v6_zeros[] = {
         5, 1, 0, 4,
         0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3,
@@ -141,6 +153,16 @@ int main(void) {
     };
     check_ok("ipv6-longest-run", v6_zeros, sizeof(v6_zeros), 22,
              MIERU_SOCKS_CMD_CONNECT, MIERU_ADDR_IPV6, "1:0:0:2::3", 1);
+
+    /* IPv6 等长零段取首个：1:0:0:2:0:0:3:4 两个零段长度均为 2，
+     * 压缩第一个 → "1::2:0:0:3:4"（已用 Go net.IP.String() 对拍）。 */
+    static const uint8_t v6_tie_zeros[] = {
+        5, 1, 0, 4,
+        0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 3, 0, 4,
+        0, 1
+    };
+    check_ok("ipv6-tie-first-run", v6_tie_zeros, sizeof(v6_tie_zeros), 22,
+             MIERU_SOCKS_CMD_CONNECT, MIERU_ADDR_IPV6, "1::2:0:0:3:4", 1);
 
     /* IPv6 单分组零段不压缩：1:0:2:3:4:5:6:7 原样输出。 */
     static const uint8_t v6_single_zero[] = {
@@ -184,6 +206,25 @@ int main(void) {
     check_ok("fqdn-empty", fqdn_empty, sizeof(fqdn_empty), 7,
              MIERU_SOCKS_CMD_CONNECT, MIERU_ADDR_DOMAIN, "", 53);
 
+    /* FQDN 内嵌 NUL：对齐 Go string(fqdn) 原样保留全部声明字节，
+     * 不拒绝、不截断；host_len 为权威长度，逐字节 memcmp 验证。 */
+    {
+        static const uint8_t nul_fqdn[] = {
+            5, 1, 0, 3, 3, 'a', 0, 'b', 0, 80
+        };
+        static const char want_nul_host[] = { 'a', 0, 'b' };
+        mieru_socks_request_t req;
+        int ret;
+        memset(&req, 0xAA, sizeof(req));
+        ret = mieru_socks_read_request(nul_fqdn, sizeof(nul_fqdn), &req);
+        check_int("fqdn-embedded-nul ret", ret, 10);
+        check_int("fqdn-embedded-nul host_len", (long)req.host_len, 3);
+        check_int("fqdn-embedded-nul host bytes",
+                  memcmp(req.host, want_nul_host, 3), 0);
+        check_int("fqdn-embedded-nul port", req.port, 80);
+        check_prefixes("fqdn-embedded-nul", nul_fqdn, sizeof(nul_fqdn));
+    }
+
     /* 保留字节非零：Go 不校验 header[2]，照常解析。 */
     static const uint8_t rsv_nonzero[] = {
         5, 1, 0xff, 1, 10, 0, 0, 8, 0, 22
@@ -212,7 +253,8 @@ int main(void) {
 
     /* ---------- 拒绝语义 ---------- */
 
-    /* 坏版本号（对齐 Go "invalid version"）。 */
+    /* 坏版本号（对齐 Go Request.ReadFromSocks5 的 "invalid
+     * version"，socks.go 约 57-76 行；ReadSocks5Request 不校验版本）。 */
     {
         uint8_t bad4[10], bad6[10];
         memcpy(bad4, v4_connect, 10); bad4[0] = 4;
@@ -221,15 +263,27 @@ int main(void) {
         check_malformed("version-6", bad6, sizeof(bad6));
     }
 
-    /* 非法命令：BIND(2)、0、0xff（简报要求解析期拒绝）。 */
+    /* 任意命令字均解析成功并原样保留（对齐 Go：ReadSocks5Request /
+     * Request.ReadFromSocks5 解析期不校验命令，只有 ToNetAddrSpec 才
+     * 拒绝；CONNECT-only 决策在会话/egress 层，任务 9）。 */
     {
         uint8_t bind_[10], zero[10], maxc[10];
-        memcpy(bind_, v4_connect, 10); bind_[1] = 2;
+        mieru_socks_request_t req;
+        memcpy(bind_, v4_connect, 10); bind_[1] = 2;   /* BIND */
         memcpy(zero, v4_connect, 10); zero[1] = 0;
         memcpy(maxc, v4_connect, 10); maxc[1] = 0xff;
-        check_malformed("cmd-bind", bind_, sizeof(bind_));
-        check_malformed("cmd-zero", zero, sizeof(zero));
-        check_malformed("cmd-0xff", maxc, sizeof(maxc));
+        check_int("cmd-bind ret", mieru_socks_read_request(
+                      bind_, sizeof(bind_), &req), 10);
+        check_int("cmd-bind preserved", req.cmd, 2);
+        check_str("cmd-bind host", req.host, "127.0.0.1");
+        check_int("cmd-zero ret", mieru_socks_read_request(
+                      zero, sizeof(zero), &req), 10);
+        check_int("cmd-zero preserved", req.cmd, 0);
+        check_int("cmd-0xff ret", mieru_socks_read_request(
+                      maxc, sizeof(maxc), &req), 10);
+        check_int("cmd-0xff preserved", req.cmd, 255);
+        /* 未知命令的截断输入仍是 NEED_MORE 而非 MALFORMED。 */
+        check_prefixes("cmd-bind", bind_, sizeof(bind_));
     }
 
     /* 非法地址类型（对齐 Go ErrUnrecognizedAddrType）。 */

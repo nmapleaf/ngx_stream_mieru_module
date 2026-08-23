@@ -112,13 +112,14 @@ int mieru_socks_read_request(const uint8_t *in, size_t inlen,
         return MIERU_SOCKS_ERR_NEED_MORE;
     }
     if (in[0] != MIERU_SOCKS_VERSION) {
-        return MIERU_SOCKS_ERR_MALFORMED; /* Go: "invalid version" */
-    }
-    /* Go 延迟到 ToNetAddrSpec 才拒绝；本模块按简报在解析期拒绝。 */
-    if (in[1] != MIERU_SOCKS_CMD_CONNECT &&
-        in[1] != MIERU_SOCKS_CMD_UDP_ASSOCIATE) {
+        /* Go Request.ReadFromSocks5（socks.go 约 57-76 行）：
+         * "invalid version"。ReadSocks5Request（约 40-53 行）不校验
+         * 版本，服务端路径 Accept 调用的是前者。 */
         return MIERU_SOCKS_ERR_MALFORMED;
     }
+    /* 命令字不校验：任意值均原样保留进 out->cmd（对齐 Go：解析期保留
+     * 任意命令，只有 ToNetAddrSpec 才拒绝）。CONNECT-only 拒绝决策在
+     * 会话/egress 层（任务 9）。 */
     /* in[2] 保留字节不校验（对齐 Go）。 */
     if (inlen < 4) {
         return MIERU_SOCKS_ERR_NEED_MORE;
@@ -150,13 +151,18 @@ int mieru_socks_read_request(const uint8_t *in, size_t inlen,
     switch (out->atyp) {
     case MIERU_ADDR_IPV4:
         fmt_ipv4(out->host, in + 4);
+        out->host_len = strlen(out->host);
         break;
     case MIERU_ADDR_IPV6:
         fmt_ipv6(out->host, in + 4);
+        out->host_len = strlen(out->host);
         break;
-    default: /* MIERU_ADDR_DOMAIN：in[4] <= 255，host[256] 恒可容纳 */
+    default: /* MIERU_ADDR_DOMAIN：in[4] <= 255，host[256] 恒可容纳。
+              * 按声明长度原样保存全部字节（对齐 Go string(fqdn)），
+              * 内嵌 NUL 不拒绝、不截断；消费者必须使用 host_len。 */
+        out->host_len = in[4];
         memcpy(out->host, in + 5, in[4]);
-        out->host[in[4]] = '\0';
+        out->host[in[4]] = '\0'; /* 仅调试便利，接口以 host_len 为准 */
         break;
     }
     out->port = (uint16_t)(((uint16_t)in[need - 2] << 8) | in[need - 1]);
