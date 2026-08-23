@@ -290,13 +290,22 @@ func cmdSegment(path string) error {
 	}
 	hostName, _ := os.Hostname()
 	recommendedConsecutiveASCIILen := 24 + mierurng.FixedIntVH(17)
+	lowEntropyPaddingBit := mierurng.FixedIntVH(2)
+	if recommendedConsecutiveASCIILen != 24+mierurng.FixedIntV(17, hostName) ||
+		lowEntropyPaddingBit != mierurng.FixedIntV(2, hostName) {
+		return fmt.Errorf("hostname changed while generating FixedIntVH vectors")
+	}
 
 	c, done := newCWriter(path)
 	defer done()
 	c.printf("%s", segmentHeader)
 	c.printf("static const size_t goldvec_segment_scenario_count = %d;\n", scenarioCount)
-	c.printf("static const char goldvec_fixed_int_vh_hostname[] = %s;\n", cString(hostName))
-	c.printf("static const int goldvec_recommended_consecutive_ascii_len = %d;\n\n", recommendedConsecutiveASCIILen)
+	c.printf(
+		"static const gv_fixed_int_vh_vector_t goldvec_recommended_consecutive_ascii_len_vector = {\n    %s, %d,\n};\n",
+		cString(hostName), recommendedConsecutiveASCIILen)
+	c.printf(
+		"static const gv_fixed_int_vh_vector_t goldvec_low_entropy_padding_bit_vector = {\n    %s, %d,\n};\n\n",
+		cString(hostName), lowEntropyPaddingBit)
 	writeSegmentSessionVectors(c, sessionCases)
 	writeSegmentDataVectors(c, dataCases)
 	writeSegmentLEVectors(c, leCases)

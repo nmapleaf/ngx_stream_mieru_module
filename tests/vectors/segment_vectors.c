@@ -15,8 +15,12 @@
 #include "vectors.h"
 
 static const size_t goldvec_segment_scenario_count = 26;
-static const char goldvec_fixed_int_vh_hostname[] = "debian";
-static const int goldvec_recommended_consecutive_ascii_len = 32;
+static const gv_fixed_int_vh_vector_t goldvec_recommended_consecutive_ascii_len_vector = {
+    "debian", 32,
+};
+static const gv_fixed_int_vh_vector_t goldvec_low_entropy_padding_bit_vector = {
+    "debian", 1,
+};
 
 static const gv_session_meta_vector_t goldvec_session_meta_vectors[6] = {
     { "open-request-empty", 2, 29800000U, 0x01020304U, 0x00000000U, 0, 0, 0,

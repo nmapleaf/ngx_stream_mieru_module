@@ -2,8 +2,14 @@
  * Golden scenarios are generated through wrappers injected into a private copy
  * of the upstream package; negative cases pin validation semantics.
  * main() returns non-zero on failure. */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "../src/mieru_segment.h"
 #include "vectors/vectors.h"
@@ -11,6 +17,11 @@
 
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 #define PADDING_SAMPLES 10000
+#ifdef HOST_NAME_MAX
+#define TEST_HOSTNAME_BUFFER_LEN (HOST_NAME_MAX + 1)
+#else
+#define TEST_HOSTNAME_BUFFER_LEN (_POSIX_HOST_NAME_MAX + 1)
+#endif
 
 static int failures = 0;
 
@@ -623,13 +634,28 @@ static size_t max_printable_run(const uint8_t *p, size_t len) {
 }
 
 static void test_fixed_rng_vectors(void) {
-    check_long("FixedIntV matches Go current-host vector",
-               24L + mieru_fixed_int_v(
-                           17, goldvec_fixed_int_vh_hostname),
-               goldvec_recommended_consecutive_ascii_len);
-    check_long("FixedIntVH matches Go current-host vector",
-               24L + mieru_fixed_int_vh(17),
-               goldvec_recommended_consecutive_ascii_len);
+    char runtime_hostname[TEST_HOSTNAME_BUFFER_LEN] = {0};
+
+    if (gethostname(runtime_hostname, sizeof(runtime_hostname)) != 0) {
+        runtime_hostname[0] = '\0';
+    }
+    check_long(
+        "FixedIntV matches Go generated-host ASCII vector",
+        24L + mieru_fixed_int_v(
+                  17,
+                  goldvec_recommended_consecutive_ascii_len_vector.hostname),
+        goldvec_recommended_consecutive_ascii_len_vector.value);
+    check_long(
+        "FixedIntV matches Go generated-host padding-bit vector",
+        mieru_fixed_int_v(2,
+                          goldvec_low_entropy_padding_bit_vector.hostname),
+        goldvec_low_entropy_padding_bit_vector.value);
+    check_long("FixedIntVH(17) matches runtime-host FixedIntV",
+               mieru_fixed_int_vh(17),
+               mieru_fixed_int_v(17, runtime_hostname));
+    check_long("FixedIntVH(2) matches runtime-host FixedIntV",
+               mieru_fixed_int_vh(2),
+               mieru_fixed_int_v(2, runtime_hostname));
     check_long("FixedIntV nonpositive bound returns zero",
                mieru_fixed_int_v(0, "ignored"), 0);
     check_long("FixedIntVH nonpositive bound returns zero",
@@ -653,8 +679,6 @@ static void test_padding_distribution(void) {
     size_t expected_twice_mean = min_run + ascii_max;
     int i;
 
-    check_size("ASCII minimum run matches Go vector", min_run,
-               (size_t)goldvec_recommended_consecutive_ascii_len);
     for (i = 0; i < PADDING_SAMPLES; i++) {
         size_t j;
         size_t len = mieru_padding_generate(buf, ascii_max, 1);

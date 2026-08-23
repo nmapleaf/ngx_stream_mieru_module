@@ -71,6 +71,13 @@ typedef struct {
 
 #define GV_METADATA_LEN 32 /* protocol.MetadataLength */
 
+/* Go FixedIntVH 派生值及生成该值时的 hostname。测试以记录的 hostname
+ * 调用对应 bound 的 FixedIntV 对拍，不能依赖测试运行主机名。 */
+typedef struct {
+    const char *hostname;
+    int value;
+} gv_fixed_int_vh_vector_t;
+
 /* 固定时间 session metadata 输入及 Go wrapper 产生的 wire。 */
 typedef struct {
     const char *name;
