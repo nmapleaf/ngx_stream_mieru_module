@@ -2,8 +2,9 @@
 //
 // 用法：
 //
-//	goldvec key <out.c>     hashedPassword / timeSalt / PBKDF2 派生 key 向量
-//	goldvec cipher <out.c>  XChaCha20-Poly1305 显式/隐式 nonce 与 user hint 向量
+//	goldvec key <out.c>      hashedPassword / timeSalt / PBKDF2 派生 key 向量
+//	goldvec cipher <out.c>   XChaCha20-Poly1305 显式/隐式 nonce 与 user hint 向量
+//	goldvec segment <out.c>  metadata 与 low-entropy body 向量
 //
 // 权威来源约定：
 //   - 优先使用 mieru 导出 API：cipher.HashPassword、cipher.BlockCipherFromPassword、
@@ -720,8 +721,8 @@ func cmdCipher(path string) error {
 
 func main() {
 	log.SetFlags(0)
-	if len(os.Args) != 3 || (os.Args[1] != "key" && os.Args[1] != "cipher") {
-		fmt.Fprintf(os.Stderr, "usage: goldvec key|cipher <out.c>\n")
+	if len(os.Args) != 3 || (os.Args[1] != "key" && os.Args[1] != "cipher" && os.Args[1] != "segment") {
+		fmt.Fprintf(os.Stderr, "usage: goldvec key|cipher|segment <out.c>\n")
 		os.Exit(2)
 	}
 	var err error
@@ -730,6 +731,8 @@ func main() {
 		err = cmdKey(os.Args[2])
 	case "cipher":
 		err = cmdCipher(os.Args[2])
+	case "segment":
+		err = cmdSegment(os.Args[2])
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "goldvec: %v\n", err)

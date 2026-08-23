@@ -3,8 +3,11 @@ NGINX_SRC := build/nginx-$(NGINX_VERSION)
 NGINX_PREFIX := $(CURDIR)/build/nginx-install
 DEPS_PREFIX := $(CURDIR)/build/deps
 CORE_SRCS := $(filter-out src/ngx_stream_mieru_module.c,$(wildcard src/*.c))
+MIERU_GOLDVEC_UPSTREAM ?= /tmp/mieru
+GOLDVEC_MIERU_SRC := build/goldvec-mieru-src
+GOLDVEC_EXPORT := tools/goldvec/export_goldvec.go
 
-.PHONY: module test clean
+.PHONY: module vectors test clean
 
 module: $(NGINX_SRC)/configure
 	./scripts/fetch-libsodium.sh
@@ -20,6 +23,15 @@ module: $(NGINX_SRC)/configure
 
 $(NGINX_SRC)/configure:
 	./scripts/fetch-nginx.sh
+
+# metadata/low-entropy 的权威实现包含未导出符号。只在 build/ 中复制上游，
+# 再注入 goldvec wrapper；绝不修改 /tmp/mieru 或 module cache。
+vectors:
+	mkdir -p $(GOLDVEC_MIERU_SRC)
+	rsync -a --delete --exclude='.git' $(MIERU_GOLDVEC_UPSTREAM)/ $(GOLDVEC_MIERU_SRC)/
+	# 去掉仅用于让源片段避开 tools/goldvec package main 的 build tag。
+	sed '1d' $(GOLDVEC_EXPORT) > $(GOLDVEC_MIERU_SRC)/pkg/protocol/export_goldvec.go
+	cd tools/goldvec && go run . segment ../../tests/vectors/segment_vectors.c
 
 test:
 	$(MAKE) -C tests run CORE_SRCS="$(addprefix ../,$(CORE_SRCS))"

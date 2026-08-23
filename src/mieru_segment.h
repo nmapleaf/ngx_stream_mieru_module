@@ -1,0 +1,92 @@
+/* mieru segment metadata, low-entropy body codec, and padding generation.
+ * Semantics match mieru v3.36 pkg/protocol. This header and implementation use
+ * libc only and never include nginx headers. */
+#ifndef MIERU_SEGMENT_H
+#define MIERU_SEGMENT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define MIERU_METADATA_LEN             32
+#define MIERU_MAX_PAYLOAD              32768
+#define MIERU_MAX_PAYLOAD_LE32         32764
+#define MIERU_MAX_SESSION_OPEN_PAYLOAD 1024
+#define MIERU_MAX_PADDING_LEN          255
+
+typedef enum {
+    MIERU_PROTOCOL_CLOSE_CONN_REQUEST              = 0,
+    MIERU_PROTOCOL_CLOSE_CONN_RESPONSE             = 1,
+    MIERU_PROTOCOL_OPEN_SESSION_REQUEST            = 2,
+    MIERU_PROTOCOL_OPEN_SESSION_RESPONSE           = 3,
+    MIERU_PROTOCOL_CLOSE_SESSION_REQUEST           = 4,
+    MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE          = 5,
+    MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER           = 6,
+    MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT           = 7,
+    MIERU_PROTOCOL_ACK_CLIENT_TO_SERVER            = 8,
+    MIERU_PROTOCOL_ACK_SERVER_TO_CLIENT            = 9,
+    MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER_LOW_ENTROPY = 10,
+    MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT_LOW_ENTROPY = 11
+} mieru_protocol_type_t;
+
+typedef struct {
+    uint8_t protocol;
+    uint32_t timestamp_min;
+    uint32_t session_id;
+    uint32_t seq;
+    uint8_t status_code;
+    uint16_t payload_len;
+    uint8_t suffix_len;
+} mieru_session_meta_t;
+
+typedef struct {
+    uint8_t protocol;
+    uint8_t low_entropy_mode;
+    uint32_t timestamp_min;
+    uint32_t session_id;
+    uint32_t seq;
+    uint32_t unack_seq;
+    uint16_t window_size;
+    uint8_t fragment;
+    uint8_t prefix_len;
+    uint16_t payload_len;
+    uint8_t suffix_len;
+    uint32_t le_mask;
+    uint16_t le_extracted_len;
+    uint8_t le_mask_rotation;
+} mieru_data_meta_t;
+
+/* Marshal always emits 32 bytes and zeroes reserved/type-inapplicable fields.
+ * The caller supplies timestamp_min in the structure. */
+void mieru_session_meta_marshal(const mieru_session_meta_t *m,
+                                uint8_t out[MIERU_METADATA_LEN]);
+void mieru_data_meta_marshal(const mieru_data_meta_t *m,
+                             uint8_t out[MIERU_METADATA_LEN]);
+
+/* Unmarshal returns 0 on success or -1 on invalid protocol, timestamp, length,
+ * or low-entropy parameters. The accepted timestamp interval is inclusive:
+ * |now_min - timestamp_min| <= 1. On error, the output structure is unchanged. */
+int mieru_session_meta_unmarshal(const uint8_t in[MIERU_METADATA_LEN],
+                                 uint32_t now_min,
+                                 mieru_session_meta_t *m);
+int mieru_data_meta_unmarshal(const uint8_t in[MIERU_METADATA_LEN],
+                              uint32_t now_min,
+                              mieru_data_meta_t *m);
+
+/* Low-entropy operates on the AEAD ciphertext body only. The 16-byte tag is
+ * not encoded and is carried immediately after the encoded body by the caller.
+ * outlen is assigned only on success. mode 1..4 means 4..7 source bytes per
+ * 8-byte encoded chunk; pad_bit must be 0 or 1. */
+int mieru_low_entropy_encode(uint8_t mode, uint32_t half_mask,
+                             uint8_t rotation, uint8_t pad_bit,
+                             const uint8_t *in, size_t inlen,
+                             uint8_t *out, size_t *outlen);
+int mieru_low_entropy_decode(const mieru_data_meta_t *m,
+                             const uint8_t *in, size_t inlen,
+                             uint8_t *out, size_t *outlen);
+
+/* Generate 0..min(maxlen,255) bytes. prefer_ascii selects the upstream-style
+ * ASCII strategy (a random length containing at least 24 consecutive printable
+ * bytes, capped by maxlen); otherwise random binary padding is generated. */
+size_t mieru_padding_generate(uint8_t *out, size_t maxlen, int prefer_ascii);
+
+#endif /* MIERU_SEGMENT_H */

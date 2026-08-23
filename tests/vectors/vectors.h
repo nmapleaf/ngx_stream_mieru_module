@@ -1,11 +1,10 @@
 /* 黄金向量类型声明（手写文件，勿由 goldvec 覆盖）。
  *
- * 数据定义在 key_vectors.c / cipher_vectors.c，均为 static const，
- * 由测试源文件直接 #include 使用（如 tests/test_key.c、tests/test_cipher.c）。
+ * 数据定义在 key_vectors.c / cipher_vectors.c / segment_vectors.c，均为
+ * static const，由对应测试源文件直接 #include 使用。
  *
- * 字段语义均对齐 mieru v3.36 上游实现（/tmp/mieru @ v3.36.0，pkg/cipher），
- * 见 docs/superpowers/plans/2026-08-23-ngx-stream-mieru-module.md
- * 的"关键协议事实"表。
+ * 字段语义均对齐 mieru v3.36 上游实现（/tmp/mieru @ v3.36.0，
+ * pkg/cipher 与 pkg/protocol），见任务计划的“关键协议事实”表。
  */
 #ifndef MIERU_GOLDVEC_VECTORS_H
 #define MIERU_GOLDVEC_VECTORS_H
@@ -69,5 +68,56 @@ typedef struct {
     uint8_t pre_nonce[GV_NONCE_LEN];
     uint8_t post_nonce[GV_NONCE_LEN];
 } gv_user_hint_vector_t;
+
+#define GV_METADATA_LEN 32 /* protocol.MetadataLength */
+
+/* 固定时间 session metadata 输入及 Go wrapper 产生的 wire。 */
+typedef struct {
+    const char *name;
+    uint8_t protocol;
+    uint32_t timestamp_min;
+    uint32_t session_id;
+    uint32_t seq;
+    uint8_t status_code;
+    uint16_t payload_len;
+    uint8_t suffix_len;
+    uint8_t wire[GV_METADATA_LEN];
+} gv_session_meta_vector_t;
+
+/* 固定时间 data/ack metadata 输入及 Go wrapper 产生的 wire。 */
+typedef struct {
+    const char *name;
+    uint8_t protocol;
+    uint8_t low_entropy_mode;
+    uint32_t timestamp_min;
+    uint32_t session_id;
+    uint32_t seq;
+    uint32_t unack_seq;
+    uint16_t window_size;
+    uint8_t fragment;
+    uint8_t prefix_len;
+    uint16_t payload_len;
+    uint8_t suffix_len;
+    uint32_t le_mask;
+    uint16_t le_extracted_len;
+    uint8_t le_mask_rotation;
+    uint8_t wire[GV_METADATA_LEN];
+} gv_data_meta_vector_t;
+
+/* low-entropy body + tag 场景。encoded_len 只含 body；wire_len 还含
+ * 紧随其后的原样 16-byte tag。data_meta_index 指向对应 metadata。 */
+typedef struct {
+    const char *name;
+    size_t data_meta_index;
+    uint8_t mode;
+    uint32_t half_mask;
+    uint8_t rotation;
+    uint8_t padding_bit;
+    const uint8_t *source;
+    size_t source_len;
+    const uint8_t *encoded_wire;
+    size_t encoded_len;
+    size_t wire_len;
+} gv_low_entropy_vector_t;
 
 #endif /* MIERU_GOLDVEC_VECTORS_H */
