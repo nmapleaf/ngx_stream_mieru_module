@@ -1,24 +1,9 @@
-/* Event-driven server session state for mieru v3.36. */
+/* Event-driven server session state for mieru v3.36 StreamTransport. */
 #include "mieru_session.h"
 
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
-
-typedef struct mieru_pending_segment {
-    uint32_t seq;
-    uint32_t unack_seq;
-    uint16_t window_size;
-    uint8_t fragment;
-    uint8_t *payload;
-    size_t payload_len;
-    struct mieru_pending_segment *next;
-} mieru_pending_segment_t;
-
-struct mieru_segment_queue {
-    mieru_pending_segment_t *head;
-    size_t count;
-};
 
 typedef struct mieru_output_node {
     mieru_session_output_t value;
@@ -33,7 +18,6 @@ struct mieru_session_output_queue {
 
 typedef struct mieru_data_node {
     mieru_session_data_t value;
-    size_t segment_count;
     struct mieru_data_node *next;
 } mieru_data_node_t;
 
@@ -41,18 +25,7 @@ struct mieru_session_data_queue {
     mieru_data_node_t *head;
     mieru_data_node_t *tail;
     size_t count;
-    size_t segment_count;
 };
-
-static int is_data_output(uint8_t protocol) {
-    return protocol == MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT ||
-           protocol == MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT_LOW_ENTROPY;
-}
-
-static int is_data_ack_output(uint8_t protocol) {
-    return is_data_output(protocol) ||
-           protocol == MIERU_PROTOCOL_ACK_SERVER_TO_CLIENT;
-}
 
 static uint8_t *copy_payload(const uint8_t *payload, size_t payload_len) {
     uint8_t *copy;
@@ -68,23 +41,6 @@ static uint8_t *copy_payload(const uint8_t *payload, size_t payload_len) {
         memcpy(copy, payload, payload_len);
     }
     return copy;
-}
-
-static void pending_clear(mieru_segment_queue_t *queue) {
-    mieru_pending_segment_t *node;
-
-    if (queue == NULL) {
-        return;
-    }
-    node = queue->head;
-    while (node != NULL) {
-        mieru_pending_segment_t *next = node->next;
-        free(node->payload);
-        free(node);
-        node = next;
-    }
-    queue->head = NULL;
-    queue->count = 0;
 }
 
 static void output_clear(mieru_session_t *s) {
@@ -103,7 +59,6 @@ static void output_clear(mieru_session_t *s) {
     s->outgoing->head = NULL;
     s->outgoing->tail = NULL;
     s->outgoing->count = 0;
-    s->keepalive_queued = 0;
 }
 
 static void delivered_clear(mieru_session_data_queue_t *queue) {
@@ -122,27 +77,6 @@ static void delivered_clear(mieru_session_data_queue_t *queue) {
     queue->head = NULL;
     queue->tail = NULL;
     queue->count = 0;
-    queue->segment_count = 0;
-}
-
-static void update_self_window(mieru_session_t *s) {
-    size_t used;
-    size_t remaining;
-
-    if (s == NULL || s->pending == NULL || s->delivered == NULL) {
-        return;
-    }
-    if (s->pending->count > SIZE_MAX - s->delivered->segment_count) {
-        s->self_window = 0;
-        return;
-    }
-    used = s->pending->count + s->delivered->segment_count;
-    if (used >= MIERU_SESSION_QUEUE_CAPACITY) {
-        s->self_window = 0;
-        return;
-    }
-    remaining = MIERU_SESSION_QUEUE_CAPACITY - used;
-    s->self_window = (uint16_t)remaining;
 }
 
 static mieru_output_node_t *output_node_new(
@@ -194,8 +128,18 @@ static void output_append_chain(mieru_session_output_queue_t *queue,
     queue->count += count;
 }
 
+static void output_prepend(mieru_session_output_queue_t *queue,
+                           mieru_output_node_t *node) {
+    node->next = queue->head;
+    queue->head = node;
+    if (queue->tail == NULL) {
+        queue->tail = node;
+    }
+    queue->count++;
+}
+
 static int queue_control(mieru_session_t *s, uint8_t protocol,
-                         uint8_t status_code) {
+                         uint8_t status_code, int prepend) {
     mieru_output_node_t *node;
 
     if (s == NULL || s->outgoing == NULL ||
@@ -208,27 +152,64 @@ static int queue_control(mieru_session_t *s, uint8_t protocol,
     if (node == NULL) {
         return MIERU_SESSION_ERR_NOMEM;
     }
-    output_append_chain(s->outgoing, node, node, 1);
+    if (prepend) {
+        output_prepend(s->outgoing, node);
+    } else {
+        output_append_chain(s->outgoing, node, node, 1);
+    }
     s->send_next_seq++;
     return MIERU_SESSION_OK;
 }
 
-static int queue_ack(mieru_session_t *s) {
-    mieru_output_node_t *node;
-    uint32_t seq;
+static mieru_data_node_t *data_node_new(const uint8_t *data, size_t len) {
+    mieru_data_node_t *node;
 
-    if (s == NULL || s->outgoing == NULL ||
-        s->outgoing->count >= MIERU_SESSION_QUEUE_CAPACITY) {
+    if (len == 0 || data == NULL) {
+        return NULL;
+    }
+    node = calloc(1, sizeof(*node));
+    if (node == NULL) {
+        return NULL;
+    }
+    node->value.data = copy_payload(data, len);
+    if (node->value.data == NULL) {
+        free(node);
+        return NULL;
+    }
+    node->value.len = len;
+    return node;
+}
+
+static int append_delivered(mieru_session_t *s, const uint8_t *data,
+                            size_t len, int notify) {
+    mieru_data_node_t *node;
+
+    if (len == 0) {
+        return MIERU_SESSION_OK;
+    }
+    if (s == NULL || s->delivered == NULL || data == NULL) {
+        return MIERU_SESSION_ERR_INVALID;
+    }
+    if (s->delivered->count >= MIERU_SESSION_QUEUE_CAPACITY) {
         return MIERU_SESSION_ERR_LIMIT;
     }
-    seq = s->send_next_seq == 0 ? 0 : s->send_next_seq - 1;
-    node = output_node_new(MIERU_PROTOCOL_ACK_SERVER_TO_CLIENT, s->id,
-                           seq, 0, 0, NULL, 0);
+    node = data_node_new(data, len);
     if (node == NULL) {
         return MIERU_SESSION_ERR_NOMEM;
     }
-    output_append_chain(s->outgoing, node, node, 1);
-    s->keepalive_queued = 1;
+    if (s->delivered->tail != NULL) {
+        s->delivered->tail->next = node;
+    } else {
+        s->delivered->head = node;
+    }
+    s->delivered->tail = node;
+    s->delivered->count++;
+
+    if (notify && s->callbacks.on_upstream_data != NULL) {
+        s->callbacks.on_upstream_data(s, node->value.data,
+                                      node->value.len,
+                                      s->callbacks.ctx);
+    }
     return MIERU_SESSION_OK;
 }
 
@@ -243,48 +224,159 @@ static void notify_upstream_close(mieru_session_t *s, uint8_t status_code) {
     }
 }
 
-static int session_fail(mieru_session_t *s, int error, uint64_t now_ms) {
+/* Protocol and egress failures match closeWithError(err): no wire output and
+ * immediate closure.  Already-delivered receive data is intentionally retained
+ * because Go permits Read after close. */
+static int session_fail(mieru_session_t *s, int error) {
+    int notify_error = 0;
+
     if (s == NULL) {
         return error;
     }
-    if (now_ms >= s->last_active_ms) {
-        s->last_active_ms = now_ms;
-    }
+    output_clear(s);
+    s->socks_buffer_len = 0;
+    s->upstream_ready = 0;
+    s->state = MIERU_SESSION_CLOSED;
+    s->close_requested = 1;
     if (s->last_error == 0) {
         s->last_error = error;
-        if (s->callbacks.on_session_error != NULL) {
-            s->callbacks.on_session_error(s, error, s->callbacks.ctx);
+        notify_error = 1;
+    }
+
+    if (notify_error && s->callbacks.on_session_error != NULL) {
+        s->callbacks.on_session_error(s, error, s->callbacks.ctx);
+    }
+    notify_upstream_close(s, s->status_code);
+    return error;
+}
+
+static int consume_client_bytes(mieru_session_t *s,
+                                const uint8_t *payload,
+                                size_t payload_len) {
+    uint8_t *combined = NULL;
+    const uint8_t *parse_input;
+    size_t total_len;
+    size_t remaining_len;
+    mieru_socks_request_t target;
+    int consumed;
+    int rc;
+
+    if (s->has_target) {
+        rc = append_delivered(s, payload, payload_len, 1);
+        return rc == MIERU_SESSION_OK ? rc : session_fail(s, rc);
+    }
+    if (payload_len > SIZE_MAX - s->socks_buffer_len) {
+        return session_fail(s, MIERU_SESSION_ERR_LIMIT);
+    }
+    total_len = s->socks_buffer_len + payload_len;
+    if (total_len != 0) {
+        combined = malloc(total_len);
+        if (combined == NULL) {
+            return session_fail(s, MIERU_SESSION_ERR_NOMEM);
+        }
+        if (s->socks_buffer_len != 0) {
+            memcpy(combined, s->socks_buffer, s->socks_buffer_len);
+        }
+        if (payload_len != 0) {
+            memcpy(combined + s->socks_buffer_len, payload, payload_len);
+        }
+        parse_input = combined;
+    } else {
+        /* A non-NULL pointer lets the SOCKS parser classify zero bytes as
+         * NEED_MORE rather than a bad API call. */
+        parse_input = s->socks_buffer;
+    }
+
+    consumed = mieru_socks_read_request(parse_input, total_len, &target);
+    if (consumed == MIERU_SOCKS_ERR_NEED_MORE) {
+        if (total_len > sizeof(s->socks_buffer)) {
+            free(combined);
+            return session_fail(s, MIERU_SESSION_ERR_PROTOCOL);
+        }
+        if (total_len != 0) {
+            memcpy(s->socks_buffer, parse_input, total_len);
+        }
+        s->socks_buffer_len = total_len;
+        free(combined);
+        return MIERU_SESSION_OK;
+    }
+    if (consumed < 0 || (size_t)consumed > total_len ||
+        target.cmd != MIERU_SOCKS_CMD_CONNECT) {
+        free(combined);
+        return session_fail(s, MIERU_SESSION_ERR_PROTOCOL);
+    }
+
+    remaining_len = total_len - (size_t)consumed;
+    if (remaining_len != 0) {
+        rc = append_delivered(s, parse_input + consumed,
+                              remaining_len, 0);
+        if (rc != MIERU_SESSION_OK) {
+            free(combined);
+            return session_fail(s, rc);
         }
     }
-    if (s->state != MIERU_SESSION_CLOSED) {
-        pending_clear(s->pending);
-        output_clear(s);
-        update_self_window(s);
-        s->state = MIERU_SESSION_CLOSING;
-        s->close_after_flush = 0;
-        (void)queue_control(s, MIERU_PROTOCOL_CLOSE_SESSION_REQUEST,
-                            s->status_code);
-        notify_upstream_close(s, s->status_code);
+    s->target = target;
+    s->has_target = 1;
+    s->connect_notified = 1;
+    s->socks_buffer_len = 0;
+    free(combined);
+
+    if (s->callbacks.on_upstream_connect != NULL) {
+        s->callbacks.on_upstream_connect(s, &s->target,
+                                         s->callbacks.ctx);
     }
-    return error;
+    if (s->state == MIERU_SESSION_CLOSED && s->last_error != 0) {
+        return s->last_error;
+    }
+
+    /* The connect hook may consume queued early data or initiate close.  Look
+     * up the queue again after it returns instead of retaining a node pointer
+     * across the callback. */
+    if (remaining_len != 0 && s->state == MIERU_SESSION_ESTABLISHED &&
+        s->callbacks.on_upstream_data != NULL &&
+        s->delivered->head != NULL) {
+        mieru_data_node_t *head = s->delivered->head;
+        s->callbacks.on_upstream_data(s, head->value.data,
+                                      head->value.len,
+                                      s->callbacks.ctx);
+    }
+    return MIERU_SESSION_OK;
+}
+
+static int start_graceful_close(mieru_session_t *s, uint8_t status_code,
+                                uint64_t now_ms) {
+    int rc;
+
+    if (s->state == MIERU_SESSION_CLOSED || s->close_requested) {
+        return MIERU_SESSION_DROPPED;
+    }
+    s->close_requested = 1;
+    s->state = MIERU_SESSION_CLOSING;
+    s->status_code = status_code;
+    s->close_started_ms = now_ms;
+    rc = queue_control(s, MIERU_PROTOCOL_CLOSE_SESSION_REQUEST,
+                       status_code, 0);
+    if (rc != MIERU_SESSION_OK) {
+        return session_fail(s, rc);
+    }
+    notify_upstream_close(s, status_code);
+    return MIERU_SESSION_OK;
 }
 
 int mieru_session_init(mieru_session_t *s, uint32_t id,
                        uint64_t initial_now_ms,
                        const mieru_session_callbacks_t *callbacks) {
     mieru_session_t initialized;
-    mieru_segment_queue_t *pending;
     mieru_session_output_queue_t *outgoing;
     mieru_session_data_queue_t *delivered;
 
+    (void)initial_now_ms;
     if (s == NULL || id == 0) {
         return MIERU_SESSION_ERR_INVALID;
     }
-    pending = calloc(1, sizeof(*pending));
     outgoing = calloc(1, sizeof(*outgoing));
     delivered = calloc(1, sizeof(*delivered));
-    if (pending == NULL || outgoing == NULL || delivered == NULL) {
-        free(pending);
+    if (outgoing == NULL || delivered == NULL) {
         free(outgoing);
         free(delivered);
         return MIERU_SESSION_ERR_NOMEM;
@@ -293,14 +385,8 @@ int mieru_session_init(mieru_session_t *s, uint32_t id,
     memset(&initialized, 0, sizeof(initialized));
     initialized.id = id;
     initialized.state = MIERU_SESSION_OPENING;
-    initialized.peer_window = MIERU_SESSION_INITIAL_PEER_WINDOW;
-    initialized.self_window = (uint16_t)MIERU_SESSION_QUEUE_CAPACITY;
-    initialized.pending = pending;
     initialized.outgoing = outgoing;
     initialized.delivered = delivered;
-    initialized.last_active_ms = initial_now_ms;
-    initialized.last_tx_ms = initial_now_ms;
-    initialized.idle_timeout_ms = MIERU_SESSION_IDLE_TIMEOUT_MS;
     initialized.status_code = MIERU_SESSION_STATUS_OK;
     if (callbacks != NULL) {
         initialized.callbacks = *callbacks;
@@ -313,10 +399,8 @@ void mieru_session_destroy(mieru_session_t *s) {
     if (s == NULL) {
         return;
     }
-    pending_clear(s->pending);
     output_clear(s);
     delivered_clear(s->delivered);
-    free(s->pending);
     free(s->outgoing);
     free(s->delivered);
     memset(s, 0, sizeof(*s));
@@ -326,228 +410,70 @@ int mieru_session_handle_open(mieru_session_t *s,
                               const mieru_session_meta_t *meta,
                               const uint8_t *payload, size_t payload_len,
                               uint64_t now_ms) {
-    mieru_socks_request_t target;
-    int consumed;
+    int rc;
 
-    if (s == NULL || meta == NULL ||
-        (payload_len != 0 && payload == NULL)) {
+    if (s == NULL || meta == NULL) {
         return MIERU_SESSION_ERR_INVALID;
     }
-    if (now_ms < s->last_active_ms) {
+    /* The underlay deduplicates by session ID before dispatch.  Mirror that
+     * behavior here as well: once the first open is accepted, do not inspect
+     * any other field or payload from another request for this session. */
+    if (s->open_received &&
+        meta->protocol == MIERU_PROTOCOL_OPEN_SESSION_REQUEST &&
+        meta->session_id == s->id) {
+        return MIERU_SESSION_DROPPED;
+    }
+    if (payload_len != 0 && payload == NULL) {
         return MIERU_SESSION_ERR_INVALID;
     }
     if (meta->protocol != MIERU_PROTOCOL_OPEN_SESSION_REQUEST ||
         meta->session_id != s->id || meta->payload_len != payload_len ||
-        meta->seq == UINT32_MAX) {
-        return session_fail(s, MIERU_SESSION_ERR_PROTOCOL, now_ms);
-    }
-    s->last_active_ms = now_ms;
-    if (s->open_received) {
-        return MIERU_SESSION_DROPPED;
+        payload_len > MIERU_MAX_SESSION_OPEN_PAYLOAD) {
+        return session_fail(s, MIERU_SESSION_ERR_PROTOCOL);
     }
     if (s->state != MIERU_SESSION_OPENING) {
         if (s->state == MIERU_SESSION_CLOSED ||
             s->state == MIERU_SESSION_CLOSING) {
             return MIERU_SESSION_DROPPED;
         }
-        return session_fail(s, MIERU_SESSION_ERR_STATE, now_ms);
+        return session_fail(s, MIERU_SESSION_ERR_STATE);
     }
 
-    consumed = mieru_socks_read_request(payload, payload_len, &target);
-    if (consumed < 0 || (size_t)consumed != payload_len ||
-        target.cmd != MIERU_SOCKS_CMD_CONNECT) {
-        return session_fail(s, MIERU_SESSION_ERR_PROTOCOL, now_ms);
-    }
-
-    s->target = target;
-    s->has_target = 1;
     s->open_received = 1;
-    s->recv_next_seq = meta->seq + 1;
-    s->recv_unack = s->recv_next_seq;
-    if (s->callbacks.on_upstream_connect != NULL) {
-        s->callbacks.on_upstream_connect(s, &s->target,
-                                         s->callbacks.ctx);
+    s->socks_started_ms = now_ms;
+    s->status_code = MIERU_SESSION_STATUS_OK;
+    s->state = MIERU_SESSION_ESTABLISHED;
+    rc = queue_control(s, MIERU_PROTOCOL_OPEN_SESSION_RESPONSE,
+                       MIERU_SESSION_STATUS_OK, 0);
+    if (rc != MIERU_SESSION_OK) {
+        return session_fail(s, rc);
     }
-    return MIERU_SESSION_OK;
+    return consume_client_bytes(s, payload, payload_len);
 }
 
 int mieru_session_upstream_result(mieru_session_t *s, uint8_t status_code,
                                   uint64_t now_ms) {
-    int rc;
-
+    (void)now_ms;
     if (s == NULL) {
         return MIERU_SESSION_ERR_INVALID;
     }
-    if (now_ms < s->last_active_ms || !s->open_received) {
-        return MIERU_SESSION_ERR_INVALID;
-    }
-    if (s->state != MIERU_SESSION_OPENING) {
-        return s->state == MIERU_SESSION_CLOSED ||
-                       s->state == MIERU_SESSION_CLOSING
-                   ? MIERU_SESSION_DROPPED
-                   : MIERU_SESSION_ERR_STATE;
-    }
-    s->status_code = status_code;
-    rc = queue_control(s, MIERU_PROTOCOL_OPEN_SESSION_RESPONSE,
-                       status_code);
-    if (rc != MIERU_SESSION_OK) {
-        return session_fail(s, rc, now_ms);
-    }
-    if (status_code == MIERU_SESSION_STATUS_OK) {
-        s->state = MIERU_SESSION_ESTABLISHED;
-    } else {
-        s->state = MIERU_SESSION_CLOSING;
-        s->close_after_flush = 1;
-        notify_upstream_close(s, status_code);
-    }
-    return MIERU_SESSION_OK;
-}
-
-static int pending_insert(mieru_session_t *s,
-                          const mieru_data_meta_t *meta,
-                          const uint8_t *payload, size_t payload_len) {
-    mieru_pending_segment_t **link = &s->pending->head;
-    mieru_pending_segment_t *node;
-
-    while (*link != NULL && (*link)->seq < meta->seq) {
-        link = &(*link)->next;
-    }
-    if (*link != NULL && (*link)->seq == meta->seq) {
+    if (s->state == MIERU_SESSION_CLOSED ||
+        s->state == MIERU_SESSION_CLOSING) {
         return MIERU_SESSION_DROPPED;
     }
-    node = calloc(1, sizeof(*node));
-    if (node == NULL) {
-        return MIERU_SESSION_ERR_NOMEM;
+    if (s->state != MIERU_SESSION_ESTABLISHED || !s->has_target ||
+        !s->connect_notified) {
+        return MIERU_SESSION_ERR_STATE;
     }
-    node->payload = copy_payload(payload, payload_len);
-    if (payload_len != 0 && node->payload == NULL) {
-        free(node);
-        return MIERU_SESSION_ERR_NOMEM;
+    if (s->upstream_result_received) {
+        return MIERU_SESSION_DROPPED;
     }
-    node->seq = meta->seq;
-    node->unack_seq = meta->unack_seq;
-    node->window_size = meta->window_size;
-    node->fragment = meta->fragment;
-    node->payload_len = payload_len;
-    node->next = *link;
-    *link = node;
-    s->pending->count++;
-    update_self_window(s);
+    s->upstream_result_received = 1;
+    if (status_code != MIERU_SESSION_STATUS_OK) {
+        return session_fail(s, MIERU_SESSION_ERR_UPSTREAM);
+    }
+    s->upstream_ready = 1;
     return MIERU_SESSION_OK;
-}
-
-static int append_delivered(mieru_session_t *s,
-                            mieru_pending_segment_t *first,
-                            size_t segment_count, size_t total_len) {
-    mieru_data_node_t *delivered;
-    mieru_pending_segment_t *node;
-    uint8_t *cursor;
-    size_t i;
-
-    delivered = calloc(1, sizeof(*delivered));
-    if (delivered == NULL) {
-        return MIERU_SESSION_ERR_NOMEM;
-    }
-    delivered->value.data = total_len == 0 ? NULL : malloc(total_len);
-    if (total_len != 0 && delivered->value.data == NULL) {
-        free(delivered);
-        return MIERU_SESSION_ERR_NOMEM;
-    }
-    delivered->value.len = total_len;
-    delivered->segment_count = segment_count;
-    cursor = delivered->value.data;
-    node = first;
-    for (i = 0; i < segment_count; i++) {
-        if (node->payload_len != 0) {
-            memcpy(cursor, node->payload, node->payload_len);
-            cursor += node->payload_len;
-        }
-        node = node->next;
-    }
-
-    if (s->delivered->tail != NULL) {
-        s->delivered->tail->next = delivered;
-    } else {
-        s->delivered->head = delivered;
-    }
-    s->delivered->tail = delivered;
-    s->delivered->count++;
-    s->delivered->segment_count += segment_count;
-    return MIERU_SESSION_OK;
-}
-
-static int drain_pending(mieru_session_t *s) {
-    for (;;) {
-        mieru_pending_segment_t *first = s->pending->head;
-        mieru_pending_segment_t *node;
-        uint8_t first_fragment;
-        size_t segment_count;
-        size_t total_len = 0;
-        size_t i;
-        int rc;
-
-        if (first == NULL || first->seq > s->recv_next_seq) {
-            return MIERU_SESSION_OK;
-        }
-        if (first->seq < s->recv_next_seq) {
-            s->pending->head = first->next;
-            s->pending->count--;
-            free(first->payload);
-            free(first);
-            update_self_window(s);
-            continue;
-        }
-
-        first_fragment = first->fragment;
-        segment_count = (size_t)first_fragment + 1;
-        if (segment_count - 1 > UINT32_MAX - s->recv_next_seq) {
-            return MIERU_SESSION_ERR_PROTOCOL;
-        }
-        node = first;
-        for (i = 0; i < segment_count; i++) {
-            uint32_t expected_seq = s->recv_next_seq + (uint32_t)i;
-            uint8_t expected_fragment =
-                (uint8_t)(first_fragment - (uint8_t)i);
-
-            if (node == NULL || node->seq > expected_seq) {
-                return MIERU_SESSION_OK;
-            }
-            if (node->seq != expected_seq ||
-                node->fragment != expected_fragment) {
-                return MIERU_SESSION_ERR_PROTOCOL;
-            }
-            if (node->payload_len > MIERU_MAX_PAYLOAD - total_len) {
-                return MIERU_SESSION_ERR_LIMIT;
-            }
-            total_len += node->payload_len;
-            node = node->next;
-        }
-
-        rc = append_delivered(s, first, segment_count, total_len);
-        if (rc != MIERU_SESSION_OK) {
-            return rc;
-        }
-        for (i = 0; i < segment_count; i++) {
-            mieru_pending_segment_t *next = first->next;
-            s->peer_unack = first->unack_seq;
-            s->peer_window = first->window_size;
-            free(first->payload);
-            free(first);
-            first = next;
-            s->pending->count--;
-        }
-        s->pending->head = first;
-        s->recv_next_seq += (uint32_t)segment_count;
-        s->recv_unack = s->recv_next_seq;
-        update_self_window(s);
-
-        if (s->callbacks.on_upstream_data != NULL) {
-            mieru_data_node_t *tail = s->delivered->tail;
-            s->callbacks.on_upstream_data(s, tail->value.data,
-                                          tail->value.len,
-                                          s->callbacks.ctx);
-        }
-    }
 }
 
 int mieru_session_handle_data(mieru_session_t *s,
@@ -555,13 +481,10 @@ int mieru_session_handle_data(mieru_session_t *s,
                               const uint8_t *payload, size_t payload_len,
                               uint64_t now_ms) {
     int low_entropy;
-    int rc;
 
+    (void)now_ms;
     if (s == NULL || meta == NULL ||
         (payload_len != 0 && payload == NULL)) {
-        return MIERU_SESSION_ERR_INVALID;
-    }
-    if (now_ms < s->last_active_ms) {
         return MIERU_SESSION_ERR_INVALID;
     }
     low_entropy =
@@ -571,61 +494,36 @@ int mieru_session_handle_data(mieru_session_t *s,
         meta->session_id != s->id || payload_len > MIERU_MAX_PAYLOAD ||
         (!low_entropy && meta->payload_len != payload_len) ||
         (low_entropy && meta->le_extracted_len != payload_len)) {
-        return session_fail(s, MIERU_SESSION_ERR_PROTOCOL, now_ms);
+        return session_fail(s, MIERU_SESSION_ERR_PROTOCOL);
     }
-    s->last_active_ms = now_ms;
-    s->peer_unack = meta->unack_seq;
-    s->peer_window = meta->window_size;
     if (s->state == MIERU_SESSION_CLOSED ||
         s->state == MIERU_SESSION_CLOSING) {
         return MIERU_SESSION_DROPPED;
     }
-    if (s->state != MIERU_SESSION_ESTABLISHED) {
-        return session_fail(s, MIERU_SESSION_ERR_STATE, now_ms);
+    if (s->state != MIERU_SESSION_ESTABLISHED || !s->open_received) {
+        return session_fail(s, MIERU_SESSION_ERR_STATE);
     }
-    if (meta->seq < s->recv_next_seq) {
-        return MIERU_SESSION_DROPPED;
-    }
-    if (s->self_window == 0) {
-        return MIERU_SESSION_DROPPED;
-    }
-
-    rc = pending_insert(s, meta, payload, payload_len);
-    if (rc == MIERU_SESSION_DROPPED) {
-        return rc;
-    }
-    if (rc != MIERU_SESSION_OK) {
-        return session_fail(s, rc, now_ms);
-    }
-    rc = drain_pending(s);
-    if (rc != MIERU_SESSION_OK) {
-        return session_fail(s, rc == MIERU_SESSION_ERR_LIMIT
-                                   ? MIERU_SESSION_ERR_PROTOCOL
-                                   : rc,
-                            now_ms);
-    }
-    return MIERU_SESSION_OK;
+    return consume_client_bytes(s, payload, payload_len);
 }
 
 int mieru_session_handle_ack(mieru_session_t *s,
                              const mieru_data_meta_t *meta,
                              uint64_t now_ms) {
+    (void)now_ms;
     if (s == NULL || meta == NULL) {
-        return MIERU_SESSION_ERR_INVALID;
-    }
-    if (now_ms < s->last_active_ms) {
         return MIERU_SESSION_ERR_INVALID;
     }
     if (meta->protocol != MIERU_PROTOCOL_ACK_CLIENT_TO_SERVER ||
         meta->session_id != s->id) {
-        return session_fail(s, MIERU_SESSION_ERR_PROTOCOL, now_ms);
+        return session_fail(s, MIERU_SESSION_ERR_PROTOCOL);
     }
-    s->last_active_ms = now_ms;
-    if (s->state == MIERU_SESSION_CLOSED) {
+    if (s->state == MIERU_SESSION_CLOSED ||
+        s->state == MIERU_SESSION_CLOSING) {
         return MIERU_SESSION_DROPPED;
     }
-    s->peer_unack = meta->unack_seq;
-    s->peer_window = meta->window_size;
+    if (s->state != MIERU_SESSION_ESTABLISHED || !s->open_received) {
+        return session_fail(s, MIERU_SESSION_ERR_STATE);
+    }
     return MIERU_SESSION_OK;
 }
 
@@ -637,47 +535,36 @@ int mieru_session_handle_close(mieru_session_t *s,
     if (s == NULL || meta == NULL) {
         return MIERU_SESSION_ERR_INVALID;
     }
-    if (now_ms < s->last_active_ms) {
-        return MIERU_SESSION_ERR_INVALID;
-    }
     if ((meta->protocol != MIERU_PROTOCOL_CLOSE_SESSION_REQUEST &&
          meta->protocol != MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE) ||
         meta->session_id != s->id) {
-        return session_fail(s, MIERU_SESSION_ERR_PROTOCOL, now_ms);
+        return session_fail(s, MIERU_SESSION_ERR_PROTOCOL);
     }
-    s->last_active_ms = now_ms;
     if (s->state == MIERU_SESSION_CLOSED) {
         return MIERU_SESSION_DROPPED;
     }
 
-    pending_clear(s->pending);
-    update_self_window(s);
-    if (meta->protocol == MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE) {
-        output_clear(s);
-        s->state = MIERU_SESSION_CLOSED;
-        s->close_after_flush = 0;
-        notify_upstream_close(s, meta->status_code);
+    if (meta->protocol == MIERU_PROTOCOL_CLOSE_SESSION_REQUEST) {
+        if (s->remote_close_seen) {
+            return MIERU_SESSION_DROPPED;
+        }
+        s->remote_close_seen = 1;
+        /* Go writes this response directly before starting local Close().
+         * Prepending preserves that best-effort ordering over queued data. */
+        rc = queue_control(s, MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE,
+                           MIERU_SESSION_STATUS_OK, 1);
+        if (rc != MIERU_SESSION_OK) {
+            return session_fail(s, rc);
+        }
+        if (!s->close_requested) {
+            return start_graceful_close(s, meta->status_code, now_ms);
+        }
         return MIERU_SESSION_OK;
     }
 
-    output_clear(s);
-    s->state = MIERU_SESSION_CLOSING;
-    s->status_code = meta->status_code;
-    rc = queue_control(s, MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE,
-                       MIERU_SESSION_STATUS_OK);
-    if (rc != MIERU_SESSION_OK) {
-        s->state = MIERU_SESSION_CLOSED;
-        if (s->last_error == 0) {
-            s->last_error = rc;
-            if (s->callbacks.on_session_error != NULL) {
-                s->callbacks.on_session_error(s, rc, s->callbacks.ctx);
-            }
-        }
-        notify_upstream_close(s, meta->status_code);
-        return rc;
+    if (!s->close_requested) {
+        return start_graceful_close(s, meta->status_code, now_ms);
     }
-    s->close_after_flush = 1;
-    notify_upstream_close(s, meta->status_code);
     return MIERU_SESSION_OK;
 }
 
@@ -692,20 +579,18 @@ int mieru_session_queue_upstream_data(mieru_session_t *s,
     size_t offset;
     uint32_t seq;
 
+    (void)now_ms;
     if (s == NULL || (len != 0 && data == NULL)) {
         return MIERU_SESSION_ERR_INVALID;
     }
-    if (now_ms < s->last_tx_ms) {
-        return MIERU_SESSION_ERR_INVALID;
-    }
-    if (len == 0) {
-        return MIERU_SESSION_OK;
-    }
-    if (s->state != MIERU_SESSION_ESTABLISHED) {
+    if (s->state != MIERU_SESSION_ESTABLISHED || !s->upstream_ready) {
         return s->state == MIERU_SESSION_CLOSED ||
                        s->state == MIERU_SESSION_CLOSING
                    ? MIERU_SESSION_DROPPED
                    : MIERU_SESSION_ERR_STATE;
+    }
+    if (len == 0) {
+        return MIERU_SESSION_OK;
     }
     if (max_fragment_payload == 0 ||
         max_fragment_payload > MIERU_MAX_PAYLOAD) {
@@ -726,6 +611,7 @@ int mieru_session_queue_upstream_data(mieru_session_t *s,
         remaining -= pdu_len;
     }
     if (s->outgoing == NULL ||
+        s->outgoing->count >= MIERU_SESSION_QUEUE_CAPACITY ||
         needed >= MIERU_SESSION_QUEUE_CAPACITY - s->outgoing->count ||
         needed > UINT32_MAX - s->send_next_seq) {
         return MIERU_SESSION_ERR_LIMIT;
@@ -778,72 +664,34 @@ int mieru_session_queue_upstream_data(mieru_session_t *s,
 
 int mieru_session_close(mieru_session_t *s, uint8_t status_code,
                         uint64_t now_ms) {
-    int rc;
-
-    if (s == NULL || now_ms < s->last_tx_ms) {
+    if (s == NULL) {
         return MIERU_SESSION_ERR_INVALID;
     }
     if (s->state == MIERU_SESSION_CLOSED ||
-        s->state == MIERU_SESSION_CLOSING) {
+        s->state == MIERU_SESSION_CLOSING || s->close_requested) {
         return MIERU_SESSION_DROPPED;
     }
-    s->status_code = status_code;
-    s->state = MIERU_SESSION_CLOSING;
-    rc = queue_control(s, MIERU_PROTOCOL_CLOSE_SESSION_REQUEST,
-                       status_code);
-    if (rc != MIERU_SESSION_OK) {
-        s->state = MIERU_SESSION_CLOSED;
-        if (s->last_error == 0) {
-            s->last_error = rc;
-            if (s->callbacks.on_session_error != NULL) {
-                s->callbacks.on_session_error(s, rc, s->callbacks.ctx);
-            }
-        }
-        notify_upstream_close(s, status_code);
-        return rc;
-    }
-    notify_upstream_close(s, status_code);
-    return MIERU_SESSION_OK;
+    return start_graceful_close(s, status_code, now_ms);
 }
 
 int mieru_session_tick(mieru_session_t *s, uint64_t now_ms) {
-    int rc;
-
-    if (s == NULL || now_ms < s->last_active_ms ||
-        now_ms < s->last_tx_ms) {
+    if (s == NULL) {
         return MIERU_SESSION_ERR_INVALID;
     }
-    if (s->state == MIERU_SESSION_CLOSED ||
-        s->state == MIERU_SESSION_CLOSING) {
-        return MIERU_SESSION_OK;
+    if (s->state == MIERU_SESSION_ESTABLISHED && s->open_received &&
+        !s->has_target && now_ms >= s->socks_started_ms &&
+        now_ms - s->socks_started_ms >=
+            MIERU_SESSION_SOCKS_READ_TIMEOUT_MS) {
+        return session_fail(s, MIERU_SESSION_ERR_TIMEOUT);
     }
-    if (now_ms - s->last_active_ms > s->idle_timeout_ms) {
-        if (s->last_error == 0) {
-            s->last_error = MIERU_SESSION_ERR_IDLE;
-            if (s->callbacks.on_session_error != NULL) {
-                s->callbacks.on_session_error(
-                    s, MIERU_SESSION_ERR_IDLE, s->callbacks.ctx);
-            }
-        }
-        pending_clear(s->pending);
+    if (s->state == MIERU_SESSION_CLOSING && s->close_requested &&
+        now_ms >= s->close_started_ms &&
+        now_ms - s->close_started_ms >=
+            MIERU_SESSION_CLOSE_FLUSH_TIMEOUT_MS) {
         output_clear(s);
-        update_self_window(s);
-        s->state = MIERU_SESSION_CLOSING;
-        rc = queue_control(s, MIERU_PROTOCOL_CLOSE_SESSION_REQUEST,
-                           s->status_code);
-        if (rc != MIERU_SESSION_OK) {
-            s->state = MIERU_SESSION_CLOSED;
-        }
-        notify_upstream_close(s, s->status_code);
-        return MIERU_SESSION_IDLE;
-    }
-    if (s->state == MIERU_SESSION_ESTABLISHED &&
-        !s->keepalive_queued &&
-        now_ms - s->last_tx_ms > MIERU_SESSION_HEARTBEAT_INTERVAL_MS) {
-        rc = queue_ack(s);
-        if (rc != MIERU_SESSION_OK && rc != MIERU_SESSION_ERR_LIMIT) {
-            return session_fail(s, rc, now_ms);
-        }
+        s->socks_buffer_len = 0;
+        s->upstream_ready = 0;
+        s->state = MIERU_SESSION_CLOSED;
     }
     return MIERU_SESSION_OK;
 }
@@ -853,15 +701,12 @@ int mieru_session_pop_output(mieru_session_t *s,
                              uint64_t now_ms) {
     mieru_output_node_t *node;
 
-    if (s == NULL || out == NULL || s->outgoing == NULL ||
-        now_ms < s->last_tx_ms) {
+    (void)now_ms;
+    if (s == NULL || out == NULL || s->outgoing == NULL) {
         return MIERU_SESSION_ERR_INVALID;
     }
     node = s->outgoing->head;
     if (node == NULL) {
-        return MIERU_SESSION_AGAIN;
-    }
-    if (is_data_output(node->value.protocol) && s->peer_window == 0) {
         return MIERU_SESSION_AGAIN;
     }
 
@@ -870,21 +715,14 @@ int mieru_session_pop_output(mieru_session_t *s,
         s->outgoing->tail = NULL;
     }
     s->outgoing->count--;
-    if (is_data_ack_output(node->value.protocol)) {
-        node->value.unack_seq = s->recv_next_seq;
-        node->value.window_size = s->self_window;
-    }
     *out = node->value;
     node->value.payload = NULL;
-    s->last_tx_ms = now_ms;
-    if (node->value.protocol == MIERU_PROTOCOL_ACK_SERVER_TO_CLIENT) {
-        s->keepalive_queued = 0;
-    }
-    if (s->close_after_flush &&
-        (node->value.protocol == MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE ||
-         (node->value.protocol == MIERU_PROTOCOL_OPEN_SESSION_RESPONSE &&
-          node->value.status_code != MIERU_SESSION_STATUS_OK))) {
-        s->close_after_flush = 0;
+
+    if (out->protocol == MIERU_PROTOCOL_CLOSE_SESSION_REQUEST &&
+        s->state == MIERU_SESSION_CLOSING && s->close_requested) {
+        output_clear(s);
+        s->socks_buffer_len = 0;
+        s->upstream_ready = 0;
         s->state = MIERU_SESSION_CLOSED;
     }
     free(node);
@@ -914,11 +752,9 @@ int mieru_session_pop_data(mieru_session_t *s, mieru_session_data_t *data) {
         s->delivered->tail = NULL;
     }
     s->delivered->count--;
-    s->delivered->segment_count -= node->segment_count;
     *data = node->value;
     node->value.data = NULL;
     free(node);
-    update_self_window(s);
     return MIERU_SESSION_OK;
 }
 
@@ -928,10 +764,6 @@ void mieru_session_data_release(mieru_session_data_t *data) {
     }
     free(data->data);
     memset(data, 0, sizeof(*data));
-}
-
-size_t mieru_session_pending_count(const mieru_session_t *s) {
-    return s != NULL && s->pending != NULL ? s->pending->count : 0;
 }
 
 size_t mieru_session_output_count(const mieru_session_t *s) {

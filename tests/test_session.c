@@ -1,9 +1,9 @@
-/* Pure-memory tests for src/mieru_session.c.
+/* Pure-memory tests for the stream session state machine.
  *
- * Ground truth names point at mieru v3.36 pkg/protocol/session.go:
- * writeChunk uses increasing seq + fragment countdown, moveRecvBufToRecvQueue
- * advances nextRecv only across contiguous seq, and data/ACK unAckSeq means all
- * sequences strictly below it are acknowledged.
+ * The expected behavior follows mieru v3.36's StreamTransport path: TCP
+ * already provides ordering, so data is a FIFO byte stream.  Packet-only
+ * reordering, cumulative ACK, receive-window gating, heartbeat, and idle
+ * timeout behavior must not leak into this component.
  */
 #include <stdio.h>
 #include <string.h>
@@ -32,9 +32,18 @@ static void check_size(const char *name, size_t got, size_t want) {
     }
 }
 
+static void check_true(const char *name, int condition) {
+    if (!condition) {
+        printf("FAIL %s\n", name);
+        failures++;
+    } else {
+        printf("ok   %s\n", name);
+    }
+}
+
 static void check_bytes(const char *name, const uint8_t *got,
                         const uint8_t *want, size_t len) {
-    if (memcmp(got, want, len) != 0) {
+    if (got == NULL || want == NULL || memcmp(got, want, len) != 0) {
         printf("FAIL %s: bytes differ\n", name);
         failures++;
     } else {
@@ -52,45 +61,136 @@ typedef struct {
     size_t data_len;
     uint8_t close_status;
     int error;
+
+    int reenter_connect;
+    int reenter_data;
+    int reenter_close;
+    int reenter_error;
+    uint64_t callback_now_ms;
+
+    mieru_session_state_t observed_connect_state;
+    int observed_connect_has_target;
+    size_t observed_connect_output_count;
+    int connect_pop_rc;
+    uint8_t connect_pop_protocol;
+    int connect_close_rc;
+
+    mieru_session_state_t observed_data_state;
+    size_t observed_data_queue_count;
+    int data_pop_rc;
+    uint8_t data_pop_bytes[32];
+    size_t data_pop_len;
+    int data_close_rc;
+
+    mieru_session_state_t observed_close_state;
+    int close_pop_rc;
+    uint8_t close_pop_bytes[32];
+    size_t close_pop_len;
+    int close_close_rc;
+
+    mieru_session_state_t observed_error_state;
+    size_t observed_error_output_count;
+    int error_pop_rc;
+    int error_close_rc;
 } callback_log_t;
 
 static void on_upstream_connect(mieru_session_t *s,
                                 const mieru_socks_request_t *target,
                                 void *ctx) {
     callback_log_t *log = ctx;
-    (void)s;
+
     log->connect_calls++;
     log->target = *target;
+    log->observed_connect_state = s->state;
+    log->observed_connect_has_target = s->has_target;
+    log->observed_connect_output_count = mieru_session_output_count(s);
+    if (log->reenter_connect) {
+        mieru_session_output_t out;
+        memset(&out, 0, sizeof(out));
+        log->connect_pop_rc = mieru_session_pop_output(
+            s, &out, log->callback_now_ms);
+        if (log->connect_pop_rc == MIERU_SESSION_OK) {
+            log->connect_pop_protocol = out.protocol;
+            mieru_session_output_release(&out);
+        }
+        log->connect_close_rc = mieru_session_close(
+            s, MIERU_SESSION_STATUS_OK, log->callback_now_ms + 1);
+    }
 }
 
 static void on_upstream_data(mieru_session_t *s, const uint8_t *data,
                              size_t len, void *ctx) {
     callback_log_t *log = ctx;
-    (void)s;
+
     log->data_calls++;
     if (len <= sizeof(log->data) - log->data_len) {
         memcpy(log->data + log->data_len, data, len);
         log->data_len += len;
+    }
+    log->observed_data_state = s->state;
+    log->observed_data_queue_count = mieru_session_data_count(s);
+    if (log->reenter_data) {
+        mieru_session_data_t popped;
+        memset(&popped, 0, sizeof(popped));
+        log->data_pop_rc = mieru_session_pop_data(s, &popped);
+        if (log->data_pop_rc == MIERU_SESSION_OK) {
+            log->data_pop_len = popped.len;
+            if (popped.len <= sizeof(log->data_pop_bytes)) {
+                memcpy(log->data_pop_bytes, popped.data, popped.len);
+            }
+            mieru_session_data_release(&popped);
+        }
+        log->data_close_rc = mieru_session_close(
+            s, MIERU_SESSION_STATUS_OK, log->callback_now_ms);
     }
 }
 
 static void on_upstream_close(mieru_session_t *s, uint8_t status_code,
                               void *ctx) {
     callback_log_t *log = ctx;
-    (void)s;
+
     log->close_calls++;
     log->close_status = status_code;
+    log->observed_close_state = s->state;
+    if (log->reenter_close) {
+        mieru_session_data_t popped;
+        memset(&popped, 0, sizeof(popped));
+        log->close_pop_rc = mieru_session_pop_data(s, &popped);
+        if (log->close_pop_rc == MIERU_SESSION_OK) {
+            log->close_pop_len = popped.len;
+            if (popped.len <= sizeof(log->close_pop_bytes)) {
+                memcpy(log->close_pop_bytes, popped.data, popped.len);
+            }
+            mieru_session_data_release(&popped);
+        }
+        log->close_close_rc = mieru_session_close(
+            s, status_code, log->callback_now_ms);
+    }
 }
 
 static void on_session_error(mieru_session_t *s, int error, void *ctx) {
     callback_log_t *log = ctx;
-    (void)s;
+
     log->error_calls++;
     log->error = error;
+    log->observed_error_state = s->state;
+    log->observed_error_output_count = mieru_session_output_count(s);
+    if (log->reenter_error) {
+        mieru_session_output_t out;
+        memset(&out, 0, sizeof(out));
+        log->error_pop_rc = mieru_session_pop_output(
+            s, &out, log->callback_now_ms);
+        if (log->error_pop_rc == MIERU_SESSION_OK) {
+            mieru_session_output_release(&out);
+        }
+        log->error_close_rc = mieru_session_close(
+            s, MIERU_SESSION_STATUS_OK, log->callback_now_ms);
+    }
 }
 
 static mieru_session_callbacks_t callbacks(callback_log_t *log) {
     mieru_session_callbacks_t cb;
+
     memset(&cb, 0, sizeof(cb));
     cb.on_upstream_connect = on_upstream_connect;
     cb.on_upstream_data = on_upstream_data;
@@ -104,6 +204,7 @@ static mieru_session_meta_t session_meta(uint8_t protocol, uint32_t id,
                                          uint32_t seq, uint8_t status,
                                          size_t payload_len) {
     mieru_session_meta_t meta;
+
     memset(&meta, 0, sizeof(meta));
     meta.protocol = protocol;
     meta.session_id = id;
@@ -118,6 +219,7 @@ static mieru_data_meta_t data_meta(uint8_t protocol, uint32_t id,
                                    uint16_t window, uint8_t fragment,
                                    size_t payload_len) {
     mieru_data_meta_t meta;
+
     memset(&meta, 0, sizeof(meta));
     meta.protocol = protocol;
     meta.session_id = id;
@@ -138,18 +240,20 @@ static const uint8_t connect_v4[] = {
 
 static int init_session(mieru_session_t *s, callback_log_t *log,
                         uint32_t id, uint64_t now_ms) {
-    mieru_session_callbacks_t cb = callbacks(log);
+    mieru_session_callbacks_t cb;
+
     memset(s, 0, sizeof(*s));
     memset(log, 0, sizeof(*log));
+    cb = callbacks(log);
     return mieru_session_init(s, id, now_ms, &cb);
 }
 
-static int open_session(mieru_session_t *s, uint64_t now_ms) {
+static int open_session(mieru_session_t *s, const uint8_t *payload,
+                        size_t payload_len, uint64_t now_ms) {
     mieru_session_meta_t open = session_meta(
-        MIERU_PROTOCOL_OPEN_SESSION_REQUEST, s->id, 0, 0,
-        sizeof(connect_v4));
-    return mieru_session_handle_open(s, &open, connect_v4,
-                                     sizeof(connect_v4), now_ms);
+        MIERU_PROTOCOL_OPEN_SESSION_REQUEST, s->id, 17, 99, payload_len);
+
+    return mieru_session_handle_open(s, &open, payload, payload_len, now_ms);
 }
 
 static int establish_session(mieru_session_t *s, callback_log_t *log,
@@ -161,7 +265,7 @@ static int establish_session(mieru_session_t *s, callback_log_t *log,
     if (rc != MIERU_SESSION_OK) {
         return rc;
     }
-    rc = open_session(s, now_ms + 1);
+    rc = open_session(s, connect_v4, sizeof(connect_v4), now_ms + 1);
     if (rc != MIERU_SESSION_OK) {
         return rc;
     }
@@ -175,7 +279,8 @@ static int establish_session(mieru_session_t *s, callback_log_t *log,
     if (rc != MIERU_SESSION_OK) {
         return rc;
     }
-    if (out.protocol != MIERU_PROTOCOL_OPEN_SESSION_RESPONSE) {
+    if (out.protocol != MIERU_PROTOCOL_OPEN_SESSION_RESPONSE ||
+        out.status_code != MIERU_SESSION_STATUS_OK) {
         mieru_session_output_release(&out);
         return MIERU_SESSION_ERR_PROTOCOL;
     }
@@ -183,381 +288,363 @@ static int establish_session(mieru_session_t *s, callback_log_t *log,
     return MIERU_SESSION_OK;
 }
 
-static void test_open_lifecycle_and_connect_only(void) {
+static void expect_silent_closed(const char *prefix, mieru_session_t *s,
+                                 callback_log_t *log) {
+    mieru_session_output_t out;
+    char name[128];
+
+    snprintf(name, sizeof(name), "%s state is CLOSED", prefix);
+    check_long(name, s->state, MIERU_SESSION_CLOSED);
+    snprintf(name, sizeof(name), "%s output queue is empty", prefix);
+    check_size(name, mieru_session_output_count(s), 0);
+    memset(&out, 0xa5, sizeof(out));
+    snprintf(name, sizeof(name), "%s emits no protocol segment", prefix);
+    check_long(name, mieru_session_pop_output(s, &out, UINT64_C(9999999)),
+               MIERU_SESSION_AGAIN);
+    snprintf(name, sizeof(name), "%s error callback once", prefix);
+    check_long(name, log->error_calls, 1);
+    snprintf(name, sizeof(name), "%s close callback once", prefix);
+    check_long(name, log->close_calls, 1);
+}
+
+static void test_open_response_and_duplicate(void) {
     static const uint8_t nul_domain[] = {
         5, 1, 0, 3, 3, 'a', 0, 'b', 0, 80
     };
     static const uint8_t want_host[] = {'a', 0, 'b'};
     mieru_session_t s;
     callback_log_t log;
-    mieru_session_meta_t open;
+    mieru_session_meta_t duplicate;
     mieru_session_output_t out;
-    int rc;
+    uint32_t send_before;
 
     check_long("open init", init_session(&s, &log, 42, 1000),
                MIERU_SESSION_OK);
-    check_long("open initial state", s.state, MIERU_SESSION_OPENING);
-    check_long("open initial peer window", s.peer_window,
-               MIERU_SESSION_INITIAL_PEER_WINDOW);
-    check_long("open initial self window", s.self_window,
-               MIERU_SESSION_QUEUE_CAPACITY);
-
-    open = session_meta(MIERU_PROTOCOL_OPEN_SESSION_REQUEST, 42, 7, 0,
-                        sizeof(nul_domain));
-    rc = mieru_session_handle_open(&s, &open, nul_domain,
-                                   sizeof(nul_domain), 1001);
-    check_long("CONNECT open accepted", rc, MIERU_SESSION_OK);
-    check_long("CONNECT starts one dial", log.connect_calls, 1);
-    check_long("CONNECT remains opening while dial is pending", s.state,
-               MIERU_SESSION_OPENING);
-    check_long("open consumes its sequence", s.recv_next_seq, 8);
-    check_long("open advances advertised unack", s.recv_unack, 8);
-    check_long("callback target host_len is authoritative",
-               (long)log.target.host_len, 3);
-    check_bytes("callback preserves embedded NUL host bytes",
-                (const uint8_t *)log.target.host, want_host,
-                sizeof(want_host));
-    check_long("callback target port", log.target.port, 80);
-
-    check_long("successful upstream result",
-               mieru_session_upstream_result(
-                   &s, MIERU_SESSION_STATUS_OK, 1002),
+    check_long("open starts OPENING", s.state, MIERU_SESSION_OPENING);
+    check_long("legal open accepted immediately",
+               open_session(&s, nul_domain, sizeof(nul_domain), 1001),
                MIERU_SESSION_OK);
-    check_long("successful result establishes", s.state,
+    check_long("open response makes session ESTABLISHED before dial", s.state,
                MIERU_SESSION_ESTABLISHED);
-    check_long("open response allocates seq", s.send_next_seq, 1);
+    check_size("open response queued before dial result",
+               mieru_session_output_count(&s), 1);
+    check_long("SOCKS parse starts one dial", log.connect_calls, 1);
+    check_long("connect callback sees ESTABLISHED",
+               log.observed_connect_state, MIERU_SESSION_ESTABLISHED);
+    check_long("connect callback sees stored target",
+               log.observed_connect_has_target, 1);
+    check_size("connect callback sees queued response",
+               log.observed_connect_output_count, 1);
+    check_long("target host_len is authoritative",
+               (long)log.target.host_len, 3);
+    check_bytes("target preserves embedded NUL", (uint8_t *)log.target.host,
+                want_host, sizeof(want_host));
+    check_long("target port", log.target.port, 80);
+
     memset(&out, 0, sizeof(out));
-    check_long("pop open response",
-               mieru_session_pop_output(&s, &out, 1003),
-               MIERU_SESSION_OK);
+    check_long("pop immediate open response",
+               mieru_session_pop_output(&s, &out, 1002), MIERU_SESSION_OK);
     check_long("open response protocol", out.protocol,
                MIERU_PROTOCOL_OPEN_SESSION_RESPONSE);
-    check_long("open response session id", out.session_id, 42);
-    check_long("open response seq", out.seq, 0);
-    check_long("open response status", out.status_code,
+    check_long("open response status is always zero", out.status_code,
                MIERU_SESSION_STATUS_OK);
+    check_long("open response sequence", out.seq, 0);
     mieru_session_output_release(&out);
+
+    check_long("successful dial adds no protocol response",
+               mieru_session_upstream_result(
+                   &s, MIERU_SESSION_STATUS_OK, 1003),
+               MIERU_SESSION_OK);
+    check_size("dial success leaves output empty",
+               mieru_session_output_count(&s), 0);
+
+    send_before = s.send_next_seq;
+    duplicate = session_meta(MIERU_PROTOCOL_OPEN_SESSION_REQUEST, s.id,
+                             UINT32_MAX, 255, 1);
+    check_long("duplicate open is ignored without parsing",
+               mieru_session_handle_open(
+                   &s, &duplicate, (const uint8_t *)"x", 1, 1),
+               MIERU_SESSION_DROPPED);
+    check_long("duplicate open starts no second dial", log.connect_calls, 1);
+    check_long("duplicate open allocates no response", s.send_next_seq,
+               send_before);
+    duplicate.payload_len = 9;
+    check_long("duplicate open ignores payload validation too",
+               mieru_session_handle_open(&s, &duplicate, NULL, 1, 2),
+               MIERU_SESSION_DROPPED);
+    check_long("duplicate open leaves state unchanged", s.state,
+               MIERU_SESSION_ESTABLISHED);
+    check_size("duplicate open leaves queues unchanged",
+               mieru_session_output_count(&s), 0);
     mieru_session_destroy(&s);
-
-    {
-        uint8_t bind_req[sizeof(connect_v4)];
-        memcpy(bind_req, connect_v4, sizeof(bind_req));
-        bind_req[1] = 2;
-        check_long("BIND init", init_session(&s, &log, 43, 2000),
-                   MIERU_SESSION_OK);
-        open = session_meta(MIERU_PROTOCOL_OPEN_SESSION_REQUEST, 43, 0, 0,
-                            sizeof(bind_req));
-        check_long("BIND rejected in session layer",
-                   mieru_session_handle_open(&s, &open, bind_req,
-                                             sizeof(bind_req), 2001),
-                   MIERU_SESSION_ERR_PROTOCOL);
-        check_long("BIND does not start dial", log.connect_calls, 0);
-        check_long("BIND takes session_error path", log.error_calls, 1);
-        check_long("BIND error reason", log.error,
-                   MIERU_SESSION_ERR_PROTOCOL);
-        check_long("BIND enters closing", s.state, MIERU_SESSION_CLOSING);
-        memset(&out, 0, sizeof(out));
-        check_long("BIND error queues close request",
-                   mieru_session_pop_output(&s, &out, 2002),
-                   MIERU_SESSION_OK);
-        check_long("BIND close protocol", out.protocol,
-                   MIERU_PROTOCOL_CLOSE_SESSION_REQUEST);
-        mieru_session_output_release(&out);
-        mieru_session_destroy(&s);
-    }
-
-    {
-        uint8_t early[sizeof(connect_v4) + 1];
-        memcpy(early, connect_v4, sizeof(connect_v4));
-        early[sizeof(connect_v4)] = 0xee;
-        check_long("early-data init", init_session(&s, &log, 44, 3000),
-                   MIERU_SESSION_OK);
-        open = session_meta(MIERU_PROTOCOL_OPEN_SESSION_REQUEST, 44, 0, 0,
-                            sizeof(early));
-        check_long("v1 rejects bytes after SOCKS target",
-                   mieru_session_handle_open(&s, &open, early,
-                                             sizeof(early), 3001),
-                   MIERU_SESSION_ERR_PROTOCOL);
-        check_long("early data takes error callback", log.error_calls, 1);
-        check_long("early data does not start dial", log.connect_calls, 0);
-        mieru_session_destroy(&s);
-    }
-
-    {
-        check_long("truncated-open init",
-                   init_session(&s, &log, 45, 4000), MIERU_SESSION_OK);
-        open = session_meta(MIERU_PROTOCOL_OPEN_SESSION_REQUEST, 45, 0, 0,
-                            sizeof(connect_v4) - 1);
-        check_long("NEED_MORE is fatal for complete open payload",
-                   mieru_session_handle_open(&s, &open, connect_v4,
-                                             sizeof(connect_v4) - 1, 4001),
-                   MIERU_SESSION_ERR_PROTOCOL);
-        check_long("truncated open takes error callback", log.error_calls, 1);
-        mieru_session_destroy(&s);
-    }
-
-    {
-        mieru_data_meta_t data = data_meta(
-            MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER, 46, 1, 0, 16, 0, 1);
-        check_long("no-early-data init",
-                   init_session(&s, &log, 46, 5000), MIERU_SESSION_OK);
-        check_long("no-early-data open", open_session(&s, 5001),
-                   MIERU_SESSION_OK);
-        check_long("data before upstream establishment rejected",
-                   mieru_session_handle_data(
-                       &s, &data, (const uint8_t *)"x", 1, 5002),
-                   MIERU_SESSION_ERR_STATE);
-        check_long("pre-establishment data enters closing", s.state,
-                   MIERU_SESSION_CLOSING);
-        check_long("pre-establishment data reports error", log.error_calls,
-                   1);
-        mieru_session_destroy(&s);
-    }
 }
 
-static void test_sequence_reordering_and_duplicates(void) {
+static void test_open_stream_accumulation_and_timeout(void) {
+    static const uint8_t tail_and_early[] = {
+        0, 1, 127, 0, 0, 1, 0x01, 0xbb, 'E', 'A', 'R', 'L', 'Y'
+    };
+    mieru_session_t s;
+    callback_log_t log;
+    mieru_data_meta_t data;
+    mieru_session_output_t out;
+    mieru_session_data_t got;
+    int rc;
+
+    check_long("split open init", init_session(&s, &log, 43, 2000),
+               MIERU_SESSION_OK);
+    check_long("empty low-entropy open accepted",
+               open_session(&s, NULL, 0, 2001), MIERU_SESSION_OK);
+    check_long("empty open still establishes protocol session", s.state,
+               MIERU_SESSION_ESTABLISHED);
+    check_long("empty open does not dial yet", log.connect_calls, 0);
+    memset(&out, 0, sizeof(out));
+    check_long("response can flush before SOCKS request is complete",
+               mieru_session_pop_output(&s, &out, 2002), MIERU_SESSION_OK);
+    check_long("early response protocol", out.protocol,
+               MIERU_PROTOCOL_OPEN_SESSION_RESPONSE);
+    check_long("early response status zero", out.status_code, 0);
+    mieru_session_output_release(&out);
+
+    data = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER, s.id, 900,
+                     UINT32_MAX, 0, 231, 2);
+    check_long("first SOCKS bytes arrive in a data segment",
+               mieru_session_handle_data(
+                   &s, &data, connect_v4, 2, 2003),
+               MIERU_SESSION_OK);
+    check_long("partial SOCKS request does not dial", log.connect_calls, 0);
+    check_size("partial SOCKS bytes are not application data",
+               mieru_session_data_count(&s), 0);
+
+    data = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER_LOW_ENTROPY,
+                     s.id, 1, 0, 0, 17, sizeof(tail_and_early));
+    check_long("later data completes SOCKS request and carries early data",
+               mieru_session_handle_data(
+                   &s, &data, tail_and_early, sizeof(tail_and_early), 2004),
+               MIERU_SESSION_OK);
+    check_long("completed SOCKS request starts exactly one dial",
+               log.connect_calls, 1);
+    check_size("bytes after SOCKS request remain readable",
+               mieru_session_data_count(&s), 1);
+    memset(&got, 0, sizeof(got));
+    check_long("pop early application bytes",
+               mieru_session_pop_data(&s, &got), MIERU_SESSION_OK);
+    check_size("early application length", got.len, 5);
+    check_bytes("early application bytes", got.data,
+                (const uint8_t *)"EARLY", 5);
+    mieru_session_data_release(&got);
+    mieru_session_destroy(&s);
+
+    check_long("SOCKS timeout init", init_session(&s, &log, 44, 3000),
+               MIERU_SESSION_OK);
+    check_long("SOCKS timeout empty open",
+               open_session(&s, NULL, 0, 3001), MIERU_SESSION_OK);
+    check_long("SOCKS timeout not early",
+               mieru_session_tick(&s, 13000), MIERU_SESSION_OK);
+    check_long("SOCKS timeout session still established", s.state,
+               MIERU_SESSION_ESTABLISHED);
+    rc = mieru_session_tick(&s, 13001);
+    check_true("SOCKS read deadline reports an error", rc < 0);
+    expect_silent_closed("SOCKS timeout", &s, &log);
+    mieru_session_destroy(&s);
+}
+
+static void test_protocol_and_egress_errors_are_silent(void) {
+    mieru_session_t s;
+    callback_log_t log;
+    mieru_session_meta_t open;
+    mieru_data_meta_t data;
+    uint8_t bad_request[sizeof(connect_v4)];
+
+    memcpy(bad_request, connect_v4, sizeof(bad_request));
+    bad_request[1] = 2; /* BIND */
+    check_long("BIND init", init_session(&s, &log, 45, 4000),
+               MIERU_SESSION_OK);
+    check_long("BIND is a protocol error",
+               open_session(&s, bad_request, sizeof(bad_request), 4001),
+               MIERU_SESSION_ERR_PROTOCOL);
+    check_long("BIND starts no dial", log.connect_calls, 0);
+    expect_silent_closed("BIND", &s, &log);
+    mieru_session_destroy(&s);
+
+    memcpy(bad_request, connect_v4, sizeof(bad_request));
+    bad_request[0] = 4;
+    check_long("malformed SOCKS init", init_session(&s, &log, 46, 5000),
+               MIERU_SESSION_OK);
+    check_long("malformed SOCKS is a protocol error",
+               open_session(&s, bad_request, sizeof(bad_request), 5001),
+               MIERU_SESSION_ERR_PROTOCOL);
+    expect_silent_closed("malformed SOCKS", &s, &log);
+    mieru_session_destroy(&s);
+
+    check_long("wrong-state init", init_session(&s, &log, 47, 6000),
+               MIERU_SESSION_OK);
+    data = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER, s.id, 1,
+                     0, 16, 0, 1);
+    check_long("data before open is a state error",
+               mieru_session_handle_data(
+                   &s, &data, (const uint8_t *)"x", 1, 6001),
+               MIERU_SESSION_ERR_STATE);
+    expect_silent_closed("wrong-state data", &s, &log);
+    mieru_session_destroy(&s);
+
+    check_long("invalid-open-meta init", init_session(&s, &log, 48, 7000),
+               MIERU_SESSION_OK);
+    open = session_meta(MIERU_PROTOCOL_OPEN_SESSION_RESPONSE, s.id, 0, 0,
+                        sizeof(connect_v4));
+    check_long("wrong open protocol rejected silently",
+               mieru_session_handle_open(
+                   &s, &open, connect_v4, sizeof(connect_v4), 7001),
+               MIERU_SESSION_ERR_PROTOCOL);
+    expect_silent_closed("wrong open protocol", &s, &log);
+    mieru_session_destroy(&s);
+
+    check_long("dial-failure init", init_session(&s, &log, 49, 8000),
+               MIERU_SESSION_OK);
+    check_long("dial-failure open",
+               open_session(&s, connect_v4, sizeof(connect_v4), 8001),
+               MIERU_SESSION_OK);
+    check_size("dial-failure initially has open response",
+               mieru_session_output_count(&s), 1);
+    check_true("nonzero dial result is an error",
+               mieru_session_upstream_result(
+                   &s, MIERU_SESSION_STATUS_QUOTA_EXHAUSTED, 8002) < 0);
+    expect_silent_closed("dial failure", &s, &log);
+    mieru_session_destroy(&s);
+}
+
+static void test_stream_fifo_without_packet_mechanisms(void) {
     mieru_session_t s;
     callback_log_t log;
     mieru_data_meta_t meta;
+    mieru_data_meta_t ack;
     mieru_session_data_t got;
+    mieru_session_output_t out;
 
-    check_long("sequence setup", establish_session(&s, &log, 100, 10000),
+    check_long("FIFO setup", establish_session(&s, &log, 100, 10000),
                MIERU_SESSION_OK);
 
-    meta = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER, 100, 1, 0,
-                     4096, 0, 5);
-    check_long("session.go in-order seq delivered",
+    meta = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER, s.id, 300,
+                     UINT32_MAX, 0, 200, 5);
+    check_long("first arrival delivered despite seq/window/fragment fields",
                mieru_session_handle_data(
-                   &s, &meta, (const uint8_t *)"first", 5, 10004),
+                   &s, &meta, (const uint8_t *)"third", 5, 10004),
                MIERU_SESSION_OK);
-    check_long("in-order callback count", log.data_calls, 1);
-    check_size("in-order queue count", mieru_session_data_count(&s), 1);
-    check_long("in-order nextRecv", s.recv_next_seq, 2);
-    check_long("in-order unAckSeq is nextRecv", s.recv_unack, 2);
+    meta = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER, s.id, 2,
+                     7, 0, 0, 6);
+    check_long("lower sequence is appended second",
+               mieru_session_handle_data(
+                   &s, &meta, (const uint8_t *)"second", 6, 10005),
+               MIERU_SESSION_OK);
+    meta = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER, s.id, 300,
+                     8, 0, 255, 5);
+    check_long("duplicate sequence is still stream data",
+               mieru_session_handle_data(
+                   &s, &meta, (const uint8_t *)"again", 5, 10006),
+               MIERU_SESSION_OK);
+    check_long("each arrival notifies upstream", log.data_calls, 3);
+    check_bytes("callback observes TCP arrival order", log.data,
+                (const uint8_t *)"thirdsecondagain", 16);
+    check_size("three FIFO chunks queued", mieru_session_data_count(&s), 3);
 
     memset(&got, 0, sizeof(got));
-    check_long("pop in-order data", mieru_session_pop_data(&s, &got),
+    check_long("pop first arrival", mieru_session_pop_data(&s, &got),
                MIERU_SESSION_OK);
-    check_size("in-order data length", got.len, 5);
-    check_bytes("in-order data bytes", got.data,
-                (const uint8_t *)"first", 5);
-    mieru_session_data_release(&got);
-
-    check_long("session.go duplicate delivered seq dropped",
-               mieru_session_handle_data(
-                   &s, &meta, (const uint8_t *)"other", 5, 10005),
-               MIERU_SESSION_DROPPED);
-    check_long("delivered duplicate has no callback", log.data_calls, 1);
-
-    meta = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER, 100, 3, 0,
-                     4096, 0, 5);
-    check_long("session.go seq3 waits for seq2",
-               mieru_session_handle_data(
-                   &s, &meta, (const uint8_t *)"third", 5, 10006),
-               MIERU_SESSION_OK);
-    check_size("seq3 pending", mieru_session_pending_count(&s), 1);
-    check_long("gap produces no callback", log.data_calls, 1);
-
-    check_long("session.go duplicate pending seq keeps first copy",
-               mieru_session_handle_data(
-                   &s, &meta, (const uint8_t *)"evil!", 5, 10007),
-               MIERU_SESSION_DROPPED);
-    check_size("pending duplicate does not grow queue",
-               mieru_session_pending_count(&s), 1);
-
-    meta = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER, 100, 2, 0,
-                     4096, 0, 6);
-    check_long("session.go gap closure drains seq2 then seq3",
-               mieru_session_handle_data(
-                   &s, &meta, (const uint8_t *)"second", 6, 10008),
-               MIERU_SESSION_OK);
-    check_long("gap closure callback count", log.data_calls, 3);
-    check_bytes("gap closure callback byte order", log.data,
-                (const uint8_t *)"firstsecondthird", 16);
-    check_size("gap closure delivery queue count",
-               mieru_session_data_count(&s), 2);
-    check_size("gap closure pending empty",
-               mieru_session_pending_count(&s), 0);
-    check_long("gap closure nextRecv", s.recv_next_seq, 4);
-    check_long("gap closure advertised unack", s.recv_unack, 4);
-
-    memset(&got, 0, sizeof(got));
-    check_long("pop seq2", mieru_session_pop_data(&s, &got),
-               MIERU_SESSION_OK);
-    check_bytes("seq2 bytes", got.data, (const uint8_t *)"second", 6);
-    mieru_session_data_release(&got);
-    check_long("pop seq3", mieru_session_pop_data(&s, &got),
-               MIERU_SESSION_OK);
-    check_bytes("seq3 first copy won", got.data,
+    check_bytes("first arrival bytes", got.data,
                 (const uint8_t *)"third", 5);
     mieru_session_data_release(&got);
-    check_long("pop empty delivery queue",
-               mieru_session_pop_data(&s, &got), MIERU_SESSION_AGAIN);
-    check_long("reading delivery restores full self window", s.self_window,
-               MIERU_SESSION_QUEUE_CAPACITY);
-    mieru_session_destroy(&s);
-}
-
-static void test_fragment_countdown_reassembly(void) {
-    mieru_session_t s;
-    callback_log_t log;
-    mieru_data_meta_t head;
-    mieru_data_meta_t tail;
-    mieru_session_data_t got;
-
-    check_long("fragment setup", establish_session(&s, &log, 101, 20000),
+    check_long("pop second arrival", mieru_session_pop_data(&s, &got),
                MIERU_SESSION_OK);
-    /* Go writeChunk assigns seq 1/2 and fragment 1/0.  segment.Less compares
-     * seq only; fragment 0 arriving first waits until seq 1 closes the gap. */
-    tail = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER_LOW_ENTROPY,
-                     101, 2, 0, 4096, 0, 3);
-    head = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER_LOW_ENTROPY,
-                     101, 1, 0, 4096, 1, 3);
-    check_long("fragment tail may arrive first",
-               mieru_session_handle_data(
-                   &s, &tail, (const uint8_t *)"def", 3, 20004),
-               MIERU_SESSION_OK);
-    check_long("fragment tail alone not delivered", log.data_calls, 0);
-    check_long("fragment countdown completes PDU",
-               mieru_session_handle_data(
-                   &s, &head, (const uint8_t *)"abc", 3, 20005),
-               MIERU_SESSION_OK);
-    check_long("fragmented PDU delivered once", log.data_calls, 1);
-    check_size("fragmented PDU callback length", log.data_len, 6);
-    check_bytes("fragmented PDU callback order", log.data,
-                (const uint8_t *)"abcdef", 6);
-    check_long("both fragment seq values consumed", s.recv_next_seq, 3);
-    memset(&got, 0, sizeof(got));
-    check_long("pop reassembled PDU", mieru_session_pop_data(&s, &got),
-               MIERU_SESSION_OK);
-    check_size("reassembled PDU length", got.len, 6);
-    check_bytes("reassembled PDU bytes", got.data,
-                (const uint8_t *)"abcdef", 6);
+    check_bytes("second arrival bytes", got.data,
+                (const uint8_t *)"second", 6);
     mieru_session_data_release(&got);
-    mieru_session_destroy(&s);
-
-    check_long("bad-fragment setup",
-               establish_session(&s, &log, 102, 21000), MIERU_SESSION_OK);
-    head = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER, 102, 1, 0,
-                     4096, 2, 1);
-    tail = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER, 102, 2, 0,
-                     4096, 0, 1);
-    check_long("fragment=2 starts incomplete run",
-               mieru_session_handle_data(
-                   &s, &head, (const uint8_t *)"a", 1, 21004),
+    check_long("pop duplicate-seq arrival", mieru_session_pop_data(&s, &got),
                MIERU_SESSION_OK);
-    check_long("countdown discontinuity is protocol error",
-               mieru_session_handle_data(
-                   &s, &tail, (const uint8_t *)"b", 1, 21005),
-               MIERU_SESSION_ERR_PROTOCOL);
-    check_long("bad fragment enters closing", s.state,
-               MIERU_SESSION_CLOSING);
-    check_long("bad fragment reports session error", log.error_calls, 1);
+    check_bytes("duplicate-seq bytes", got.data,
+                (const uint8_t *)"again", 5);
+    mieru_session_data_release(&got);
+
+    ack = data_meta(MIERU_PROTOCOL_ACK_CLIENT_TO_SERVER, s.id, 1,
+                    UINT32_MAX, 0, 0, 0);
+    check_long("stream ACK is an explicit no-op",
+               mieru_session_handle_ack(&s, &ack, 10007),
+               MIERU_SESSION_OK);
+    check_long("queue output after peer advertises zero window",
+               mieru_session_queue_upstream_data(
+                   &s, (const uint8_t *)"reply", 5, 0, 10008),
+               MIERU_SESSION_OK);
+    memset(&out, 0, sizeof(out));
+    check_long("zero peer window does not gate stream output",
+               mieru_session_pop_output(&s, &out, 10009),
+               MIERU_SESSION_OK);
+    check_bytes("ungated stream output", out.payload,
+                (const uint8_t *)"reply", 5);
+    check_long("stream output has no cumulative ACK state", out.unack_seq, 0);
+    check_long("stream output has no receive-window state", out.window_size,
+               0);
+    mieru_session_output_release(&out);
+
+    check_long("long tick has no idle timeout or heartbeat",
+               mieru_session_tick(&s, UINT64_C(1000000000)),
+               MIERU_SESSION_OK);
+    check_long("long tick keeps established session", s.state,
+               MIERU_SESSION_ESTABLISHED);
+    check_size("long tick queues no ACK", mieru_session_output_count(&s), 0);
     mieru_session_destroy(&s);
 }
 
-static void test_send_fragment_window_and_unack(void) {
+static void test_send_fragment_countdown_only(void) {
     static uint8_t payload[MIERU_MAX_PAYLOAD];
     mieru_session_t s;
     callback_log_t log;
-    mieru_data_meta_t in;
     mieru_data_meta_t ack;
-    mieru_session_data_t delivered;
     mieru_session_output_t out;
-    mieru_session_output_t snapshot;
     size_t i;
 
     for (i = 0; i < ARRAY_LEN(payload); i++) {
         payload[i] = (uint8_t)i;
     }
-    check_long("send setup", establish_session(&s, &log, 103, 30000),
+    check_long("send-fragment setup",
+               establish_session(&s, &log, 101, 20000), MIERU_SESSION_OK);
+    ack = data_meta(MIERU_PROTOCOL_ACK_CLIENT_TO_SERVER, s.id, 9,
+                    123, 0, 0, 0);
+    check_long("zero-window ACK ignored before send",
+               mieru_session_handle_ack(&s, &ack, 20004),
                MIERU_SESSION_OK);
-
-    in = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER, 103, 1, 0,
-                   4096, 0, 1);
-    check_long("receive seq advances local unack",
-               mieru_session_handle_data(
-                   &s, &in, (const uint8_t *)"x", 1, 30004),
-               MIERU_SESSION_OK);
-    memset(&delivered, 0, sizeof(delivered));
-    check_long("consume received byte",
-               mieru_session_pop_data(&s, &delivered), MIERU_SESSION_OK);
-    mieru_session_data_release(&delivered);
-
-    ack = data_meta(MIERU_PROTOCOL_ACK_CLIENT_TO_SERVER, 103, 99, 1,
-                    0, 0, 0);
-    check_long("ACK accepts zero advertised peer window",
-               mieru_session_handle_ack(&s, &ack, 30005),
-               MIERU_SESSION_OK);
-    check_long("ACK records cumulative peer unack", s.peer_unack, 1);
-    check_long("ACK records zero peer window", s.peer_window, 0);
-
-    check_long("queue LE32-boundary plaintext fragments",
+    check_long("queue LE32-boundary plaintext",
                mieru_session_queue_upstream_data(
                    &s, payload, sizeof(payload), MIERU_MAX_PAYLOAD_LE32,
-                   30006),
+                   20005),
                MIERU_SESSION_OK);
-    check_size("32768 at LE32 limit creates two output fragments",
+    check_size("32768 bytes create two wire fragments",
                mieru_session_output_count(&s), 2);
-    check_long("two fragments allocate consecutive seq", s.send_next_seq, 3);
 
-    memset(&out, 0xa5, sizeof(out));
-    memcpy(&snapshot, &out, sizeof(out));
-    check_long("session.go zero peer window pauses s2c dequeue",
-               mieru_session_pop_output(&s, &out, 30007),
-               MIERU_SESSION_AGAIN);
-    check_long("paused dequeue leaves output untouched",
-               memcmp(&out, &snapshot, sizeof(out)), 0);
-    check_size("paused dequeue keeps queue", mieru_session_output_count(&s),
-               2);
-
-    ack.unack_seq = 2; /* all server seq < 2 acknowledged */
-    ack.window_size = 2;
-    check_long("nonzero window resumes output",
-               mieru_session_handle_ack(&s, &ack, 30008),
-               MIERU_SESSION_OK);
-    check_long("unack_seq acknowledges strictly smaller seq", s.peer_unack,
-               2);
     memset(&out, 0, sizeof(out));
-    check_long("pop first send fragment",
-               mieru_session_pop_output(&s, &out, 30009),
+    check_long("pop first send fragment without window gate",
+               mieru_session_pop_output(&s, &out, 20006),
                MIERU_SESSION_OK);
-    check_long("first send protocol", out.protocol,
-               MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT);
-    check_long("first send seq", out.seq, 1);
-    check_long("first send fragment countdown", out.fragment, 1);
-    check_size("first send length", out.payload_len,
+    check_long("first fragment sequence", out.seq, 1);
+    check_long("first fragment countdown", out.fragment, 1);
+    check_size("first fragment length", out.payload_len,
                MIERU_MAX_PAYLOAD_LE32);
-    check_bytes("first send bytes", out.payload, payload,
+    check_bytes("first fragment bytes", out.payload, payload,
                 MIERU_MAX_PAYLOAD_LE32);
-    check_long("runOutput refreshes unAckSeq at dequeue", out.unack_seq, 2);
-    check_long("runOutput refreshes receive window", out.window_size,
-               MIERU_SESSION_QUEUE_CAPACITY);
     mieru_session_output_release(&out);
 
     check_long("pop final send fragment",
-               mieru_session_pop_output(&s, &out, 30010),
+               mieru_session_pop_output(&s, &out, 20007),
                MIERU_SESSION_OK);
-    check_long("final send seq", out.seq, 2);
-    check_long("final send fragment is zero", out.fragment, 0);
-    check_size("final send length", out.payload_len,
+    check_long("final fragment sequence", out.seq, 2);
+    check_long("final fragment countdown", out.fragment, 0);
+    check_size("final fragment length", out.payload_len,
                MIERU_MAX_PAYLOAD - MIERU_MAX_PAYLOAD_LE32);
-    check_bytes("final send bytes", out.payload,
+    check_bytes("final fragment bytes", out.payload,
                 payload + MIERU_MAX_PAYLOAD_LE32,
                 MIERU_MAX_PAYLOAD - MIERU_MAX_PAYLOAD_LE32);
-    check_long("peer window is an advertised gate, not decremented",
-               s.peer_window, 2);
     mieru_session_output_release(&out);
-    check_long("empty output returns AGAIN",
-               mieru_session_pop_output(&s, &out, 30011),
-               MIERU_SESSION_AGAIN);
-    check_long("zero-byte upstream write is a no-op",
-               mieru_session_queue_upstream_data(&s, NULL, 0, 0, 30012),
-               MIERU_SESSION_OK);
     mieru_session_destroy(&s);
 }
 
-static void test_close_semantics(void) {
+static void test_close_state_machine(void) {
     mieru_session_t s;
     callback_log_t log;
     mieru_data_meta_t in;
@@ -566,152 +653,209 @@ static void test_close_semantics(void) {
     mieru_session_data_t data;
 
     check_long("remote-close setup",
-               establish_session(&s, &log, 104, 40000), MIERU_SESSION_OK);
-    in = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER, 104, 1, 0,
-                   4096, 0, 4);
-    check_long("queue readable data before close",
+               establish_session(&s, &log, 102, 30000), MIERU_SESSION_OK);
+    in = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER, s.id, 44,
+                   0, 0, 99, 4);
+    check_long("queue readable bytes before remote close",
                mieru_session_handle_data(
-                   &s, &in, (const uint8_t *)"tail", 4, 40004),
+                   &s, &in, (const uint8_t *)"tail", 4, 30004),
                MIERU_SESSION_OK);
-    close = session_meta(MIERU_PROTOCOL_CLOSE_SESSION_REQUEST, 104, 2,
+    close = session_meta(MIERU_PROTOCOL_CLOSE_SESSION_REQUEST, s.id, 1,
                          MIERU_SESSION_STATUS_QUOTA_EXHAUSTED, 0);
     check_long("remote close request accepted",
-               mieru_session_handle_close(&s, &close, 40005),
+               mieru_session_handle_close(&s, &close, 30005),
                MIERU_SESSION_OK);
-    check_long("remote close enters closing until response drains", s.state,
+    check_long("remote request starts local graceful close", s.state,
                MIERU_SESSION_CLOSING);
-    check_long("remote close notifies upstream once", log.close_calls, 1);
-    check_long("remote close forwards status", log.close_status,
-               MIERU_SESSION_STATUS_QUOTA_EXHAUSTED);
+    check_long("remote request notifies upstream once", log.close_calls, 1);
+    check_size("response and local request are queued",
+               mieru_session_output_count(&s), 2);
+
     memset(&out, 0, sizeof(out));
-    check_long("remote close queues response",
-               mieru_session_pop_output(&s, &out, 40006),
+    check_long("pop best-effort close response",
+               mieru_session_pop_output(&s, &out, 30006),
                MIERU_SESSION_OK);
-    check_long("remote close response protocol", out.protocol,
+    check_long("close response comes first", out.protocol,
                MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE);
-    check_long("remote close response status is OK", out.status_code,
-               MIERU_SESSION_STATUS_OK);
-    check_long("response drain closes session", s.state,
+    check_long("close response status is zero", out.status_code, 0);
+    check_long("response alone does not finish graceful close", s.state,
+               MIERU_SESSION_CLOSING);
+    mieru_session_output_release(&out);
+    check_long("pop local close request",
+               mieru_session_pop_output(&s, &out, 30007),
+               MIERU_SESSION_OK);
+    check_long("local close request follows response", out.protocol,
+               MIERU_PROTOCOL_CLOSE_SESSION_REQUEST);
+    check_long("flushed local request closes without waiting", s.state,
                MIERU_SESSION_CLOSED);
     mieru_session_output_release(&out);
     memset(&data, 0, sizeof(data));
-    check_long("Go Read remains possible after close",
+    check_long("delivered data remains readable after close",
                mieru_session_pop_data(&s, &data), MIERU_SESSION_OK);
-    check_bytes("post-close readable bytes", data.data,
+    check_bytes("post-close readable data", data.data,
                 (const uint8_t *)"tail", 4);
     mieru_session_data_release(&data);
     mieru_session_destroy(&s);
 
     check_long("local-close setup",
-               establish_session(&s, &log, 105, 41000), MIERU_SESSION_OK);
+               establish_session(&s, &log, 103, 31000), MIERU_SESSION_OK);
     check_long("local graceful close",
-               mieru_session_close(&s, MIERU_SESSION_STATUS_OK, 41004),
+               mieru_session_close(&s, MIERU_SESSION_STATUS_OK, 31004),
                MIERU_SESSION_OK);
-    check_long("local close enters closing", s.state,
+    check_long("local close enters CLOSING", s.state,
                MIERU_SESSION_CLOSING);
-    check_long("local close notifies upstream", log.close_calls, 1);
-    memset(&out, 0, sizeof(out));
-    check_long("local close queues request",
-               mieru_session_pop_output(&s, &out, 41005),
-               MIERU_SESSION_OK);
-    check_long("local close request protocol", out.protocol,
-               MIERU_PROTOCOL_CLOSE_SESSION_REQUEST);
-    check_long("local close request seq", out.seq, 1);
-    mieru_session_output_release(&out);
-    close = session_meta(MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE, 105, 8,
-                         MIERU_SESSION_STATUS_OK, 0);
-    check_long("remote close response finishes local close",
-               mieru_session_handle_close(&s, &close, 41006),
-               MIERU_SESSION_OK);
-    check_long("close response state", s.state, MIERU_SESSION_CLOSED);
-    check_long("close response does not duplicate close callback",
-               log.close_calls, 1);
-    check_long("duplicate close response dropped",
-               mieru_session_handle_close(&s, &close, 41007),
+    check_long("second local close is idempotent",
+               mieru_session_close(&s, MIERU_SESSION_STATUS_OK, 31005),
                MIERU_SESSION_DROPPED);
+    check_size("idempotent close queues one request",
+               mieru_session_output_count(&s), 1);
+    check_long("pop local close request",
+               mieru_session_pop_output(&s, &out, 31006),
+               MIERU_SESSION_OK);
+    check_long("local request protocol", out.protocol,
+               MIERU_PROTOCOL_CLOSE_SESSION_REQUEST);
+    check_long("local request flush completes close", s.state,
+               MIERU_SESSION_CLOSED);
+    mieru_session_output_release(&out);
+    mieru_session_destroy(&s);
+
+    check_long("close-response setup",
+               establish_session(&s, &log, 104, 32000), MIERU_SESSION_OK);
+    close = session_meta(MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE, s.id, 9,
+                         MIERU_SESSION_STATUS_OK, 0);
+    check_long("unsolicited close response invokes local graceful close",
+               mieru_session_handle_close(&s, &close, 32004),
+               MIERU_SESSION_OK);
+    check_long("close response does not bypass local flush", s.state,
+               MIERU_SESSION_CLOSING);
+    check_size("close response queues local request",
+               mieru_session_output_count(&s), 1);
+    check_long("pop response-triggered local request",
+               mieru_session_pop_output(&s, &out, 32005),
+               MIERU_SESSION_OK);
+    check_long("response-triggered output is request", out.protocol,
+               MIERU_PROTOCOL_CLOSE_SESSION_REQUEST);
+    check_long("response-triggered request flush closes", s.state,
+               MIERU_SESSION_CLOSED);
+    mieru_session_output_release(&out);
+    mieru_session_destroy(&s);
+
+    check_long("close-fallback setup",
+               establish_session(&s, &log, 105, 33000), MIERU_SESSION_OK);
+    check_long("start close for fallback",
+               mieru_session_close(&s, MIERU_SESSION_STATUS_OK, 33004),
+               MIERU_SESSION_OK);
+    check_long("fallback does not fire before one second",
+               mieru_session_tick(&s, 34003), MIERU_SESSION_OK);
+    check_long("still closing before fallback", s.state,
+               MIERU_SESSION_CLOSING);
+    check_long("one-second fallback closes",
+               mieru_session_tick(&s, 34004), MIERU_SESSION_OK);
+    check_long("fallback state CLOSED", s.state, MIERU_SESSION_CLOSED);
+    check_size("fallback discards unsent output",
+               mieru_session_output_count(&s), 0);
     mieru_session_destroy(&s);
 }
 
-static void test_keepalive_and_idle_timeout(void) {
+static void test_callback_reentry(void) {
     mieru_session_t s;
     callback_log_t log;
-    mieru_data_meta_t ack;
+    mieru_data_meta_t data;
+    mieru_session_meta_t bad;
     mieru_session_output_t out;
 
-    check_long("timer setup", establish_session(&s, &log, 106, 50000),
+    check_long("connect-reentry init", init_session(&s, &log, 106, 40000),
                MIERU_SESSION_OK);
-    check_long("heartbeat strict boundary has no output",
-               mieru_session_tick(
-                   &s, 50003 + MIERU_SESSION_HEARTBEAT_INTERVAL_MS),
+    log.reenter_connect = 1;
+    log.callback_now_ms = 40002;
+    check_long("connect callback may pop and close",
+               open_session(&s, connect_v4, sizeof(connect_v4), 40001),
                MIERU_SESSION_OK);
-    check_size("heartbeat boundary queue empty",
-               mieru_session_output_count(&s), 0);
-    check_long("heartbeat after boundary queued",
-               mieru_session_tick(
-                   &s, 50004 + MIERU_SESSION_HEARTBEAT_INTERVAL_MS),
+    check_long("connect callback popped response", log.connect_pop_rc,
                MIERU_SESSION_OK);
-    check_size("one heartbeat queued", mieru_session_output_count(&s), 1);
-    check_long("repeated tick does not duplicate queued heartbeat",
-               mieru_session_tick(
-                   &s, 50005 + MIERU_SESSION_HEARTBEAT_INTERVAL_MS),
+    check_long("connect callback saw response protocol",
+               log.connect_pop_protocol,
+               MIERU_PROTOCOL_OPEN_SESSION_RESPONSE);
+    check_long("connect callback close succeeds", log.connect_close_rc,
                MIERU_SESSION_OK);
-    check_size("still one heartbeat queued", mieru_session_output_count(&s),
-               1);
+    check_long("connect reentry leaves converged CLOSING state", s.state,
+               MIERU_SESSION_CLOSING);
+    check_size("connect reentry leaves only close request",
+               mieru_session_output_count(&s), 1);
     memset(&out, 0, sizeof(out));
-    check_long("pop heartbeat",
-               mieru_session_pop_output(
-                   &s, &out, 50006 + MIERU_SESSION_HEARTBEAT_INTERVAL_MS),
+    check_long("drain reentrant close request",
+               mieru_session_pop_output(&s, &out, 40003),
                MIERU_SESSION_OK);
-    check_long("server heartbeat is ACK s2c", out.protocol,
-               MIERU_PROTOCOL_ACK_SERVER_TO_CLIENT);
-    check_long("heartbeat seq is last allocated seq", out.seq, 0);
-    check_long("heartbeat carries nextRecv as unack", out.unack_seq, 1);
-    check_long("heartbeat advertises receive window", out.window_size,
-               MIERU_SESSION_QUEUE_CAPACITY);
-    mieru_session_output_release(&out);
-
-    ack = data_meta(MIERU_PROTOCOL_ACK_CLIENT_TO_SERVER, 106, 0, 1,
-                    16, 0, 0);
-    check_long("inbound heartbeat refreshes idle activity",
-               mieru_session_handle_ack(&s, &ack, 60000),
-               MIERU_SESSION_OK);
-    check_long("last activity tracks inbound only", (long)s.last_active_ms,
-               60000);
-    check_long("idle strict boundary remains established",
-               mieru_session_tick(
-                   &s, 60000 + MIERU_SESSION_IDLE_TIMEOUT_MS),
-               MIERU_SESSION_OK);
-    /* The boundary tick may queue a heartbeat; drain it before testing idle. */
-    if (mieru_session_output_count(&s) != 0) {
-        check_long("drain boundary heartbeat",
-                   mieru_session_pop_output(
-                       &s, &out,
-                       60000 + MIERU_SESSION_IDLE_TIMEOUT_MS),
-                   MIERU_SESSION_OK);
-        check_long("boundary output is heartbeat", out.protocol,
-                   MIERU_PROTOCOL_ACK_SERVER_TO_CLIENT);
-        mieru_session_output_release(&out);
-    }
-    check_long("idle fires strictly after one minute",
-               mieru_session_tick(
-                   &s, 60001 + MIERU_SESSION_IDLE_TIMEOUT_MS),
-               MIERU_SESSION_IDLE);
-    check_long("idle initiates close", s.state, MIERU_SESSION_CLOSING);
-    check_long("idle reports error callback", log.error_calls, 1);
-    check_long("idle error reason", log.error, MIERU_SESSION_ERR_IDLE);
-    check_long("idle closes upstream hook", log.close_calls, 1);
-    memset(&out, 0, sizeof(out));
-    check_long("idle queues close request",
-               mieru_session_pop_output(
-                   &s, &out,
-                   60002 + MIERU_SESSION_IDLE_TIMEOUT_MS),
-               MIERU_SESSION_OK);
-    check_long("idle close protocol", out.protocol,
+    check_long("reentrant close request protocol", out.protocol,
                MIERU_PROTOCOL_CLOSE_SESSION_REQUEST);
     mieru_session_output_release(&out);
-    check_long("clock regression rejected",
-               mieru_session_tick(&s, s.last_active_ms - 1),
-               MIERU_SESSION_ERR_INVALID);
+    mieru_session_destroy(&s);
+
+    check_long("data-reentry setup",
+               establish_session(&s, &log, 107, 41000), MIERU_SESSION_OK);
+    log.reenter_data = 1;
+    log.callback_now_ms = 41005;
+    data = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER, s.id, 7,
+                     0, 0, 42, 4);
+    check_long("data callback may pop and close",
+               mieru_session_handle_data(
+                   &s, &data, (const uint8_t *)"body", 4, 41004),
+               MIERU_SESSION_OK);
+    check_long("data callback sees ESTABLISHED state",
+               log.observed_data_state, MIERU_SESSION_ESTABLISHED);
+    check_size("data callback sees queued chunk",
+               log.observed_data_queue_count, 1);
+    check_long("data callback popped its chunk", log.data_pop_rc,
+               MIERU_SESSION_OK);
+    check_bytes("data callback popped stable bytes", log.data_pop_bytes,
+                (const uint8_t *)"body", 4);
+    check_long("data callback close succeeds", log.data_close_rc,
+               MIERU_SESSION_OK);
+    check_long("data reentry leaves CLOSING", s.state,
+               MIERU_SESSION_CLOSING);
+    check_size("data queue consumed reentrantly",
+               mieru_session_data_count(&s), 0);
+    mieru_session_destroy(&s);
+
+    check_long("error-reentry init", init_session(&s, &log, 108, 42000),
+               MIERU_SESSION_OK);
+    log.reenter_error = 1;
+    log.callback_now_ms = 42002;
+    bad = session_meta(MIERU_PROTOCOL_OPEN_SESSION_RESPONSE, s.id, 0, 0, 0);
+    check_long("protocol error triggers callback",
+               mieru_session_handle_open(&s, &bad, NULL, 0, 42001),
+               MIERU_SESSION_ERR_PROTOCOL);
+    check_long("error callback sees CLOSED state",
+               log.observed_error_state, MIERU_SESSION_CLOSED);
+    check_size("error callback sees no output",
+               log.observed_error_output_count, 0);
+    check_long("error callback pop sees empty queue", log.error_pop_rc,
+               MIERU_SESSION_AGAIN);
+    check_long("error callback close is idempotent", log.error_close_rc,
+               MIERU_SESSION_DROPPED);
+    mieru_session_destroy(&s);
+
+    check_long("close-reentry setup",
+               establish_session(&s, &log, 109, 43000), MIERU_SESSION_OK);
+    data = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER, s.id, 1,
+                     0, 0, 0, 4);
+    check_long("close-reentry queue readable data",
+               mieru_session_handle_data(
+                   &s, &data, (const uint8_t *)"last", 4, 43004),
+               MIERU_SESSION_OK);
+    log.reenter_close = 1;
+    log.callback_now_ms = 43006;
+    check_long("local close invokes reentrant close callback",
+               mieru_session_close(&s, MIERU_SESSION_STATUS_OK, 43005),
+               MIERU_SESSION_OK);
+    check_long("close callback sees CLOSING",
+               log.observed_close_state, MIERU_SESSION_CLOSING);
+    check_long("close callback may pop delivered data", log.close_pop_rc,
+               MIERU_SESSION_OK);
+    check_bytes("close callback popped delivered bytes",
+                log.close_pop_bytes, (const uint8_t *)"last", 4);
+    check_long("close inside close callback is idempotent",
+               log.close_close_rc, MIERU_SESSION_DROPPED);
     mieru_session_destroy(&s);
 }
 
@@ -735,12 +879,13 @@ static void test_invalid_initialization(void) {
 }
 
 int main(void) {
-    test_open_lifecycle_and_connect_only();
-    test_sequence_reordering_and_duplicates();
-    test_fragment_countdown_reassembly();
-    test_send_fragment_window_and_unack();
-    test_close_semantics();
-    test_keepalive_and_idle_timeout();
+    test_open_response_and_duplicate();
+    test_open_stream_accumulation_and_timeout();
+    test_protocol_and_egress_errors_are_silent();
+    test_stream_fifo_without_packet_mechanisms();
+    test_send_fragment_countdown_only();
+    test_close_state_machine();
+    test_callback_reentry();
     test_invalid_initialization();
 
     if (failures != 0) {

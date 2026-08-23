@@ -1,26 +1,14 @@
-/* Server-side mieru v3.36 session state machine.
+/* Server-side mieru v3.36 stream session state machine.
  *
  * This component is event driven and owns no socket.  A mux feeds decrypted
- * metadata and plaintext payloads into it, consumes plaintext destined for the
- * upstream, and drains plaintext protocol segments destined for the client.
- * It depends only on libc and other mieru core headers; nginx integration is a
- * later layer.
+ * stream segments into it, consumes plaintext destined for the upstream, and
+ * drains plaintext protocol segments destined for the client.  It depends only
+ * on libc and other mieru core headers; nginx integration is a later layer.
  *
- * Server state transitions (the Go goroutine/channel loops are flattened into
- * explicit calls):
- *
- *   init                         -> OPENING
- *   valid openSessionRequest     -> OPENING (on_upstream_connect notification)
- *   upstream_result(status=0)    -> ESTABLISHED + openSessionResponse
- *   local close / session error  -> CLOSING + closeSessionRequest
- *   remote closeSessionRequest   -> CLOSING + closeSessionResponse
- *   close response received, or
- *   queued close response drained -> CLOSED
- *
- * v1 deliberately has no retransmission/congestion-control send buffer.  The
- * peer window is still carried and a zero window gates new s2c data dequeue;
- * ACK/unack fields retain their cumulative protocol meaning so a later packet
- * transport can add sliding-window machinery without changing this API.
+ * The implementation intentionally follows the Go StreamTransport path.  TCP
+ * already supplies ordering, so packet-transport receive reordering,
+ * cumulative ACK processing, window gating, heartbeat ACKs, and idle session
+ * expiry do not belong here.
  */
 #ifndef MIERU_SESSION_H
 #define MIERU_SESSION_H
@@ -31,23 +19,23 @@
 #include "mieru_segment.h"
 #include "mieru_socks.h"
 
-#define MIERU_SESSION_QUEUE_CAPACITY       4096U
-#define MIERU_SESSION_INITIAL_PEER_WINDOW  16U
-#define MIERU_SESSION_HEARTBEAT_INTERVAL_MS UINT64_C(5000)
-#define MIERU_SESSION_IDLE_TIMEOUT_MS       UINT64_C(60000)
+#define MIERU_SESSION_QUEUE_CAPACITY          4096U
+#define MIERU_SESSION_SOCKS_REQUEST_MAX        262U
+#define MIERU_SESSION_SOCKS_READ_TIMEOUT_MS UINT64_C(10000)
+#define MIERU_SESSION_CLOSE_FLUSH_TIMEOUT_MS UINT64_C(1000)
 
 /* Nonnegative results are not fatal to the caller. */
 #define MIERU_SESSION_OK             0
-#define MIERU_SESSION_DROPPED        1 /* duplicate / already-closed input */
-#define MIERU_SESSION_AGAIN          2 /* queue empty or peer window is zero */
-#define MIERU_SESSION_IDLE           3 /* tick initiated idle close */
+#define MIERU_SESSION_DROPPED        1 /* duplicate or already-closed input */
+#define MIERU_SESSION_AGAIN          2 /* requested queue is empty */
 
 #define MIERU_SESSION_ERR_INVALID   (-1)
 #define MIERU_SESSION_ERR_PROTOCOL  (-2)
 #define MIERU_SESSION_ERR_STATE     (-3)
 #define MIERU_SESSION_ERR_NOMEM     (-4)
 #define MIERU_SESSION_ERR_LIMIT     (-5)
-#define MIERU_SESSION_ERR_IDLE      (-6)
+#define MIERU_SESSION_ERR_TIMEOUT   (-6)
+#define MIERU_SESSION_ERR_UPSTREAM  (-7)
 
 typedef enum {
     MIERU_SESSION_OPENING,
@@ -64,10 +52,13 @@ typedef enum {
 struct mieru_session;
 typedef struct mieru_session mieru_session_t;
 
-/* Hooks are notifications only.  The connect hook starts an asynchronous dial;
- * its completion is reported with mieru_session_upstream_result().  Data is
- * also retained in the delivery queue, so a callback may consume it with
- * mieru_session_pop_data().  Callbacks must not destroy the session. */
+/* Hooks are notifications only.  Before invoking a hook, the session commits
+ * all state and queue changes for that event.  A hook may therefore call
+ * mieru_session_pop_output(), mieru_session_pop_data(), or
+ * mieru_session_close() reentrantly.
+ *
+ * A hook MUST NOT destroy the session.  Destruction is owned by the mux layer,
+ * which must defer reclamation until callback dispatch has returned. */
 typedef struct {
     void (*on_upstream_connect)(mieru_session_t *s,
                                 const mieru_socks_request_t *target,
@@ -80,16 +71,12 @@ typedef struct {
     void *ctx;
 } mieru_session_callbacks_t;
 
-/* Opaque queue implementations; pointers are exposed to preserve the task-9
- * session layout while keeping list nodes private to mieru_session.c. */
-typedef struct mieru_segment_queue mieru_segment_queue_t;
 typedef struct mieru_session_output_queue mieru_session_output_queue_t;
 typedef struct mieru_session_data_queue mieru_session_data_queue_t;
 
-/* One plaintext segment for the mux to serialize/encrypt.  protocol selects
- * session metadata (2..5) or data/ACK metadata (7/9).  For data/ACK,
- * unack_seq/window_size are refreshed when the item is popped.  The caller owns
- * payload after a successful pop and releases it with output_release(). */
+/* One plaintext segment for the mux to serialize and encrypt.  unack_seq and
+ * window_size are always zero for this stream-only state machine; the fields
+ * remain in the transfer object because data metadata has those wire slots. */
 typedef struct {
     uint8_t protocol;
     uint32_t session_id;
@@ -102,7 +89,8 @@ typedef struct {
     size_t payload_len;
 } mieru_session_output_t;
 
-/* One reassembled plaintext PDU delivered in sequence order. */
+/* One FIFO plaintext chunk.  Stream input does not reconstruct PDUs and does
+ * not inspect the data metadata fragment field. */
 typedef struct {
     uint8_t *data;
     size_t len;
@@ -111,66 +99,68 @@ typedef struct {
 struct mieru_session {
     uint32_t id;
     mieru_session_state_t state;
-    uint32_t recv_next_seq; /* next c2s sequence expected */
-    uint32_t send_next_seq; /* next s2c sequence allocated */
-    uint32_t recv_unack;    /* next c2s seq advertised as unacknowledged */
-    uint32_t peer_unack;    /* peer says all s2c seq < this are acknowledged */
-    uint16_t peer_window;
-    uint16_t self_window;
+    uint32_t send_next_seq;
 
-    mieru_segment_queue_t *pending;
     mieru_session_output_queue_t *outgoing;
     mieru_session_data_queue_t *delivered;
 
-    uint64_t last_active_ms; /* last valid inbound segment, as in Go lastRXTime */
-    uint64_t last_tx_ms;
-    uint64_t idle_timeout_ms;
+    uint64_t socks_started_ms;
+    uint64_t close_started_ms;
+    uint8_t socks_buffer[MIERU_SESSION_SOCKS_REQUEST_MAX];
+    size_t socks_buffer_len;
 
     mieru_socks_request_t target;
     int has_target;
     int open_received;
+    int connect_notified;
+    int upstream_result_received;
+    int upstream_ready;
     uint8_t status_code;
     int last_error;
 
     mieru_session_callbacks_t callbacks;
 
-    /* Internal lifecycle flags; public only because the task requires a
-     * concrete session structure.  Callers must not modify them. */
-    int keepalive_queued;
-    int close_after_flush;
+    /* Internal lifecycle flags; public only because task 9 requires a concrete
+     * session structure.  Callers must not modify them. */
+    int close_requested;
+    int remote_close_seen;
     int upstream_close_notified;
 };
 
-/* id 0 is reserved by the protocol.  On success all queues are initialized,
- * peer_window=16, self_window=4096, and both clocks are initial_now_ms. */
+/* id 0 is reserved by the protocol.  On success the state is OPENING and both
+ * FIFO queues are initialized.  initial_now_ms is accepted for a uniform event
+ * API; stream sessions have no creation-time idle deadline. */
 int mieru_session_init(mieru_session_t *s, uint32_t id,
                        uint64_t initial_now_ms,
                        const mieru_session_callbacks_t *callbacks);
 void mieru_session_destroy(mieru_session_t *s); /* NULL-safe after init */
 
-/* Server open path.  payload must be exactly one complete SOCKS5 request:
- * trailing bytes are rejected because v1 has no early data.  Only CONNECT is
- * accepted here; every other parsed command enters the session-error path.
- * MIERU_SOCKS_ERR_NEED_MORE is fatal here because segment payload is complete. */
+/* The first legal openSessionRequest is acknowledged immediately with a
+ * status-0 openSessionResponse and moves the protocol state to ESTABLISHED.
+ * SOCKS bytes may be empty or partial; they are accumulated from the open
+ * payload and later data payloads for at most 10 seconds.  A duplicate open is
+ * ignored completely and never starts another connect attempt. */
 int mieru_session_handle_open(mieru_session_t *s,
                               const mieru_session_meta_t *meta,
                               const uint8_t *payload, size_t payload_len,
                               uint64_t now_ms);
 
-/* Complete the asynchronous connect requested by the open callback.  A status
- * 0 response establishes the session; nonzero status queues the response and
- * enters CLOSING. */
+/* Complete the asynchronous dial started by on_upstream_connect.  status 0 is
+ * success and emits nothing.  Any nonzero result is an error close: queued
+ * output is discarded and no failure/status segment is generated. */
 int mieru_session_upstream_result(mieru_session_t *s, uint8_t status_code,
                                   uint64_t now_ms);
 
-/* Input plaintext data after metadata/low-entropy decoding.  Go writeChunk
- * gives every fragment its own increasing seq and uses a countdown fragment
- * number (n-1 ... 0); delivery occurs only when the complete contiguous run is
- * available.  Duplicate seq values are dropped without replacing first data. */
+/* Input plaintext in TCP arrival order.  seq, unack_seq, window_size, and
+ * fragment are packet-path metadata and are ignored here.  Before the SOCKS
+ * request completes, bytes extend that request; afterward each payload is
+ * appended directly to the readable FIFO. */
 int mieru_session_handle_data(mieru_session_t *s,
                               const mieru_data_meta_t *meta,
                               const uint8_t *payload, size_t payload_len,
                               uint64_t now_ms);
+
+/* A valid client-to-server ACK is a no-op on StreamTransport. */
 int mieru_session_handle_ack(mieru_session_t *s,
                              const mieru_data_meta_t *meta,
                              uint64_t now_ms);
@@ -179,21 +169,23 @@ int mieru_session_handle_close(mieru_session_t *s,
                                uint64_t now_ms);
 
 /* Queue plaintext read from the upstream.  Input is split into max-PDU chunks
- * (32768) and then into max_fragment_payload pieces; 0 selects 32768.  Fragment
- * numbers count down to zero exactly like Go writeChunk. */
+ * (32768) and then into max_fragment_payload pieces; 0 selects 32768.  Sending
+ * retains Go writeChunk's n-1..0 fragment countdown. */
 int mieru_session_queue_upstream_data(mieru_session_t *s,
                                       const uint8_t *data, size_t len,
                                       size_t max_fragment_payload,
                                       uint64_t now_ms);
 
-/* Graceful local close and timer processing.  Heartbeats are ACK s2c segments
- * after >5s without output.  Idle is based only on inbound activity and fires
- * after >idle_timeout_ms (default 60s), matching Go's strict comparisons. */
+/* Graceful close queues closeSessionRequest and does not wait for a response.
+ * Popping that request completes close; tick provides a one-second fallback.
+ * Tick also enforces the 10-second SOCKS read deadline, but performs no idle or
+ * heartbeat processing. */
 int mieru_session_close(mieru_session_t *s, uint8_t status_code,
                         uint64_t now_ms);
 int mieru_session_tick(mieru_session_t *s, uint64_t now_ms);
 
-/* Queue consumers.  On AGAIN, out/data are unchanged. */
+/* Queue consumers.  On AGAIN, out/data are unchanged.  Successful pop
+ * transfers payload ownership to the caller. */
 int mieru_session_pop_output(mieru_session_t *s,
                              mieru_session_output_t *out,
                              uint64_t now_ms);
@@ -201,7 +193,6 @@ void mieru_session_output_release(mieru_session_output_t *out);
 int mieru_session_pop_data(mieru_session_t *s, mieru_session_data_t *data);
 void mieru_session_data_release(mieru_session_data_t *data);
 
-size_t mieru_session_pending_count(const mieru_session_t *s);
 size_t mieru_session_output_count(const mieru_session_t *s);
 size_t mieru_session_data_count(const mieru_session_t *s);
 
