@@ -6,6 +6,7 @@
 /objs/
 
 # Test / fuzz artifacts
+/tests/bin/
 /corpus/
 /crash-*
 *.gcda
