@@ -1,7 +1,10 @@
 /* Byte-level tests for one mieru v3.36 StreamUnderlay multiplexer. */
+#define _POSIX_C_SOURCE 199309L
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "../src/mieru_key.h"
 #include "../src/mieru_mux.h"
@@ -9,8 +12,75 @@
 
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 #define TEST_WIRE_CAPACITY (MIERU_MUX_MAX_BUFFERED_BYTES + 4096U)
+#define TEST_MONOTONIC_SEC UINT64_C(123456)
 
 static int failures;
+
+/* Linker wrappers keep the production clock paths real by default while
+ * allowing this test to inject independent wall and monotonic clocks. Replay
+ * remains the real implementation; its wrapper only records the supplied
+ * clock-domain value. */
+static int fake_clocks_enabled;
+static time_t fake_wall_sec;
+static struct timespec fake_monotonic;
+static uint64_t replay_now_values[16];
+static size_t replay_now_count;
+
+time_t __real_time(time_t *timer);
+int __real_timespec_get(struct timespec *ts, int base);
+int __real_clock_gettime(clockid_t clock_id, struct timespec *ts);
+int __real_mieru_replay_is_dup(mieru_replay_cache_t *rc,
+                               const uint8_t key[16], uint64_t now);
+
+time_t __wrap_time(time_t *timer) {
+    time_t value;
+
+    if (!fake_clocks_enabled) {
+        return __real_time(timer);
+    }
+    value = fake_wall_sec;
+    if (timer != NULL) {
+        *timer = value;
+    }
+    return value;
+}
+
+int __wrap_timespec_get(struct timespec *ts, int base) {
+    if (!fake_clocks_enabled) {
+        return __real_timespec_get(ts, base);
+    }
+    if (ts == NULL || base != TIME_UTC) {
+        return 0;
+    }
+    ts->tv_sec = fake_wall_sec;
+    ts->tv_nsec = 0;
+    return TIME_UTC;
+}
+
+int __wrap_clock_gettime(clockid_t clock_id, struct timespec *ts) {
+    if (!fake_clocks_enabled) {
+        return __real_clock_gettime(clock_id, ts);
+    }
+    if (ts == NULL || clock_id != CLOCK_MONOTONIC) {
+        return -1;
+    }
+    *ts = fake_monotonic;
+    return 0;
+}
+
+int __wrap_mieru_replay_is_dup(mieru_replay_cache_t *rc,
+                               const uint8_t key[16], uint64_t now) {
+    if (fake_clocks_enabled && replay_now_count < ARRAY_LEN(replay_now_values)) {
+        replay_now_values[replay_now_count++] = now;
+    }
+    return __real_mieru_replay_is_dup(rc, key, now);
+}
+
+static void set_fake_clocks(uint64_t wall_sec, uint64_t monotonic_sec) {
+    fake_wall_sec = (time_t)wall_sec;
+    fake_monotonic.tv_sec = (time_t)monotonic_sec;
+    fake_monotonic.tv_nsec = 0;
+}
 
 static void check_long(const char *name, long got, long want) {
     if (got != want) {
@@ -149,8 +219,9 @@ typedef struct {
     callback_log_t log;
 } fixture_t;
 
-static int fixture_init_with_replay(fixture_t *f,
-                                    mieru_replay_cache_t *replay) {
+static int fixture_init_with_replay_mode(fixture_t *f,
+                                         mieru_replay_cache_t *replay,
+                                         int fixed_clocks) {
     uint8_t hashed[MIERU_SHA256_LEN];
     mieru_mux_handler_t handler;
 
@@ -170,19 +241,32 @@ static int fixture_init_with_replay(fixture_t *f,
         return -1;
     }
     handler = make_handler(&f->log);
-    if (mieru_mux_set_handler(f->mux, &handler) != MIERU_MUX_OK ||
+    if (mieru_mux_set_handler(f->mux, &handler) != MIERU_MUX_OK) {
+        return -1;
+    }
+    if (fixed_clocks &&
         mieru_mux_set_time(
             f->mux, goldvec_stream_vector.unix_sec,
-            goldvec_stream_vector.unix_sec * UINT64_C(1000)) !=
+            TEST_MONOTONIC_SEC * UINT64_C(1000)) !=
             MIERU_MUX_OK) {
         return -1;
     }
     return 0;
 }
 
+static int fixture_init_with_replay(fixture_t *f,
+                                    mieru_replay_cache_t *replay) {
+    return fixture_init_with_replay_mode(f, replay, 1);
+}
+
+static int fixture_init_with_system_clocks(fixture_t *f,
+                                           mieru_replay_cache_t *replay) {
+    return fixture_init_with_replay_mode(f, replay, 0);
+}
+
 static int fixture_init(fixture_t *f, uint64_t seed) {
     mieru_replay_cache_t *replay = mieru_replay_new(
-        256, 360, goldvec_stream_vector.unix_sec, seed);
+        256, 360, TEST_MONOTONIC_SEC, seed);
 
     if (replay == NULL) {
         return -1;
@@ -225,6 +309,20 @@ static int feed_random_slices(mieru_mux_t *mux, const uint8_t *wire,
             return rc;
         }
         offset += part;
+    }
+    return MIERU_MUX_OK;
+}
+
+static int feed_one_byte_at_a_time(mieru_mux_t *mux, const uint8_t *wire,
+                                   size_t wire_len) {
+    size_t i;
+
+    for (i = 0; i < wire_len; i++) {
+        int rc = mieru_mux_input(mux, wire + i, 1);
+
+        if (rc != MIERU_MUX_OK) {
+            return rc;
+        }
     }
     return MIERU_MUX_OK;
 }
@@ -296,6 +394,44 @@ static void test_goldvec_random_half_packets(void) {
     fixture_destroy(&f, 1);
 }
 
+static void test_goldvec_one_byte_feed(void) {
+    fixture_t f;
+    uint8_t expected_data[sizeof(f.log.data)];
+    size_t expected_len = 0;
+    size_t i;
+    static const char expected_sequence[] = {'O', 'D', 'D', 'C'};
+
+    check_long("one-byte fixture init", fixture_init(&f, 12), 0);
+    if (f.mux == NULL) {
+        return;
+    }
+    for (i = 0; i < goldvec_stream_vector.client_chunk_count; i++) {
+        const gv_stream_chunk_t *chunk =
+            &goldvec_stream_vector.client_chunks[i];
+
+        memcpy(expected_data + expected_len, chunk->data, chunk->len);
+        expected_len += chunk->len;
+    }
+    check_long("complete gold wire accepts one-byte feeds",
+               feed_one_byte_at_a_time(
+                   f.mux, goldvec_stream_vector.client_wire,
+                   goldvec_stream_vector.client_wire_len),
+               MIERU_MUX_OK);
+    check_size("one-byte callback sequence length", f.log.sequence_len,
+               sizeof(expected_sequence));
+    check_bytes("one-byte callback sequence",
+                (const uint8_t *)f.log.sequence,
+                (const uint8_t *)expected_sequence,
+                sizeof(expected_sequence));
+    check_size("one-byte data length", f.log.data_len, expected_len);
+    check_bytes("one-byte data", f.log.data, expected_data, expected_len);
+    check_long("one-byte feed has no protocol error",
+               f.log.protocol_error_calls, 0);
+    check_size("one-byte feed reclaims closed session",
+               mieru_mux_session_count(f.mux), 0);
+    fixture_destroy(&f, 1);
+}
+
 static void test_replay_and_direct_decrypt_failure(void) {
     mieru_replay_cache_t *shared;
     fixture_t first;
@@ -305,8 +441,7 @@ static void test_replay_and_direct_decrypt_failure(void) {
     size_t first_len = goldvec_stream_vector.segment_lengths[0];
     size_t second_len = goldvec_stream_vector.segment_lengths[1];
 
-    shared = mieru_replay_new(256, 360,
-                              goldvec_stream_vector.unix_sec, 22);
+    shared = mieru_replay_new(256, 360, TEST_MONOTONIC_SEC, 22);
     check_true("shared replay cache init", shared != NULL);
     if (shared == NULL) {
         return;
@@ -432,6 +567,7 @@ static int append_session_segment(mieru_cipher_t *cipher,
 static int append_data_segment(mieru_cipher_t *cipher,
                                uint64_t unix_sec, uint8_t protocol,
                                uint32_t session_id, uint32_t seq,
+                               uint32_t unack_seq,
                                const uint8_t *payload, size_t payload_len,
                                uint8_t *wire, size_t capacity,
                                size_t *wire_len) {
@@ -447,6 +583,7 @@ static int append_data_segment(mieru_cipher_t *cipher,
     meta.timestamp_min = (uint32_t)(unix_sec / 60U);
     meta.session_id = session_id;
     meta.seq = seq;
+    meta.unack_seq = unack_seq;
     meta.window_size = 4096;
     meta.payload_len = (uint16_t)payload_len;
     mieru_data_meta_marshal(&meta, plain_meta);
@@ -460,6 +597,101 @@ static int append_data_segment(mieru_cipher_t *cipher,
         return -1;
     }
     return 0;
+}
+
+static void test_wall_clock_jumps_do_not_age_replay(void) {
+    const uint64_t wall = goldvec_stream_vector.unix_sec;
+    const uint64_t wall_forward = wall + UINT64_C(1000);
+    const uint64_t wall_rollback = wall - UINT64_C(1000);
+    const uint64_t monotonic = UINT64_C(5000);
+    const uint32_t session_id = UINT32_C(0x31415926);
+    mieru_replay_cache_t *shared = NULL;
+    fixture_t first;
+    fixture_t replayed;
+    mieru_cipher_t cipher;
+    uint8_t wire[256];
+    size_t first_end = 0;
+    size_t forward_end;
+    size_t wire_len = 0;
+
+    memset(&first, 0, sizeof(first));
+    memset(&replayed, 0, sizeof(replayed));
+    check_long("clock-domain client cipher init",
+               init_client_cipher(wall, &cipher), 0);
+    check_long("clock-domain append open",
+               append_session_segment(
+                   &cipher, wall, MIERU_PROTOCOL_OPEN_SESSION_REQUEST,
+                   session_id, 0, 0, NULL, 0,
+                   wire, sizeof(wire), &wire_len), 0);
+    first_end = wire_len;
+    check_long("clock-domain append forward-wall ACK",
+               append_data_segment(
+                   &cipher, wall_forward,
+                   MIERU_PROTOCOL_ACK_CLIENT_TO_SERVER,
+                   session_id, 1, 0, NULL, 0,
+                   wire, sizeof(wire), &wire_len), 0);
+    forward_end = wire_len;
+    check_long("clock-domain append rollback-wall ACK",
+               append_data_segment(
+                   &cipher, wall_rollback,
+                   MIERU_PROTOCOL_ACK_CLIENT_TO_SERVER,
+                   session_id, 2, 0, NULL, 0,
+                   wire, sizeof(wire), &wire_len), 0);
+    mieru_cipher_clean(&cipher);
+
+    shared = mieru_replay_new(256, 360, monotonic, 90);
+    check_true("clock-domain replay cache init", shared != NULL);
+    if (shared == NULL) {
+        return;
+    }
+    replay_now_count = 0;
+    fake_clocks_enabled = 1;
+    set_fake_clocks(wall, monotonic);
+    check_long("clock-domain first fixture init",
+               fixture_init_with_system_clocks(&first, shared), 0);
+    if (first.mux == NULL) {
+        fake_clocks_enabled = 0;
+        fixture_destroy(&first, 0);
+        mieru_replay_free(shared);
+        return;
+    }
+    check_long("clock-domain initial open accepted",
+               mieru_mux_input(first.mux, wire, first_end), MIERU_MUX_OK);
+    set_fake_clocks(wall_forward, monotonic + 1U);
+    check_long("forward wall jump ACK accepted",
+               mieru_mux_input(first.mux, wire + first_end,
+                               forward_end - first_end),
+               MIERU_MUX_OK);
+    set_fake_clocks(wall_rollback, monotonic + 2U);
+    check_long("wall rollback ACK accepted",
+               mieru_mux_input(first.mux, wire + forward_end,
+                               wire_len - forward_end),
+               MIERU_MUX_OK);
+    check_size("replay receives one time per metadata unit",
+               replay_now_count, 3);
+    if (replay_now_count >= 3) {
+        check_long("initial replay time is monotonic",
+                   (long)replay_now_values[0], (long)monotonic);
+        check_long("forward jump leaves replay on monotonic clock",
+                   (long)replay_now_values[1], (long)(monotonic + 1U));
+        check_long("rollback leaves replay nondecreasing",
+                   (long)replay_now_values[2], (long)(monotonic + 2U));
+    }
+    fixture_destroy(&first, 0);
+
+    set_fake_clocks(wall, monotonic + 3U);
+    check_long("clock-domain replay fixture init",
+               fixture_init_with_system_clocks(&replayed, shared), 0);
+    if (replayed.mux != NULL) {
+        check_long("wall jumps do not expire recorded first nonce",
+                   mieru_mux_input(replayed.mux, wire, first_end),
+                   MIERU_MUX_ERR_PROTOCOL);
+        check_long("wall-jump replay reports protocol error",
+                   replayed.log.protocol_error_calls, 1);
+    }
+    fake_clocks_enabled = 0;
+    fixture_destroy(&replayed, 0);
+    mieru_replay_free(shared);
 }
 
 static int append_low_entropy_data_segment(
@@ -571,13 +803,16 @@ static void test_multiple_sessions_and_low_entropy(void) {
         'L', 'O', 'W', '-', 'E', 'N', 'T'
     };
     static const uint8_t plain_payload[] = {'P', 'L', 'A', 'I', 'N'};
+    static const uint8_t third_payload[] = {'T', 'H', 'I', 'R', 'D'};
     const uint32_t first_id = UINT32_C(0x01020304);
     const uint32_t second_id = UINT32_C(0x05060708);
+    const uint32_t third_id = UINT32_C(0x090a0b0c);
     fixture_t f;
     mieru_cipher_t cipher;
     uint8_t *wire;
     size_t wire_len = 0;
-    size_t expected_len = sizeof(low_payload) + sizeof(plain_payload);
+    size_t expected_len = sizeof(low_payload) + sizeof(plain_payload) +
+                          sizeof(third_payload);
 
     check_long("multi-session fixture init", fixture_init(&f, 43), 0);
     wire = malloc(TEST_WIRE_CAPACITY);
@@ -606,51 +841,77 @@ static void test_multiple_sessions_and_low_entropy(void) {
                    goldvec_stream_vector.socks_request,
                    goldvec_stream_vector.socks_request_len,
                    wire, TEST_WIRE_CAPACITY, &wire_len), 0);
-    check_long("append low-entropy data",
+    check_long("append third session open",
+               append_session_segment(
+                   &cipher, goldvec_stream_vector.unix_sec,
+                   MIERU_PROTOCOL_OPEN_SESSION_REQUEST,
+                   third_id, 0, 0,
+                   goldvec_stream_vector.socks_request,
+                   goldvec_stream_vector.socks_request_len,
+                   wire, TEST_WIRE_CAPACITY, &wire_len), 0);
+    check_long("append second-session low-entropy data",
                append_low_entropy_data_segment(
                    &cipher, goldvec_stream_vector.unix_sec,
                    second_id, 1, low_payload, sizeof(low_payload),
                    wire, TEST_WIRE_CAPACITY, &wire_len), 0);
-    check_long("append ordinary data",
+    check_long("append first-session ordinary data",
                append_data_segment(
                    &cipher, goldvec_stream_vector.unix_sec,
                    MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER,
-                   first_id, 1, plain_payload, sizeof(plain_payload),
+                   first_id, 1, 0, plain_payload, sizeof(plain_payload),
+                   wire, TEST_WIRE_CAPACITY, &wire_len), 0);
+    check_long("append third-session ordinary data",
+               append_data_segment(
+                   &cipher, goldvec_stream_vector.unix_sec,
+                   MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER,
+                   third_id, 1, 0, third_payload, sizeof(third_payload),
                    wire, TEST_WIRE_CAPACITY, &wire_len), 0);
     mieru_cipher_clean(&cipher);
 
-    check_long("multi-session stream accepted",
+    check_long("three-session interleaved stream accepted",
                feed_random_slices(f.mux, wire, wire_len), MIERU_MUX_OK);
-    check_long("two open callbacks", f.log.open_calls, 2);
-    check_long("two data callbacks", f.log.data_calls, 2);
+    check_long("three open callbacks", f.log.open_calls, 3);
+    check_long("three data callbacks", f.log.data_calls, 3);
     check_long("multi-session no protocol error",
                f.log.protocol_error_calls, 0);
-    check_size("two sessions registered",
-               mieru_mux_session_count(f.mux), 2);
+    check_size("three sessions registered",
+               mieru_mux_session_count(f.mux), 3);
     check_long("first open callback ID", f.log.event_ids[0], first_id);
     check_long("second open callback ID", f.log.event_ids[1], second_id);
+    check_long("third open callback ID", f.log.event_ids[2], third_id);
     check_long("low-entropy data dispatched to second session",
-               f.log.event_ids[2], second_id);
+               f.log.event_ids[3], second_id);
     check_long("ordinary data dispatched to first session",
-               f.log.event_ids[3], first_id);
+               f.log.event_ids[4], first_id);
+    check_long("ordinary data dispatched to third session",
+               f.log.event_ids[5], third_id);
     check_size("multi-session data length", f.log.data_len, expected_len);
     check_bytes("low-entropy payload decoded", f.log.data,
                 low_payload, sizeof(low_payload));
-    check_bytes("ordinary payload retained",
+    check_bytes("first-session payload retained",
                 f.log.data + sizeof(low_payload), plain_payload,
                 sizeof(plain_payload));
+    check_bytes("third-session payload retained",
+                f.log.data + sizeof(low_payload) + sizeof(plain_payload),
+                third_payload, sizeof(third_payload));
 
-    check_long("close first session only",
-               mieru_mux_close_session(f.mux, first_id), MIERU_MUX_OK);
-    check_size("first close leaves second session",
-               mieru_mux_session_count(f.mux), 1);
-    check_long("close callback identifies first session",
-               f.log.event_ids[4], first_id);
-    check_long("close second session",
+    check_long("close middle session",
                mieru_mux_close_session(f.mux, second_id), MIERU_MUX_OK);
-    check_size("both sessions reclaimed", mieru_mux_session_count(f.mux), 0);
-    check_long("close callback identifies second session",
-               f.log.event_ids[5], second_id);
+    check_size("middle close leaves two sessions",
+               mieru_mux_session_count(f.mux), 2);
+    check_long("close callback identifies middle session",
+               f.log.event_ids[6], second_id);
+    check_long("close third session",
+               mieru_mux_close_session(f.mux, third_id), MIERU_MUX_OK);
+    check_size("third close leaves first session",
+               mieru_mux_session_count(f.mux), 1);
+    check_long("close callback identifies third session",
+               f.log.event_ids[7], third_id);
+    check_long("close first session",
+               mieru_mux_close_session(f.mux, first_id), MIERU_MUX_OK);
+    check_size("all sessions reclaimed", mieru_mux_session_count(f.mux), 0);
+    check_long("close callback identifies first session",
+               f.log.event_ids[8], first_id);
 
     free(wire);
     fixture_destroy(&f, 1);
@@ -760,11 +1021,138 @@ static void test_payload_limit_and_unknown_session_close(void) {
     free(wire);
 }
 
+static int decrypt_control_output(mieru_cipher_t *cipher,
+                                  const uint8_t *wire, size_t wire_len,
+                                  size_t *offset,
+                                  mieru_session_meta_t *meta) {
+    uint8_t plain[MIERU_METADATA_LEN];
+    size_t metadata_wire_len = *offset == 0
+                                   ? MIERU_MUX_FIRST_METADATA_WIRE_LEN
+                                   : MIERU_MUX_METADATA_WIRE_LEN;
+    size_t plain_len = 0;
+
+    if (*offset > wire_len ||
+        metadata_wire_len > wire_len - *offset ||
+        mieru_cipher_decrypt(cipher, wire + *offset, metadata_wire_len,
+                             plain, &plain_len) != 0 ||
+        plain_len != sizeof(plain) ||
+        mieru_session_meta_unmarshal(
+            plain,
+            (uint32_t)(goldvec_stream_vector.unix_sec / 60U),
+            meta) != 0 ||
+        meta->payload_len != 0) {
+        return -1;
+    }
+    *offset += metadata_wire_len;
+    if (meta->suffix_len > wire_len - *offset) {
+        return -1;
+    }
+    *offset += meta->suffix_len;
+    return 0;
+}
+
+static void test_connection_output_nonce_and_fifo_order(void) {
+    const uint32_t known_id = UINT32_C(0x22334455);
+    const uint32_t unknown_id = UINT32_C(0x66778899);
+    static const uint8_t expected_protocols[] = {
+        MIERU_PROTOCOL_OPEN_SESSION_RESPONSE,
+        MIERU_PROTOCOL_CLOSE_SESSION_REQUEST,
+        MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE,
+        MIERU_PROTOCOL_CLOSE_SESSION_REQUEST
+    };
+    static const uint32_t expected_ids[] = {
+        UINT32_C(0x22334455), UINT32_C(0x66778899),
+        UINT32_C(0x22334455), UINT32_C(0x22334455)
+    };
+    fixture_t f;
+    mieru_cipher_t client_send;
+    mieru_cipher_t client_recv;
+    mieru_session_meta_t outputs[ARRAY_LEN(expected_protocols)];
+    uint8_t *input;
+    uint8_t output[4096];
+    size_t input_len = 0;
+    size_t output_len = sizeof(output);
+    size_t offset = 0;
+    size_t i;
+
+    check_long("FIFO-order fixture init", fixture_init(&f, 56), 0);
+    input = malloc(TEST_WIRE_CAPACITY);
+    check_true("FIFO-order input allocation", input != NULL);
+    if (f.mux == NULL || input == NULL) {
+        free(input);
+        fixture_destroy(&f, 1);
+        return;
+    }
+    check_long("FIFO-order client send cipher init",
+               init_client_cipher(goldvec_stream_vector.unix_sec,
+                                  &client_send), 0);
+    check_long("FIFO-order append known open",
+               append_session_segment(
+                   &client_send, goldvec_stream_vector.unix_sec,
+                   MIERU_PROTOCOL_OPEN_SESSION_REQUEST,
+                   known_id, 0, 0,
+                   goldvec_stream_vector.socks_request,
+                   goldvec_stream_vector.socks_request_len,
+                   input, TEST_WIRE_CAPACITY, &input_len), 0);
+    check_long("FIFO-order append unknown data",
+               append_data_segment(
+                   &client_send, goldvec_stream_vector.unix_sec,
+                   MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER,
+                   unknown_id, 99, 77, NULL, 0,
+                   input, TEST_WIRE_CAPACITY, &input_len), 0);
+    check_long("FIFO-order append known close",
+               append_session_segment(
+                   &client_send, goldvec_stream_vector.unix_sec,
+                   MIERU_PROTOCOL_CLOSE_SESSION_REQUEST,
+                   known_id, 1, MIERU_SESSION_STATUS_OK, NULL, 0,
+                   input, TEST_WIRE_CAPACITY, &input_len), 0);
+    mieru_cipher_clean(&client_send);
+
+    check_long("FIFO-order mixed input accepted",
+               feed_random_slices(f.mux, input, input_len), MIERU_MUX_OK);
+    check_long("FIFO-order known close callback", f.log.close_calls, 1);
+    check_size("FIFO-order known session reclaimed",
+               mieru_mux_session_count(f.mux), 0);
+    check_long("FIFO-order drain connection output",
+               mieru_mux_drain_output(f.mux, output, &output_len),
+               MIERU_MUX_OK);
+    check_long("FIFO-order client receive cipher init",
+               init_client_cipher(goldvec_stream_vector.unix_sec,
+                                  &client_recv), 0);
+    memset(outputs, 0, sizeof(outputs));
+    for (i = 0; i < ARRAY_LEN(outputs); i++) {
+        char name[96];
+
+        snprintf(name, sizeof(name),
+                 "decrypt FIFO connection output %zu", i);
+        check_long(name,
+                   decrypt_control_output(&client_recv, output, output_len,
+                                          &offset, &outputs[i]),
+                   0);
+        snprintf(name, sizeof(name),
+                 "FIFO connection protocol %zu", i);
+        check_long(name, outputs[i].protocol, expected_protocols[i]);
+        snprintf(name, sizeof(name), "FIFO connection session ID %zu", i);
+        check_long(name, outputs[i].session_id, expected_ids[i]);
+    }
+    check_long("unknown direct close keeps incoming unack",
+               outputs[1].seq, 77);
+    check_size("FIFO decrypt consumes entire connection wire",
+               offset, output_len);
+    mieru_cipher_clean(&client_recv);
+    free(input);
+    fixture_destroy(&f, 1);
+}
+
 static void test_open_response_dial_order_and_silent_error(void) {
     fixture_t success;
     fixture_t failed;
+    fixture_t premature;
+    mieru_cipher_t client_send;
     uint8_t output[1024];
+    uint8_t premature_wire[128];
     size_t output_len;
+    size_t premature_wire_len = 0;
     size_t pending_before_failure;
     size_t first_len = goldvec_stream_vector.segment_lengths[0];
     static const uint8_t one_byte = 0xa5;
@@ -811,10 +1199,13 @@ static void test_open_response_dial_order_and_silent_error(void) {
     pending_before_failure = mieru_mux_pending_output_size(failed.mux);
     check_true("silent-failure response initially pending",
                pending_before_failure > 0);
-    check_long("nonzero dial result closes silently",
-               mieru_mux_session_upstream_result(
-                   failed.mux, goldvec_stream_vector.session_id, 1),
+    output_len = sizeof(output);
+    check_long("compat nonzero dial result closes silently",
+               mieru_mux_open_session_resp(
+                   failed.mux, goldvec_stream_vector.session_id, 1,
+                   output, &output_len),
                MIERU_MUX_OK);
+    check_size("compat nonzero result writes no bytes", output_len, 0);
     check_size("dial failure emits no additional wire",
                mieru_mux_pending_output_size(failed.mux),
                pending_before_failure);
@@ -828,6 +1219,32 @@ static void test_open_response_dial_order_and_silent_error(void) {
     check_size("silent-failure session reclaimed after callback",
                mieru_mux_session_count(failed.mux), 0);
     fixture_destroy(&failed, 1);
+
+    check_long("premature-result fixture init", fixture_init(&premature, 78),
+               0);
+    check_long("premature-result client cipher init",
+               init_client_cipher(goldvec_stream_vector.unix_sec,
+                                  &client_send), 0);
+    check_long("append open without complete SOCKS request",
+               append_session_segment(
+                   &client_send, goldvec_stream_vector.unix_sec,
+                   MIERU_PROTOCOL_OPEN_SESSION_REQUEST,
+                   UINT32_C(0x1234abcd), 0, 0, NULL, 0,
+                   premature_wire, sizeof(premature_wire),
+                   &premature_wire_len), 0);
+    mieru_cipher_clean(&client_send);
+    check_long("open without SOCKS request accepted",
+               mieru_mux_input(premature.mux, premature_wire,
+                               premature_wire_len),
+               MIERU_MUX_OK);
+    output_len = sizeof(output);
+    check_long("nonzero result before dial propagates session state error",
+               mieru_mux_open_session_resp(
+                   premature.mux, UINT32_C(0x1234abcd), 1,
+                   output, &output_len),
+               MIERU_SESSION_ERR_STATE);
+    check_size("premature nonzero result writes no bytes", output_len, 0);
+    fixture_destroy(&premature, 1);
 }
 
 static int emit_server_wire(const char *path) {
@@ -835,7 +1252,8 @@ static int emit_server_wire(const char *path) {
     uint8_t *wire;
     uint8_t *payload;
     size_t wire_len = 0;
-    size_t capacity = 40000;
+    size_t capacity = 65536;
+    size_t client_input_len = 0;
     size_t out_len;
     size_t i;
     FILE *fp;
@@ -852,9 +1270,18 @@ static int emit_server_wire(const char *path) {
     for (i = 0; i < 32768U + 249U; i++) {
         payload[i] = (uint8_t)i;
     }
+    if (goldvec_stream_vector.segment_count <
+        goldvec_stream_vector.client_chunk_count + 1U) {
+        goto done;
+    }
+    /* Consume the real Go open plus every client data segment, but stop before
+     * its close so the C side can send data and initiate the tested close. */
+    for (i = 0; i < goldvec_stream_vector.client_chunk_count + 1U; i++) {
+        client_input_len += goldvec_stream_vector.segment_lengths[i];
+    }
     if (mieru_mux_input(
             f.mux, goldvec_stream_vector.client_wire,
-            goldvec_stream_vector.segment_lengths[0]) != MIERU_MUX_OK) {
+            client_input_len) != MIERU_MUX_OK) {
         goto done;
     }
     out_len = capacity - wire_len;
@@ -875,6 +1302,17 @@ static int emit_server_wire(const char *path) {
             f.mux, goldvec_stream_vector.session_id,
             payload, 32768U + 249U,
             wire + wire_len, &out_len) != MIERU_MUX_OK) {
+        goto done;
+    }
+    wire_len += out_len;
+    if (mieru_mux_close_session(
+            f.mux, goldvec_stream_vector.session_id) != MIERU_MUX_OK) {
+        goto done;
+    }
+    out_len = capacity - wire_len;
+    if (mieru_mux_drain_output(
+            f.mux, wire + wire_len, &out_len) != MIERU_MUX_OK ||
+        out_len == 0) {
         goto done;
     }
     wire_len += out_len;
@@ -908,9 +1346,12 @@ int main(int argc, char **argv) {
     }
 
     test_goldvec_random_half_packets();
+    test_goldvec_one_byte_feed();
     test_replay_and_direct_decrypt_failure();
+    test_wall_clock_jumps_do_not_age_replay();
     test_multiple_sessions_and_low_entropy();
     test_payload_limit_and_unknown_session_close();
+    test_connection_output_nonce_and_fifo_order();
     test_open_response_dial_order_and_silent_error();
 
     if (failures != 0) {

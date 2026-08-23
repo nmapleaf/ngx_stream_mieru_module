@@ -1,10 +1,19 @@
 /* One-connection mieru v3.36 StreamUnderlay parser, session table, and sender. */
+#define _POSIX_C_SOURCE 199309L
+
 #include "mieru_mux.h"
 
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+/* Keep load factor <= 1/2 at the 4096-session hard limit. The linked list
+ * remains authoritative for accept order; this index serves ID lookups only. */
+#define MIERU_MUX_SESSION_INDEX_BUCKETS 8192U
+_Static_assert((MIERU_MUX_SESSION_INDEX_BUCKETS &
+                (MIERU_MUX_SESSION_INDEX_BUCKETS - 1U)) == 0,
+               "session index bucket count must be a power of two");
 
 typedef enum {
     MIERU_MUX_READ_METADATA,
@@ -25,6 +34,7 @@ typedef struct mieru_mux_session_entry {
     int close_notified;
     int accept_pending;
     struct mieru_mux_session_entry *next;
+    struct mieru_mux_session_entry *hash_next;
 } mieru_mux_session_entry_t;
 
 typedef struct mieru_mux_wire_node {
@@ -66,6 +76,8 @@ struct mieru_mux {
 
     mieru_mux_session_entry_t *sessions_head;
     mieru_mux_session_entry_t *sessions_tail;
+    mieru_mux_session_entry_t *session_index[
+        MIERU_MUX_SESSION_INDEX_BUCKETS];
     size_t session_count;
 
     mieru_mux_wire_node_t *wire_head;
@@ -92,23 +104,33 @@ static void mux_wipe(void *p, size_t len) {
 }
 
 static uint64_t system_unix_sec(void) {
-    time_t now = time(NULL);
+    struct timespec ts;
+    time_t now;
 
+    if (timespec_get(&ts, TIME_UTC) == TIME_UTC &&
+        ts.tv_sec >= (time_t)0) {
+        return (uint64_t)ts.tv_sec;
+    }
+    now = time(NULL);
     return now < (time_t)0 ? 0 : (uint64_t)now;
 }
 
-static uint64_t system_now_ms(void) {
+static int system_monotonic_ms(uint64_t *out) {
     struct timespec ts;
     uint64_t seconds;
+    uint64_t milliseconds;
 
-    if (timespec_get(&ts, TIME_UTC) != TIME_UTC || ts.tv_sec < (time_t)0) {
-        return system_unix_sec() * UINT64_C(1000);
+    if (out == NULL || clock_gettime(CLOCK_MONOTONIC, &ts) != 0 ||
+        ts.tv_sec < (time_t)0 || ts.tv_nsec < 0) {
+        return -1;
     }
     seconds = (uint64_t)ts.tv_sec;
-    if (seconds > UINT64_MAX / UINT64_C(1000)) {
-        return UINT64_MAX;
+    milliseconds = (uint64_t)(ts.tv_nsec / 1000000L);
+    if (seconds > (UINT64_MAX - milliseconds) / UINT64_C(1000)) {
+        return -1;
     }
-    return seconds * UINT64_C(1000) + (uint64_t)(ts.tv_nsec / 1000000L);
+    *out = seconds * UINT64_C(1000) + milliseconds;
+    return 0;
 }
 
 static void mux_refresh_time(mieru_mux_t *m) {
@@ -116,8 +138,13 @@ static void mux_refresh_time(mieru_mux_t *m) {
         m->operation_unix_sec = m->fixed_unix_sec;
         m->operation_now_ms = m->fixed_now_ms;
     } else {
+        uint64_t monotonic_ms;
+
         m->operation_unix_sec = system_unix_sec();
-        m->operation_now_ms = system_now_ms();
+        if (system_monotonic_ms(&monotonic_ms) == 0 &&
+            monotonic_ms >= m->operation_now_ms) {
+            m->operation_now_ms = monotonic_ms;
+        }
     }
 }
 
@@ -163,16 +190,52 @@ static void parser_reset(mieru_mux_t *m) {
     memset(m->metadata_wire, 0, sizeof(m->metadata_wire));
 }
 
+static size_t session_index_bucket(uint32_t id) {
+    uint32_t mixed = id;
+
+    mixed ^= mixed >> 16;
+    mixed *= UINT32_C(0x7feb352d);
+    mixed ^= mixed >> 15;
+    mixed *= UINT32_C(0x846ca68b);
+    mixed ^= mixed >> 16;
+    return (size_t)mixed & (MIERU_MUX_SESSION_INDEX_BUCKETS - 1U);
+}
+
 static mieru_mux_session_entry_t *find_session_entry(mieru_mux_t *m,
                                                       uint32_t id) {
     mieru_mux_session_entry_t *entry;
+    size_t bucket = session_index_bucket(id);
 
-    for (entry = m->sessions_head; entry != NULL; entry = entry->next) {
+    for (entry = m->session_index[bucket]; entry != NULL;
+         entry = entry->hash_next) {
         if (entry->session.id == id) {
             return entry;
         }
     }
     return NULL;
+}
+
+static void session_index_insert(mieru_mux_t *m,
+                                 mieru_mux_session_entry_t *entry) {
+    size_t bucket = session_index_bucket(entry->session.id);
+
+    entry->hash_next = m->session_index[bucket];
+    m->session_index[bucket] = entry;
+}
+
+static void session_index_remove(mieru_mux_t *m,
+                                 mieru_mux_session_entry_t *entry) {
+    size_t bucket = session_index_bucket(entry->session.id);
+    mieru_mux_session_entry_t **link = &m->session_index[bucket];
+
+    while (*link != NULL) {
+        if (*link == entry) {
+            *link = entry->hash_next;
+            entry->hash_next = NULL;
+            return;
+        }
+        link = &(*link)->hash_next;
+    }
 }
 
 static void destroy_session_entry(mieru_mux_session_entry_t *entry) {
@@ -211,6 +274,7 @@ static void sweep_closed_sessions(mieru_mux_t *m) {
         if (m->sessions_tail == entry) {
             m->sessions_tail = previous;
         }
+        session_index_remove(m, entry);
         m->session_count--;
         destroy_session_entry(entry);
         entry = next;
@@ -544,6 +608,7 @@ static mieru_mux_session_entry_t *new_session_entry(mieru_mux_t *m,
         m->sessions_head = entry;
     }
     m->sessions_tail = entry;
+    session_index_insert(m, entry);
     m->session_count++;
     return entry;
 }
@@ -905,6 +970,9 @@ mieru_mux_t *mieru_mux_new(mieru_user_table_t *users,
     m->hint_mandatory = hint_mandatory != 0;
     m->mtu = mtu;
     parser_reset(m);
+    /* Wall time drives protocol timestamps/key windows; replay/session
+     * deadlines use an independently sampled CLOCK_MONOTONIC value. */
+    mux_refresh_time(m);
     return m;
 }
 
@@ -1108,6 +1176,7 @@ int mieru_mux_open_session_resp(mieru_mux_t *m, uint32_t session_id,
                                 uint8_t status_code,
                                 uint8_t *out, size_t *outlen) {
     mieru_mux_session_entry_t *entry;
+    int session_rc;
     int rc;
 
     if (m == NULL || session_id == 0 || outlen == NULL ||
@@ -1123,11 +1192,15 @@ int mieru_mux_open_session_resp(mieru_mux_t *m, uint32_t session_id,
     if (entry == NULL) {
         rc = MIERU_MUX_ERR_NOT_FOUND;
     } else if (status_code != MIERU_SESSION_STATUS_OK) {
-        (void)mieru_session_upstream_result(&entry->session,
-                                            status_code,
-                                            m->operation_now_ms);
-        rc = fail_on_output_error(m, notify_session(m, entry));
+        session_rc = mieru_session_upstream_result(&entry->session,
+                                                   status_code,
+                                                   m->operation_now_ms);
         *outlen = 0;
+        if (session_rc == MIERU_SESSION_ERR_UPSTREAM) {
+            rc = fail_on_output_error(m, notify_session(m, entry));
+        } else {
+            rc = session_rc;
+        }
     } else {
         rc = mieru_mux_drain_output(m, out, outlen);
         if (rc == MIERU_MUX_AGAIN) {

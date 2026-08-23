@@ -291,8 +291,9 @@ type GoldvecStreamCapture struct {
 
 type goldvecRecordingConn struct {
 	net.Conn
-	mu     sync.Mutex
-	writes [][]byte
+	mu          sync.Mutex
+	writes      [][]byte
+	writeEvents chan<- struct{}
 }
 
 func (c *goldvecRecordingConn) Write(p []byte) (int, error) {
@@ -302,6 +303,9 @@ func (c *goldvecRecordingConn) Write(p []byte) (int, error) {
 		c.mu.Lock()
 		c.writes = append(c.writes, copyOfWrite)
 		c.mu.Unlock()
+		if c.writeEvents != nil {
+			c.writeEvents <- struct{}{}
+		}
 	}
 	return n, err
 }
@@ -445,12 +449,25 @@ func GoldvecCaptureClientStream(username, password string, sessionID uint32, mtu
 	return capture, nil
 }
 
-func goldvecVerifyServerStreamWithBlock(block cipher.BlockCipher, username string, sessionID uint32, mtu int, wire, expectedData []byte) error {
+func goldvecWaitForClientWrite(writeEvents <-chan struct{}, loopErr <-chan error, label string) error {
+	select {
+	case <-writeEvents:
+		return nil
+	case err := <-loopErr:
+		return fmt.Errorf("client event loop before %s write: %w", label, err)
+	case <-time.After(5 * time.Second):
+		return fmt.Errorf("client %s write timed out", label)
+	}
+}
+
+func goldvecVerifyServerStreamWithBlock(block cipher.BlockCipher, username string, sessionID uint32, mtu int, socksRequest []byte, clientData [][]byte, wire, expectedData []byte) error {
 	block.SetBlockContext(cipher.BlockContext{UserName: username})
 	clientPipe, writerPipe := net.Pipe()
+	writeEvents := make(chan struct{}, len(clientData)+2)
+	recorder := &goldvecRecordingConn{Conn: clientPipe, writeEvents: writeEvents}
 	client := &StreamUnderlay{
 		baseUnderlay:       *newBaseUnderlay(true, mtu, nil),
-		conn:               clientPipe,
+		conn:               recorder,
 		block:              block,
 		sessionCleanTicker: time.NewTicker(time.Hour),
 	}
@@ -461,15 +478,43 @@ func goldvecVerifyServerStreamWithBlock(block cipher.BlockCipher, username strin
 		_ = writerPipe.Close()
 		_ = client.Close()
 	}()
+
+	loopErr := make(chan error, 1)
+	go func() { loopErr <- client.RunEventLoop(ctx) }()
+	outboundDrainErr := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(io.Discard, writerPipe)
+		outboundDrainErr <- err
+	}()
+
 	clientSession := NewSession(sessionID, true, mtu, nil, nil)
 	if err := client.AddSession(clientSession, nil); err != nil {
 		return fmt.Errorf("client AddSession: %w", err)
 	}
-	loopErr := make(chan error, 1)
-	go func() { loopErr <- client.RunEventLoop(ctx) }()
+	if n, err := clientSession.Write(socksRequest); err != nil || n != len(socksRequest) {
+		return fmt.Errorf("client open Write = (%d, %v), want (%d, nil)", n, err, len(socksRequest))
+	}
+	if err := goldvecWaitForClientWrite(writeEvents, loopErr, "open"); err != nil {
+		return err
+	}
+	for i, data := range clientData {
+		if len(data) == 0 {
+			return fmt.Errorf("client data %d is empty", i)
+		}
+		if n, err := clientSession.Write(data); err != nil || n != len(data) {
+			return fmt.Errorf("client data Write %d = (%d, %v), want (%d, nil)", i, n, err, len(data))
+		}
+		if err := goldvecWaitForClientWrite(writeEvents, loopErr, fmt.Sprintf("data %d", i)); err != nil {
+			return err
+		}
+	}
+
 	writeErr := make(chan error, 1)
 	go func() {
-		_, err := writerPipe.Write(wire)
+		n, err := writerPipe.Write(wire)
+		if err == nil && n != len(wire) {
+			err = io.ErrShortWrite
+		}
 		writeErr <- err
 	}()
 	readResult := make(chan error, 1)
@@ -482,34 +527,68 @@ func goldvecVerifyServerStreamWithBlock(block cipher.BlockCipher, username strin
 	select {
 	case err := <-readResult:
 		if err != nil {
-			return fmt.Errorf("client Session read: %w", err)
+			return fmt.Errorf("client Session data read: %w", err)
 		}
 	case err := <-loopErr:
-		return fmt.Errorf("client event loop: %w", err)
+		return fmt.Errorf("client event loop while reading data: %w", err)
 	case <-time.After(5 * time.Second):
-		return fmt.Errorf("client Session read timed out")
+		return fmt.Errorf("client Session data read timed out")
 	}
 	if !bytes.Equal(got, expectedData) {
 		return fmt.Errorf("client Session readback differs from expected server data")
 	}
+
+	if err := clientSession.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return fmt.Errorf("client Session SetReadDeadline: %w", err)
+	}
+	one := make([]byte, 1)
+	if n, err := clientSession.Read(one); n != 0 || err != io.EOF {
+		return fmt.Errorf("client Session close read = (%d, %v), want (0, EOF)", n, err)
+	}
 	select {
 	case err := <-writeErr:
 		if err != nil {
-			return fmt.Errorf("write server wire: %w", err)
+			return fmt.Errorf("write complete server wire: %w", err)
 		}
 	case <-time.After(5 * time.Second):
-		return fmt.Errorf("writing server wire timed out")
+		return fmt.Errorf("complete server wire was not consumed")
+	}
+
+	if err := client.Close(); err != nil {
+		return fmt.Errorf("client underlay Close: %w", err)
+	}
+	// Close the test transport after the underlay has marked itself done. This
+	// wakes RunEventLoop if it already entered the next net.Pipe read; the done
+	// check must then turn that transport error into a clean nil shutdown.
+	if err := clientPipe.Close(); err != nil {
+		return fmt.Errorf("client transport Close: %w", err)
+	}
+	select {
+	case err := <-loopErr:
+		if err != nil {
+			return fmt.Errorf("client event loop shutdown: %w", err)
+		}
+	case <-time.After(5 * time.Second):
+		return fmt.Errorf("client event loop did not stop")
+	}
+	select {
+	case err := <-outboundDrainErr:
+		if err != nil {
+			return fmt.Errorf("drain client wire: %w", err)
+		}
+	case <-time.After(5 * time.Second):
+		return fmt.Errorf("client wire drain did not stop")
 	}
 	return nil
 }
 
-// GoldvecVerifyServerStream feeds a server-to-client wire stream into a real
-// upstream client StreamUnderlay and reads expectedData from its Session. The
-// generator and C verifier can straddle a two-minute key rotation boundary, so
-// each of the exported client's three live key windows is tried; exactly the
-// block retained by the original connection must authenticate the wire.
-func GoldvecVerifyServerStream(username, password string, sessionID uint32, mtu int, wire, expectedData []byte) error {
-	if username == "" || password == "" || sessionID == 0 || len(wire) == 0 || len(expectedData) == 0 {
+// GoldvecVerifyServerStream performs a complete real-client lifecycle: the Go
+// Session writes its open request and client data first, consumes all C server
+// data, observes EOF from the C close request, and shuts down the event loop
+// without error. The generator and C verifier can straddle a two-minute key
+// rotation boundary, so each of the client's three live key windows is tried.
+func GoldvecVerifyServerStream(username, password string, sessionID uint32, mtu int, socksRequest []byte, clientData [][]byte, wire, expectedData []byte) error {
+	if username == "" || password == "" || sessionID == 0 || len(socksRequest) == 0 || len(wire) == 0 || len(expectedData) == 0 {
 		return fmt.Errorf("invalid stream verification parameters")
 	}
 	credential := cipher.HashPassword([]byte(password), []byte(username))
@@ -519,7 +598,7 @@ func GoldvecVerifyServerStream(username, password string, sessionID uint32, mtu 
 	}
 	var failures []string
 	for i, block := range blocks {
-		if err := goldvecVerifyServerStreamWithBlock(block, username, sessionID, mtu, wire, expectedData); err == nil {
+		if err := goldvecVerifyServerStreamWithBlock(block, username, sessionID, mtu, socksRequest, clientData, wire, expectedData); err == nil {
 			return nil
 		} else {
 			failures = append(failures, fmt.Sprintf("window %d: %v", i, err))

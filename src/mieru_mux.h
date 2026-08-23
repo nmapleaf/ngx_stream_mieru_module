@@ -51,10 +51,13 @@ typedef struct {
     void *ctx;
 } mieru_mux_handler_t;
 
-/* users and replay are borrowed and must outlive the mux. mtu is retained for
- * the nginx-facing connection descriptor; StreamTransport data fragments are
- * bounded by 32768 independently of MTU, matching Go maxFragmentSizeInternal.
- */
+/* users and replay are borrowed and must outlive the mux. A non-NULL replay
+ * cache must be constructed with initial_now from CLOCK_MONOTONIC seconds;
+ * the mux's default replay calls use that same domain. Protocol timestamps and
+ * key derivation independently use the TIME_UTC wall clock. mtu is retained
+ * for the nginx-facing connection descriptor; StreamTransport data fragments
+ * are bounded by 32768 independently of MTU, matching Go
+ * maxFragmentSizeInternal. */
 mieru_mux_t *mieru_mux_new(mieru_user_table_t *users,
                            mieru_replay_cache_t *replay,
                            int hint_mandatory, uint16_t mtu);
@@ -62,9 +65,12 @@ void mieru_mux_free(mieru_mux_t *m);
 int mieru_mux_set_handler(mieru_mux_t *m,
                           const mieru_mux_handler_t *handler);
 
-/* Test/vector clock override. Production callers normally leave this unset and
- * the mux reads libc wall time. now_ms must share the replay cache's monotonic
- * seconds domain after division by 1000. */
+/* Test/vector two-clock override. unix_sec is TIME_UTC wall time and is used
+ * only for protocol timestamps/key windows. now_ms is monotonic time for
+ * session deadlines and replay; it must be nondecreasing and share the replay
+ * cache's initial_now domain after division by 1000. Never derive now_ms from
+ * unix_sec. Production callers normally leave this unset: the mux samples
+ * timespec_get(TIME_UTC) and clock_gettime(CLOCK_MONOTONIC) separately. */
 int mieru_mux_set_time(mieru_mux_t *m, uint64_t unix_sec,
                        uint64_t now_ms);
 
@@ -93,8 +99,10 @@ int mieru_mux_drain_output(mieru_mux_t *m, uint8_t *out,
  * on_open_session/dial. This compatibility helper drains connection output;
  * status_code != 0 instead performs a silent upstream failure and adds no new
  * wire. Already serialized response bytes remain queued because dropping them
- * would create a gap in the connection-wide implicit nonce sequence. status 0
- * does not mark the dial successful. */
+ * would create a gap in the connection-wide implicit nonce sequence. The
+ * expected MIERU_SESSION_ERR_UPSTREAM transition is normalized to success;
+ * other session-layer results are returned unchanged. status 0 does not mark
+ * the dial successful. */
 int mieru_mux_open_session_resp(mieru_mux_t *m, uint32_t session_id,
                                 uint8_t status_code,
                                 uint8_t *out, size_t *outlen);
@@ -113,7 +121,8 @@ int mieru_mux_session_write(mieru_mux_t *m, uint32_t session_id,
  * with drain_output or a zero-length session_write. */
 int mieru_mux_close_session(mieru_mux_t *m, uint32_t session_id);
 
-/* Drive the session SOCKS and one-second graceful-close deadlines. */
+/* Drive the session SOCKS and one-second graceful-close deadlines. now_ms is
+ * in the same monotonic millisecond domain described above. */
 int mieru_mux_tick(mieru_mux_t *m, uint64_t now_ms);
 
 /* Introspection used by core tests and connection cleanup. */

@@ -24,7 +24,8 @@ var streamClientChunks = [][]byte{
 }
 
 // A payload larger than maxPDU makes the C sender emit two data segments. The
-// stream-check command reads both through the real upstream client Session.
+// stream-check command reads both through a real upstream client Session, then
+// requires the C close request to produce EOF and a clean event-loop shutdown.
 var streamServerPayload = pattern(32768 + 249)
 
 const streamHeader = `/*
@@ -37,8 +38,9 @@ const streamHeader = `/*
  *
  * nonce、padding 与 metadata 时间来自真实上游路径，因此本向量每次重生成
  * 会变化；unix_sec 被记录，C 测试用它恢复对应三窗口密钥与 timestamp 验证。
- * make vectors 随后还会让 test_mux 用 C 生成反向线序，并由 goldvec
- * stream-check 喂给真实 Go client StreamUnderlay 解密回读。
+ * make vectors 随后还会让 test_mux 用 C 消费 open+双段 client data，生成
+ * open response+双段 server data+close 反向线序；goldvec stream-check 先让
+ * 真实 Go client 写出 open/data，再解密完整反向线序并严格验证 EOF。
  */
 #include "vectors.h"
 
@@ -133,11 +135,17 @@ func cmdStreamCheck(path string) error {
 	if err != nil {
 		return fmt.Errorf("read C server wire %s: %w", path, err)
 	}
+	socksRequest, err := streamSocksRequest()
+	if err != nil {
+		return err
+	}
 	if err := mieruprotocol.GoldvecVerifyServerStream(
 		streamUsername,
 		streamPassword,
 		streamSessionID,
 		streamMTU,
+		socksRequest,
+		streamClientChunks,
 		wire,
 		streamServerPayload,
 	); err != nil {

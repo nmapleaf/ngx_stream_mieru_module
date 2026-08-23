@@ -33,8 +33,9 @@ vectors:
 	sed '1d' $(GOLDVEC_EXPORT) > $(GOLDVEC_MIERU_SRC)/pkg/protocol/export_goldvec.go
 	cd tools/goldvec && go run . segment ../../tests/vectors/segment_vectors.c
 	cd tools/goldvec && go run . stream ../../tests/vectors/stream_vectors.c
-	# 反向自检：C mux 生成 server→client 线序，再由真实 Go client
-	# StreamUnderlay 解密并从 Session 回读 32768+249 字节。
+	# 完整反向自检：C mux 消费 Go open+client data，输出 open response、
+	# server data 和 close；真实 Go client 先写 open/data，再严格回读数据、
+	# EOF，并确认完整 wire 已消费且 event loop 无错误。
 	$(MAKE) -B -C tests bin/test_mux CORE_SRCS="$(addprefix ../,$(CORE_SRCS))"
 	./tests/bin/test_mux --emit-server-wire build/goldvec-server-stream.bin
 	cd tools/goldvec && go run . stream-check ../../build/goldvec-server-stream.bin
