@@ -7,8 +7,13 @@ mieru 协议的 nginx stream 动态模块。
 Debian/Ubuntu:
 
 ```bash
-sudo apt-get install -y build-essential libsodium-dev libpcre2-dev zlib1g-dev curl
+sudo apt-get install -y build-essential libpcre2-dev zlib1g-dev curl
 ```
+
+libsodium（二选一）：
+
+- **系统包**：`sudo apt-get install -y libsodium-dev`
+- **本地构建**（无 sudo）：`scripts/fetch-libsodium.sh` 会下载 libsodium 1.0.20 stable 源码，编译并安装到 `build/deps/`（不污染系统）。`make module` 会自动调用该脚本；检测到系统已安装 libsodium-dev 时自动跳过。
 
 ## 支持的 nginx 版本
 

@@ -1,5 +1,5 @@
 ngx_addon_name=ngx_stream_mieru_module
-if test -n "$ngx_module_link"; then
+if test "$ngx_module_link" = DYNAMIC; then
     ngx_module_type=STREAM
     ngx_module_name=ngx_stream_mieru_module
     ngx_module_srcs="$ngx_addon_dir/src/ngx_stream_mieru_module.c"
