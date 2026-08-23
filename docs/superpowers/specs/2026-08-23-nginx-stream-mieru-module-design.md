@@ -100,7 +100,7 @@ upstream read event → 分片(≤32768) → 加密 → dataServerToClient → d
 
 ## 8. 主要风险
 
-1. **段边界判定逻辑**（padding 长度未知的试探解析）在协议文档中描述不完整，必须以 Go 源码 `underlay_stream.go` 为准 1:1 移植——实现期最大的细致活。
+1. ~~段边界试探解析~~ 经源码核实不成立：TCP 模式段边界由定长 metadata 单元（32+16，首段+24）与 metadata 内 prefixLen/payloadLen/suffixLen 驱动（`underlay_stream.go` `readOneSegment`），无试探解析。原风险已消除；防重放需同时覆盖 metadata 单元与 payload 密文两个检查点（`underlay_stream.go:391/492/570`）。
 2. 单 worker 的吞吐上限（代理场景单核通常足够；多 worker 需共享内存重做防重放，留待 v2）。
 3. 协议是活协议（上游持续演进 padding、nonce 生成等），需建立跟进上游 release 的维护机制。
 
