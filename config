@@ -1,0 +1,11 @@
+ngx_addon_name=ngx_stream_mieru_module
+if test -n "$ngx_module_link"; then
+    ngx_module_type=STREAM
+    ngx_module_name=ngx_stream_mieru_module
+    ngx_module_srcs="$ngx_addon_dir/src/ngx_stream_mieru_module.c"
+    ngx_module_libs="-lsodium"
+    . auto/module
+else
+    echo "ngx_stream_mieru_module: only dynamic module build is supported" >&2
+    exit 1
+fi
