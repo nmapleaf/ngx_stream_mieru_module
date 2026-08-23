@@ -1,0 +1,13 @@
+# Build artifacts
+*.o
+*.so
+*.dSYM/
+/objs/
+
+# Test / fuzz artifacts
+/corpus/
+/crash-*
+*.gcda
+*.gcno
+coverage.out
+coverage.html
