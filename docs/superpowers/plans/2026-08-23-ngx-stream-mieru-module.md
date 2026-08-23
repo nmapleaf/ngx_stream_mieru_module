@@ -322,7 +322,8 @@ require github.com/enfein/mieru/v3 v3.36.0
 void mieru_hash_password(const char *username, const char *password,
                          uint8_t out[MIERU_SHA256_LEN]); /* SHA256(password || 0x00 || username) */
 
-/* 对齐 saltFromTime：rounded = t - (t % 120)；输出 rounded-120, rounded, rounded+120 三个盐 */
+/* 对齐 saltFromTime：Go time.Round 就近舍入（t%%120 < 60 向下，>=60 向上），
+   rounded = ((t + 60) / 120) * 120；输出 rounded-120, rounded, rounded+120 三个盐 */
 void mieru_time_salts(uint64_t unix_sec, uint8_t salts[3][MIERU_SHA256_LEN]);
 
 void mieru_derive_key(const uint8_t hashed[MIERU_SHA256_LEN],
