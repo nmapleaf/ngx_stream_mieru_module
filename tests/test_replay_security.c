@@ -26,7 +26,10 @@
  *      撞满 64 次探测上限 → 游标冻结在失败槽、旧表保留、不转正；
  *      多次调用仍 fail-closed 且旧 key 可判重；首次窗口轮换后失败
  *      key 经旧表仍判重（buggy 版本跳过该槽并转正释放旧表，轮换后
- *      该 key 会被当作新请求接受——fail-open）。
+ *      该 key 会被当作新请求接受——fail-open）。受害 key 集合在
+ *      触发迁移前独立保存，断言一律以该副本为准，绝不通过
+ *      migrate_idx 反查表内 keys 数组（修复轮 4：buggy 版本失败时
+ *      游标已越过失败槽，按游标取 key 构成堆越界读/UB）。
  *   I2. 转正防御：count 未移交完毕（不一致状态）时拒绝释放旧表。 */
 #include <stdio.h>
 #include <stdlib.h>
@@ -530,6 +533,24 @@ static void test_seed_fail_closed(void) {
     ft_read_fail = 0;
 }
 
+/* 遍历受害 key 集合逐一调用 is_dup 断言仍判重；有 key 丢失（被当作
+ * 新请求接受）时打印其序号并返回 0。断言只使用测试侧独立保存的
+ * key 副本，不触碰表内 keys 数组，与 migrate_idx 完全解耦。 */
+static int all_victims_dup(mieru_replay_cache_t *rc,
+                           const uint8_t victims[][REPLAY_KEY_LEN],
+                           int n, uint64_t now, const char *tag) {
+    int ok = 1;
+    int i;
+    for (i = 0; i < n; i++) {
+        if (mieru_replay_is_dup(rc, victims[i], now) != 1) {
+            printf("FAIL I: %s: victim key #%d accepted as fresh\n",
+                   tag, i);
+            ok = 0;
+        }
+    }
+    return ok;
+}
+
 /* I：迁移探测失败 → 冻结不转正（修复轮 3 Critical 回归）。
  * 构造 65 个在 256 槽下探测序列完全相同（同 home 同步长）的 key
  * （掩码索引决定它们在 64/128 槽下也同序列，故插入路径上每次
@@ -541,12 +562,14 @@ static void test_seed_fail_closed(void) {
  *             转正，随后 k[33..63] 依次入 128 槽表（链长 ≤ 63）；
  *   k[64]     触发 128→256 扩容并直接入新表（g_count=1）；
  *   下一调用  迁移把 k[0..63] 按旧槽顺序复制进 256 槽新表：63 条
- *             成功后第 64 条在新表撞满 64 次探测上限，失败。 */
+ *             成功后第 64 条在新表撞满 64 次探测上限，失败。
+ * 受害 key 集合 = 全部 65 个 key，触发迁移前已独立保存于 victims；
+ * 具体哪一条复制失败由哈希决定，断言不依赖也不反查失败槽。 */
 static void test_migrate_probe_failure_freezes(void) {
     mieru_replay_cache_t *rc;
     uint8_t k[65][REPLAY_KEY_LEN];
+    uint8_t victims[65][REPLAY_KEY_LEN];
     uint8_t fresh[REPLAY_KEY_LEN];
-    uint8_t victim[REPLAY_KEY_LEN];
     uint64_t seed = UINT64_C(0x1ce7ea3b10000001);
     uint64_t next = 70000000ULL;
     size_t home, step;
@@ -567,6 +590,12 @@ static void test_migrate_probe_failure_freezes(void) {
     for (i = 1; i <= 64; i++) {
         next = find_probe_key(seed, 256, home, 1, step, next + 1, k[i]);
     }
+
+    /* 预期受害 key 集合：触发任何迁移前独立保存副本，后续判重
+     * 断言一律以该副本为准——绝不通过 migrate_idx 反查表内 keys
+     * 数组（修复轮 3 前的实现失败时游标已越过失败槽，按游标
+     * 取 key 会读到表外，构成堆越界读/UB）。 */
+    memcpy(victims, k, sizeof(victims));
 
     for (i = 0; i < 64; i++) {
         if (mieru_replay_is_dup(rc, k[i], 1000) != 0) {
@@ -596,11 +625,12 @@ static void test_migrate_probe_failure_freezes(void) {
                rc->current.rehashing == 1 && rc->current.nslots == 128);
     check_true("I: counts not fully handed over",
                rc->current.count == 1 && rc->current.g_count == 64);
+    /* 游标应停在一个占用的旧槽上（失败槽）。只读标量字段与边界
+     * 检查后的 used 字节，不做任何基于游标的 key 拷贝。 */
     frozen_idx = rc->current.migrate_idx;
     check_true("I: cursor parked on occupied slot",
-               frozen_idx < 128 && rc->current.used[frozen_idx] == 1);
-    memcpy(victim, rc->current.keys + frozen_idx * REPLAY_KEY_LEN,
-           REPLAY_KEY_LEN);
+               frozen_idx < rc->current.nslots &&
+                   rc->current.used[frozen_idx] == 1);
 
     /* 多次调用：游标保持冻结、旧表保留、不转正；新 key fail-closed。 */
     ok = 1;
@@ -616,24 +646,25 @@ static void test_migrate_probe_failure_freezes(void) {
     }
     check_true("I: repeated calls stay frozen", ok);
 
-    /* 旧 key 仍可判重：victim 经旧表，已复制 key 经新表。 */
-    check_int("I: victim still dup via old table",
-              mieru_replay_is_dup(rc, victim, 1000), 1);
-    check_int("I: migrated key still dup via new table",
-              mieru_replay_is_dup(rc, k[0], 1000), 1);
+    /* 受害集合逐一判重：无论条目由新表还是旧表服务（冻结的
+     * 失败槽 key 只能经旧表查到），冻结期间一个都不许丢。 */
+    check_true("I: all victim keys still dup while frozen",
+               all_victims_dup(rc, victims, 65, 1000, "frozen"));
 
     /* 首次窗口轮换：降级解除，冻结的迁移状态随旧 current 轮转为
-     * previous（只读双查），victim 不得被当作新请求接受。 */
+     * previous（只读双查）。 */
     candidate_key(79000010ULL, fresh);
     check_int("I: rotation accepts fresh key",
               mieru_replay_is_dup(rc, fresh, 1361), 0);
     check_true("I: degraded cleared on rotation", rc->degraded == 0);
     check_true("I: frozen migration carried to previous",
                rc->previous.rehashing == 1 && rc->previous.nslots == 128);
-    check_int("I: victim still dup after first rotation",
-              mieru_replay_is_dup(rc, victim, 1361), 1);
-    check_int("I: migrated key still dup after rotation",
-              mieru_replay_is_dup(rc, k[0], 1361), 1);
+
+    /* 轮换后遍历受害集合逐一断言判重：被跳过的旧 key 不得被当作
+     * 新请求接受（fail-open 检测点）。buggy 实现跳过失败槽并转正
+     * 释放旧表，此处会干净地报出丢失 key 的序号而非依赖 UB。 */
+    check_true("I: all victim keys still dup after first rotation",
+               all_victims_dup(rc, victims, 65, 1361, "rotated"));
     mieru_replay_free(rc);
 }
 
