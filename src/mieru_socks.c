@@ -1,0 +1,165 @@
+/* mieru socks5 请求解析实现。对齐语义与偏离说明见 mieru_socks.h 头注释。
+ * 仅依赖 libc；不 include nginx 头，不链接 libsodium。 */
+#include <string.h>
+#include "mieru_socks.h"
+
+#define MIERU_SOCKS_VERSION 5
+
+/* 十进制写一个 uint8（无前导零），返回写入结束位置。 */
+static char *fmt_u8_dec(char *p, uint8_t v) {
+    char tmp[3];
+    int n = 0;
+    do {
+        tmp[n++] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v != 0);
+    while (n > 0) {
+        *p++ = tmp[--n];
+    }
+    return p;
+}
+
+/* 小写十六进制写一个 16 位分组（无前导零，0 写作 "0"），
+ * 对齐 Go netip appendHex。返回写入结束位置。 */
+static char *fmt_u16_hex(char *p, uint16_t v) {
+    static const char hexdig[] = "0123456789abcdef";
+    char tmp[4];
+    int n = 0;
+    do {
+        tmp[n++] = hexdig[v & 0xf];
+        v >>= 4;
+    } while (v != 0);
+    while (n > 0) {
+        *p++ = tmp[--n];
+    }
+    return p;
+}
+
+/* 点分十进制，最多 15 字符 + NUL。 */
+static void fmt_ipv4(char *out, const uint8_t ip[4]) {
+    char *p = out;
+    int i;
+    for (i = 0; i < 4; i++) {
+        if (i > 0) {
+            *p++ = '.';
+        }
+        p = fmt_u8_dec(p, ip[i]);
+    }
+    *p = '\0';
+}
+
+/* IPv6 文本化，对齐 Go net.IP.String()（Go 1.21+ 经 netip.Addr.appendTo6）：
+ *   - v4-mapped（前 10 字节为 0 且 [10]==0xff [11]==0xff）→ 点分十进制
+ *     （net.IP.appendTo 先经 To4() 判定）；
+ *   - 最长全零分组段 "::" 压缩：仅压缩长度 >= 2 个分组的零段
+ *     （netip: l >= 2 && l > zeroEnd-zeroStart，等长取首个）；
+ *   - 分组小写十六进制、无前导零；无 zone。
+ * 输出最长 "ffff:...:ffff" 39 字符 + NUL。 */
+static void fmt_ipv6(char *out, const uint8_t ip[16]) {
+    static const uint8_t v4mapped_prefix[12] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff
+    };
+    int zero_start = -1, zero_end = -1;
+    int i;
+    char *p;
+
+    if (memcmp(ip, v4mapped_prefix, 12) == 0) {
+        fmt_ipv4(out, ip + 12);
+        return;
+    }
+
+    for (i = 0; i < 8; i++) {
+        int j = i;
+        int l;
+        while (j < 8 && ip[2 * j] == 0 && ip[2 * j + 1] == 0) {
+            j++;
+        }
+        l = j - i;
+        if (l >= 2 && l > zero_end - zero_start) {
+            zero_start = i;
+            zero_end = j;
+        }
+    }
+
+    p = out;
+    for (i = 0; i < 8; i++) {
+        if (i == zero_start) {
+            *p++ = ':';
+            *p++ = ':';
+            i = zero_end;
+            if (i >= 8) {
+                break;
+            }
+        } else if (i > 0) {
+            *p++ = ':';
+        }
+        p = fmt_u16_hex(p, (uint16_t)((ip[2 * i] << 8) | ip[2 * i + 1]));
+    }
+    *p = '\0';
+}
+
+int mieru_socks_read_request(const uint8_t *in, size_t inlen,
+                             mieru_socks_request_t *out) {
+    size_t need;
+
+    if (in == NULL || out == NULL) {
+        return MIERU_SOCKS_ERR_MALFORMED;
+    }
+
+    /* 长度检查先于一切读取（输入可信但可能恶意）。
+     * Go 先 ReadFull 3 字节头再校验版本，故 < 3 字节一律 NEED_MORE。 */
+    if (inlen < 3) {
+        return MIERU_SOCKS_ERR_NEED_MORE;
+    }
+    if (in[0] != MIERU_SOCKS_VERSION) {
+        return MIERU_SOCKS_ERR_MALFORMED; /* Go: "invalid version" */
+    }
+    /* Go 延迟到 ToNetAddrSpec 才拒绝；本模块按简报在解析期拒绝。 */
+    if (in[1] != MIERU_SOCKS_CMD_CONNECT &&
+        in[1] != MIERU_SOCKS_CMD_UDP_ASSOCIATE) {
+        return MIERU_SOCKS_ERR_MALFORMED;
+    }
+    /* in[2] 保留字节不校验（对齐 Go）。 */
+    if (inlen < 4) {
+        return MIERU_SOCKS_ERR_NEED_MORE;
+    }
+
+    switch (in[3]) {
+    case MIERU_ADDR_IPV4:
+        need = 4 + 4 + 2;
+        break;
+    case MIERU_ADDR_IPV6:
+        need = 4 + 16 + 2;
+        break;
+    case MIERU_ADDR_DOMAIN:
+        if (inlen < 5) {
+            return MIERU_SOCKS_ERR_NEED_MORE;
+        }
+        need = 4 + 1 + (size_t)in[4] + 2;
+        break;
+    default:
+        return MIERU_SOCKS_ERR_MALFORMED; /* Go: ErrUnrecognizedAddrType */
+    }
+
+    if (inlen < need) {
+        return MIERU_SOCKS_ERR_NEED_MORE;
+    }
+
+    out->cmd = (mieru_socks_cmd_t)in[1];
+    out->atyp = (mieru_addr_type_t)in[3];
+    switch (out->atyp) {
+    case MIERU_ADDR_IPV4:
+        fmt_ipv4(out->host, in + 4);
+        break;
+    case MIERU_ADDR_IPV6:
+        fmt_ipv6(out->host, in + 4);
+        break;
+    default: /* MIERU_ADDR_DOMAIN：in[4] <= 255，host[256] 恒可容纳 */
+        memcpy(out->host, in + 5, in[4]);
+        out->host[in[4]] = '\0';
+        break;
+    }
+    out->port = (uint16_t)(((uint16_t)in[need - 2] << 8) | in[need - 1]);
+
+    return (int)need;
+}
