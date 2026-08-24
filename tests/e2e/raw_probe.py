@@ -3,26 +3,34 @@
 
 Sends the contents of --send-file to the service, then reads until the
 connection ends, classifying the ending as exactly one of:
-  eof     - orderly shutdown (recv returned b""; FIN)
-  reset   - connection reset by peer (RST)
-  timeout - peer held the connection open past --read-timeout seconds
-            (NOT a silent disconnect; callers must treat this as failure)
+  eof      - orderly shutdown (recv returned b""; FIN)
+  reset    - connection reset by peer (RST)
+  timeout  - peer held the connection open past --read-timeout seconds
+             (NOT a silent disconnect; callers must treat this as failure)
+  maxbytes - received more than --max-bytes bytes of payload (read stopped)
 
-Prints one line "outcome=<eof|reset|timeout> bytes=<n>" where bytes is the
-number of application payload bytes received from the server. Because the
-probe itself is the server's TCP peer, this byte count is a direct, true
-measurement of the server port's application payload.
+Hardening (fix round 2):
+  * --read-timeout is an ABSOLUTE deadline measured with time.monotonic(),
+    armed right after sendall — not a per-recv idle timeout. Each recv()
+    gets only the remaining time, so a peer that dribbles one byte every
+    few seconds can no longer keep the probe alive forever.
+  * --max-bytes caps the total payload the probe will consume.
+  * The socket is closed via a context manager on every path.
+  * run_e2e.sh additionally wraps the whole probe in an outer `timeout`
+    backstop (rc=124 is reported as FAIL, never silently passed).
 
-Replaces the previous `head -c ... | timeout N nc ... | wc -c` pipeline,
-whose exit status came from wc (no pipefail), which could not distinguish
-EOF from timeout, and whose nc variant semantics differ across systems.
+Prints one line "outcome=<eof|reset|timeout|maxbytes> bytes=<n>" where
+bytes is the number of application payload bytes received from the server.
+Because the probe itself is the server's TCP peer, this byte count is a
+direct, true measurement of the server port's application payload.
 
 Exit 0 after a completed probe (caller asserts outcome+bytes);
-exit 2 on connect/send failure.
+exit 2 on connect/send/recv failure.
 """
 import argparse
 import socket
 import sys
+import time
 
 
 def main():
@@ -30,38 +38,45 @@ def main():
     ap.add_argument("--host", required=True)
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--send-file", required=True)
-    ap.add_argument("--read-timeout", type=float, default=8.0)
+    ap.add_argument("--read-timeout", type=float, default=8.0,
+                    help="绝对读期限（秒，monotonic deadline，非单次 recv 空闲超时）")
+    ap.add_argument("--max-bytes", type=int, default=1048576,
+                    help="最大接收字节数，超过即停止读取")
     args = ap.parse_args()
 
     with open(args.send_file, "rb") as f:
         payload = f.read()
 
-    try:
-        s = socket.create_connection((args.host, args.port), timeout=5)
-        s.sendall(payload)
-    except OSError as e:
-        print(f"connect/send failed: {e}", file=sys.stderr)
-        return 2
-
-    s.settimeout(args.read_timeout)
     n = 0
     outcome = None
-    while True:
-        try:
-            b = s.recv(65536)
-        except socket.timeout:
-            outcome = "timeout"
-            break
-        except ConnectionResetError:
-            outcome = "reset"
-            break
-        except OSError as e:
-            print(f"recv failed: {e}", file=sys.stderr)
-            return 2
-        if not b:
-            outcome = "eof"
-            break
-        n += len(b)
+    try:
+        with socket.create_connection((args.host, args.port), timeout=5) as s:
+            s.sendall(payload)
+            deadline = time.monotonic() + args.read_timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    outcome = "timeout"
+                    break
+                s.settimeout(remaining)
+                try:
+                    b = s.recv(65536)
+                except socket.timeout:
+                    outcome = "timeout"
+                    break
+                except ConnectionResetError:
+                    outcome = "reset"
+                    break
+                if not b:
+                    outcome = "eof"
+                    break
+                n += len(b)
+                if n >= args.max_bytes:
+                    outcome = "maxbytes"
+                    break
+    except OSError as e:
+        print(f"connect/send/recv failed: {e}", file=sys.stderr)
+        return 2
     print(f"outcome={outcome} bytes={n}")
     return 0
 
