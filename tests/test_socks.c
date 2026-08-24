@@ -120,11 +120,20 @@ static void check_reply(const char *name, uint8_t reply, int family,
     } else if (ret == 0 && outlen == want_len) {
         printf("ok   %s bytes\n", name);
     }
-    /* 越界写检查：outcap 之后的毒化字节必须保持 0xAA。 */
-    if (ret == 0 && want_len < sizeof(out) &&
-        out[sizeof(out) - 1] != 0xAA) {
-        printf("FAIL %s: wrote past declared outlen\n", name);
-        failures++;
+    /* 越界写检查：out[want_len..sizeof(out)) 的毒化字节必须全部保持
+     * 0xAA——仅查最后一字节无法发现发生在中间位置的越界写。 */
+    if (ret == 0) {
+        size_t i;
+        int tail_ok = 1;
+        for (i = want_len; i < sizeof(out); i++) {
+            if (out[i] != 0xAA) {
+                tail_ok = 0;
+                break;
+            }
+        }
+        snprintf(sub, sizeof(sub), "%s tail-poison[%zu..%zu)", name,
+                 want_len, sizeof(out));
+        check_int(sub, tail_ok, 1);
     }
 }
 
@@ -168,40 +177,81 @@ static void test_write_reply(void) {
     check_reply("reply-zero-bind-ignores-addr", 2, 0, ip4_loopback, 1234,
                 want_zero, sizeof(want_zero));
 
-    /* 失败路径：缓冲不足、NULL、非法 family；均不写任何字节。 */
+    /* 失败路径：缓冲不足、NULL、非法 family；均不写任何字节。
+     * 每次调用前重新毒化，调用后整个输出缓冲与毒化快照逐字节 memcmp
+     * （仅查 out[0] 无法发现发生在缓冲中部的越界写）。 */
     {
         uint8_t out[MIERU_SOCKS5_REPLY_MAX_LEN];
+        uint8_t snap[MIERU_SOCKS5_REPLY_MAX_LEN];
         size_t outlen;
+
+        memset(snap, 0xAA, sizeof(snap));
 
         memset(out, 0xAA, sizeof(out));
         outlen = 0;
         check_int("reply-small-buffer", mieru_socks_write_reply(
                       0, 4, ip4_loopback, 80, out, 9, &outlen),
                   MIERU_SOCKS_ERR_MALFORMED);
-        check_int("reply-small-buffer untouched", out[0], 0xAA);
+        check_int("reply-small-buffer untouched",
+                  memcmp(out, snap, sizeof(out)), 0);
+
+        memset(out, 0xAA, sizeof(out));
         check_int("reply-small-buffer v6", mieru_socks_write_reply(
                       0, 6, ip6_loopback, 80, out, 21, &outlen),
                   MIERU_SOCKS_ERR_MALFORMED);
+        check_int("reply-small-buffer-v6 untouched",
+                  memcmp(out, snap, sizeof(out)), 0);
+
         check_int("reply-null-out", mieru_socks_write_reply(
                       0, 4, ip4_loopback, 80, NULL, sizeof(out), &outlen),
                   MIERU_SOCKS_ERR_MALFORMED);
+        /* out 为 NULL 的用例无缓冲可比对，其余用例全部做快照比对。 */
+
+        memset(out, 0xAA, sizeof(out));
         check_int("reply-null-outlen", mieru_socks_write_reply(
                       0, 4, ip4_loopback, 80, out, sizeof(out), NULL),
                   MIERU_SOCKS_ERR_MALFORMED);
+        check_int("reply-null-outlen untouched",
+                  memcmp(out, snap, sizeof(out)), 0);
+
+        memset(out, 0xAA, sizeof(out));
         check_int("reply-v4-null-addr", mieru_socks_write_reply(
                       0, 4, NULL, 80, out, sizeof(out), &outlen),
                   MIERU_SOCKS_ERR_MALFORMED);
+        check_int("reply-v4-null-addr untouched",
+                  memcmp(out, snap, sizeof(out)), 0);
+
+        memset(out, 0xAA, sizeof(out));
         check_int("reply-v6-null-addr", mieru_socks_write_reply(
                       0, 6, NULL, 80, out, sizeof(out), &outlen),
                   MIERU_SOCKS_ERR_MALFORMED);
+        check_int("reply-v6-null-addr untouched",
+                  memcmp(out, snap, sizeof(out)), 0);
+
+        memset(out, 0xAA, sizeof(out));
         check_int("reply-bad-family", mieru_socks_write_reply(
                       0, 5, ip4_loopback, 80, out, sizeof(out), &outlen),
                   MIERU_SOCKS_ERR_MALFORMED);
-        /* 恰好够大的缓冲必须成功（边界）。 */
+        check_int("reply-bad-family untouched",
+                  memcmp(out, snap, sizeof(out)), 0);
+
+        /* 恰好够大的缓冲必须成功（边界）；outcap=10 之外的毒化字节
+         * [10..sizeof(out)) 必须全部保持 0xAA。 */
         memset(out, 0xAA, sizeof(out));
         check_int("reply-exact-buffer", mieru_socks_write_reply(
                       0, 4, ip4_loopback, 18080, out, 10, &outlen), 0);
         check_int("reply-exact-buffer len", (long)outlen, 10);
+        {
+            size_t i;
+            int tail_ok = 1;
+            for (i = 10; i < sizeof(out); i++) {
+                if (out[i] != 0xAA) {
+                    tail_ok = 0;
+                    break;
+                }
+            }
+            check_int("reply-exact-buffer tail-poison", tail_ok, 1);
+        }
     }
 }
 
