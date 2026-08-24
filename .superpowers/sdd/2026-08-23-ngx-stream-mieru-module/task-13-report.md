@@ -81,3 +81,33 @@ e2e 三次运行分别用时约 10s；全部端口与进程在退出后确认释
 - **失败路径黑洞 vs 官方失败响应**：官方服务端 dial 失败会回 socks5 失败码（客户端立即报错），v1 裁定黑洞（客户端表现为超时/socks5 错误）。e2e 实测错误密码场景客户端在 ~2s 内报错返回（连接级黑洞触发 EOF），未观察到挂死；但若未来要对齐失败响应语义，需另开任务。
 - **低熵（low-entropy）模式未在 e2e 覆盖**：客户端配置默认不启用 low-entropy 输出；goldvec 已覆盖四种模式的编解码，e2e 未叠加该维度。
 - 100MB 下载在本机 0.2s 内完成（loopback + 页缓存 + XChaCha20 高速），流控/背压在大数据量下的慢路径（高水位暂停/恢复）由 stub 单测覆盖（test_dp_upstream_high_water 等），e2e 未构造人为慢上游。
+
+---
+
+# 修复轮 1：e2e 脚本加固（针对审查发现 Important 1-4 / Minor 1-3）
+
+## 修复清单
+
+- **Important 1（旧模块假绿）**：`run_e2e.sh` 验收模式无条件 `make module` 重建（增量，源码未变时秒级完成）；外部覆盖的 `MODULE_SO` 用本轮构建产物强制刷新；每轮输出并汇总被测 `.so` 的 sha256 指纹（`1578702e…bf67`）。
+- **Important 2（负路径断言非服务端字节）**：新增 `tests/e2e/tcp_relay.py`——计数 TCP relay，错误密码/旧密码场景的客户端改经 relay 连接 nginx，逐方向累计真实应用字节并原子落盘：断言 `c2s>0`（尝试真实到达服务端，排除假阴性）且 `s2c==0`（服务端零应用载荷，真黑洞），辅以目标 HTTP 访问日志行数不变（未发生上游拨号）。新增 `tests/e2e/raw_probe.py` 取代 `head|timeout nc|wc -c` 管道（无 pipefail、退出码来自 wc、EOF/超时不可分）：探测器直接充当服务端 TCP 对端，分类 `eof/reset/timeout` 并精确计数下行字节——`eof/reset + 0 字节` 才算静默断开，`timeout` 判 FAIL。
+- **Important 3（quit 失败被 stop 兜底掩盖）**：`-s quit` 发送失败立即记 FAIL，不再回退；停止前预记录 worker PID，轮询 master 与 worker 双双退出，并核对 error_log 中 SIGQUIT 与 `worker process <pid> exited with code 0`；`-s stop` 仅保留在 EXIT trap 作失败兜底清理。
+- **Important 4（全局 pkill 误伤）**：删除一切全局 pkill；端口预检只报占用者 PID 并退出；每步用 `ss -tlnp` 做端口所有权断言（HTTP 目标/relay/nginx/客户端 socks5 的监听者必须 ∈ 本轮 PID 集合）；清理只 `kill` 本轮显式记录 PID（客户端 daemon 以"二进制全路径 + 启动前后差集"认定）。
+- **Minor 1（日志跨轮追加）**：每轮独立 `RUN_DIR=runs/<时间戳>-<pid>`，nginx/error_log/客户端日志均落在本轮目录，grep 只读本轮内容。
+- **Minor 2（客户端无版本校验）**：`go version -m` 读取二进制 vcs.revision/modified，与 `MIERU_SRC` 的 git HEAD/dirty 状态比对，不符即出树重建并在日志打印指纹；`MIERU_EXPECT_REV` 可固定 revision 强校验；`/tmp/mieru` 缺失且需构建时给出明确 clone/路径指引后 die。
+- **Minor 3**：已由 `c248fc6` 完成（socks5 回复编码器毒化检查），本轮未改动。
+
+## 本轮修复的脚本自身缺陷
+
+`relay_count` 用 `grep -oE '[0-9]+'` 二次提取时把键名 `c2s`/`s2c` 中的数字一并抠出，返回多行值导致整数比较报错、真实 c2s 被误判为 0（首轮 4 项 FAIL）。改为 sed 只提取冒号后的数值后修复。
+
+## 重跑验证（连续 3 次）
+
+```
+RUN1: PASS=41 FAIL=0 rc=0   错误密码 relay 实测 c2s=218/s2c=0；旧密码 c2s=274/s2c=0；畸形 outcome=eof bytes=0；worker 1870518 exited with code 0
+RUN2: PASS=41 FAIL=0 rc=0   错误密码 c2s=245/s2c=0；旧密码 c2s=295/s2c=0；worker 1874145 exited with code 0
+RUN3: PASS=41 FAIL=0 rc=0   错误密码 c2s=238/s2c=0；旧密码 c2s=290/s2c=0；worker 1877665 exited with code 0
+三轮 module sha256 均为 1578702eb116a59e153a7962190de3cb799467772a38fffc6ce59fafa246bf67
+```
+
+- `make test` 全绿（未改 src/，协议语义不变）；退出后五个端口全部释放、无本轮残留进程。
+- 断言数由 25 增至 41（新增：端口所有权 ×6、relay c2s/s2c ×4、HTTP 零新请求 ×2、worker 退出轮询与日志核对 ×3、模块/客户端指纹等）。

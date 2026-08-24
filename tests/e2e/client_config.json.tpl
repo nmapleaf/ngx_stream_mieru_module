@@ -12,7 +12,7 @@
                     "domainName": "",
                     "portBindings": [
                         {
-                            "port": @PORT_MIERU@,
+                            "port": @PORT_SERVER@,
                             "protocol": "TCP"
                         }
                     ]

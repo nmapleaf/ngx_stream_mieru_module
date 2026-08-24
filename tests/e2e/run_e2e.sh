@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 端到端互操作测试（任务 13 验收）：
+# 端到端互操作测试（任务 13 验收，修复轮 1 加固版）：
 #   官方 mieru 客户端 → nginx + ngx_stream_mieru_module → 本地 HTTP 目标
 #
 # 覆盖场景：
@@ -7,20 +7,38 @@
 #   2. curl --socks5 经代理取回 known.txt，内容逐字节一致
 #   3. 大文件（默认 100MB 随机）下载 sha256 一致（分片/流控）
 #   4. 50 并发连接全部成功（多会话复用）
-#   5. 错误密码客户端 → 黑洞（零字节响应/连接失败），nginx 无 crash
-#   6. 畸形数据（nc 发送随机字节）→ 静默断开，零字节响应，无 crash
-#   7. nginx -s reload 换密码 → 新密码通、旧密码黑洞（reload 安全）
-#   8. nginx -s stop 干净退出；无残留进程/连接；error_log 无异常
+#   5. 错误密码客户端 → 黑洞：经计数 relay 实测服务端零应用载荷，
+#      且客户端尝试真实到达服务端、目标 HTTP 零新请求，nginx 无 crash
+#   6. 畸形数据 → 静默断开：零字节响应且连接被关闭（eof/reset），
+#      显式区分 timeout（非静默断开，判 FAIL），无 crash
+#   7. nginx -s reload 换密码 → 新密码通；旧密码经 relay 实测黑洞
+#   8. nginx -s quit 干净退出：轮询 master 与预记录 worker PID 均退出，
+#      核对 error_log 中 SIGQUIT 与 worker "exited with code 0"；
+#      -s stop 仅作失败后的 trap 清理
+#   9. 无残留进程/连接；error_log 无异常
 #
-# 所有运行期产物在 build/e2e/（gitignore）。脚本可重复执行。
+# 加固说明（修复轮 1）：
+#   - 验收模式无条件 make module 重建，并输出被测 .so 的 sha256，
+#     杜绝"源码回退后加载旧模块假绿"。
+#   - 客户端二进制做版本校验（go version -m 的 vcs.revision/modified
+#     对齐 MIERU_SRC 的 git HEAD/dirty 状态，不一致即重建）；
+#     MIERU_EXPECT_REV 可固定 git revision。
+#   - 负路径断言基于服务端端口真实应用载荷：错误/旧密码场景经
+#     tcp_relay.py 计数转发（c2s>0 且 s2c==0）；畸形数据由 raw_probe.py
+#     分类 EOF/reset/timeout（探测端即服务端 TCP 对端，字节计数为真）。
+#   - 只终止本轮显式启动/记录的 PID，端口做所有权校验，绝不全局 pkill。
+#   - 每轮独立 RUN_DIR（runs/<时间戳>-<pid>），日志不跨轮追加。
+#
+# 运行期产物全部在 build/e2e/（gitignore）。脚本可重复执行。
 #
 # 环境变量（均有默认值）：
-#   E2E_ROOT     运行目录          (default: <repo>/build/e2e)
+#   E2E_ROOT     运行目录根        (default: <repo>/build/e2e)
 #   NGINX_BIN    nginx 二进制      (default: <repo>/build/nginx-install/sbin/nginx)
-#   MODULE_SO    模块 .so          (default: <repo>/build/ngx_stream_mieru_module.so，缺失时自动 make module)
+#   MODULE_SO    模块 .so          (default: <repo>/build/ngx_stream_mieru_module.so)
 #   MIERU_SRC    官方客户端源码树  (default: /tmp/mieru，只读)
-#   MIERU_BIN    客户端二进制      (default: $E2E_ROOT/bin/mieru，缺失时自动 go build)
-#   PORT_MIERU=18999 PORT_HTTP=18080 PORT_SOCKS5=11080 PORT_RPC=18964
+#   MIERU_BIN    客户端二进制      (default: $E2E_ROOT/bin/mieru，缺失或过旧时自动 go build)
+#   MIERU_EXPECT_REV  固定客户端 git revision（可选；设置后强校验）
+#   PORT_MIERU=18999 PORT_HTTP=18080 PORT_SOCKS5=11080 PORT_RPC=18964 PORT_RELAY=18998
 #   BIG_FILE_MB=100  CONCURRENCY=50
 #   KEEP_E2E=1   测试结束后不清理（保留进程与日志供排查）
 
@@ -32,18 +50,23 @@ REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
 E2E_ROOT=${E2E_ROOT:-$REPO_ROOT/build/e2e}
 NGINX_BIN=${NGINX_BIN:-$REPO_ROOT/build/nginx-install/sbin/nginx}
 MODULE_SO=${MODULE_SO:-$REPO_ROOT/build/ngx_stream_mieru_module.so}
+DEFAULT_MODULE_SO=$REPO_ROOT/build/ngx_stream_mieru_module.so
 MIERU_SRC=${MIERU_SRC:-/tmp/mieru}
 MIERU_BIN=${MIERU_BIN:-$E2E_ROOT/bin/mieru}
+MIERU_EXPECT_REV=${MIERU_EXPECT_REV:-}
 PORT_MIERU=${PORT_MIERU:-18999}
 PORT_HTTP=${PORT_HTTP:-18080}
 PORT_SOCKS5=${PORT_SOCKS5:-11080}
 PORT_RPC=${PORT_RPC:-18964}
+PORT_RELAY=${PORT_RELAY:-18998}
 BIG_FILE_MB=${BIG_FILE_MB:-100}
 CONCURRENCY=${CONCURRENCY:-50}
 KEEP_E2E=${KEEP_E2E:-0}
 
-RUN_DIR=$E2E_ROOT/run
-LOG_DIR=$E2E_ROOT/logs
+# 每轮独立运行目录：日志不跨轮追加，grep 只读本轮内容（Minor 1）。
+RUN_ID=$(date +%Y%m%d-%H%M%S).$$
+RUN_DIR=$E2E_ROOT/runs/$RUN_ID
+LOG_DIR=$RUN_DIR/logs
 MIERU_USER=alice
 PASS1=s3cret-1
 PASS2=s3cret-2
@@ -52,6 +75,12 @@ PASS_WRONG=wrong-pass
 PASS=0
 FAIL=0
 HTTP_PID=""
+RELAY_PID=""
+RELAY_COUNTS=""
+CLIENT_PIDS=""
+CLIENT_PIDS_BEFORE=" "
+NGINX_MASTER_PID=""
+WORKER_PID=""
 
 log() { printf '[e2e %s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 
@@ -72,6 +101,33 @@ assert_exit() {
 
 port_free() { ! ss -tlnH "sport = :$1" 2>/dev/null | grep -q .; }
 
+port_owner_pids() {
+    ss -tlnpH "sport = :$1" 2>/dev/null | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u
+}
+
+# assert_port_owned_by <name> <port> <allowed-pid...>
+# 端口所有权校验：监听者必须非空且全部在允许 PID 集合内（Important 4）。
+assert_port_owned_by() {
+    local name=$1 port=$2 owners o allowed found
+    shift 2
+    owners=$(port_owner_pids "$port")
+    if [ -z "$owners" ]; then
+        bad "$name：端口 $port 无监听者（或所有者不可见）"
+        return 1
+    fi
+    for o in $owners; do
+        found=0
+        for allowed in "$@"; do
+            if [ "$o" = "$allowed" ]; then found=1; break; fi
+        done
+        if [ "$found" -eq 0 ]; then
+            bad "$name：端口 $port 被非预期进程 pid=$o 监听（允许：$*）"
+            return 1
+        fi
+    done
+    ok "$name：端口 $port 所有权正确（pid: $(echo $owners | tr '\n' ' ')）"
+}
+
 wait_listen() { # <port> <timeout_sec>
     local i
     for i in $(seq 1 "$2"); do
@@ -81,20 +137,51 @@ wait_listen() { # <port> <timeout_sec>
     return 1
 }
 
-render() { # <template> <out> <password>
+wait_port_free() { # <port> <timeout_sec>
+    local i
+    for i in $(seq 1 "$2"); do
+        if port_free "$1"; then return 0; fi
+        sleep 1
+    done
+    return 1
+}
+
+render_nginx_conf() { # <password>
     sed -e "s|@MODULE_SO@|$MODULE_SO|g" \
         -e "s|@RUN_DIR@|$RUN_DIR|g" \
         -e "s|@PORT_MIERU@|$PORT_MIERU|g" \
-        -e "s|@PORT_HTTP@|$PORT_HTTP|g" \
+        -e "s|@MIERU_USER@|$MIERU_USER|g" \
+        -e "s|@MIERU_PASSWORD@|$1|g" \
+        "$SCRIPT_DIR/nginx.conf.tpl" > "$RUN_DIR/nginx.conf"
+}
+
+render_client_conf() { # <out> <password> <server_port>
+    sed -e "s|@PORT_SERVER@|$3|g" \
         -e "s|@PORT_SOCKS5@|$PORT_SOCKS5|g" \
         -e "s|@PORT_RPC@|$PORT_RPC|g" \
         -e "s|@MIERU_USER@|$MIERU_USER|g" \
-        -e "s|@MIERU_PASSWORD@|$3|g" \
-        "$1" > "$2"
+        -e "s|@MIERU_PASSWORD@|$2|g" \
+        "$SCRIPT_DIR/client_config.json.tpl" > "$1"
 }
 
 client_start() { # <config.json> <log>
+    CLIENT_PIDS_BEFORE=" $(pgrep -f "$MIERU_BIN run" 2>/dev/null | tr '\n' ' ')"
     MIERU_CONFIG_JSON_FILE=$1 "$MIERU_BIN" start >> "$2" 2>&1
+}
+
+# 在 socks5 端口确认监听后调用：把本轮新出现的客户端 daemon PID 计入
+# CLIENT_PIDS（只认二进制全路径 + 启动前后差集，不误伤同机无关进程）。
+record_new_client_pids() {
+    local p
+    for p in $(pgrep -f "$MIERU_BIN run" 2>/dev/null); do
+        case "$CLIENT_PIDS_BEFORE" in
+            *" $p "*) continue ;;
+        esac
+        case " $CLIENT_PIDS " in
+            *" $p "*) ;;
+            *) CLIENT_PIDS="$CLIENT_PIDS $p" ;;
+        esac
+    done
 }
 
 client_stop() { # <config.json> <log>
@@ -106,71 +193,153 @@ nginx_ctl() { # <args...>
     "$NGINX_BIN" -p "$RUN_DIR" -c "$RUN_DIR/nginx.conf" "$@"
 }
 
+relay_start() { # <counts-file>
+    RELAY_COUNTS=$1
+    rm -f "$RELAY_COUNTS"
+    nohup python3 "$SCRIPT_DIR/tcp_relay.py" \
+        --listen "127.0.0.1:$PORT_RELAY" --target "127.0.0.1:$PORT_MIERU" \
+        --counts-file "$RELAY_COUNTS" >> "$LOG_DIR/relay.log" 2>&1 &
+    RELAY_PID=$!
+    wait_listen "$PORT_RELAY" 5 || die "计数 relay 未监听 $PORT_RELAY（见 $LOG_DIR/relay.log）"
+    assert_port_owned_by "计数relay" "$PORT_RELAY" "$RELAY_PID"
+    local i
+    for i in $(seq 1 20); do
+        [ -f "$RELAY_COUNTS" ] && break
+        sleep 0.1
+    done
+    [ -f "$RELAY_COUNTS" ] || die "计数 relay 未落盘计数文件"
+}
+
+relay_stop() {
+    [ -z "$RELAY_PID" ] && return 0
+    kill "$RELAY_PID" 2>/dev/null   # SIGTERM → relay 落盘计数后退出
+    wait "$RELAY_PID" 2>/dev/null   # 回收子进程，避免僵尸
+    RELAY_PID=""
+    wait_port_free "$PORT_RELAY" 5 || die "relay 停止后端口 $PORT_RELAY 未释放"
+}
+
+relay_count() { # <c2s|s2c|conns>
+    # 只提取冒号后的数值：键名本身含数字（c2s/s2c），
+    # 先 grep 再 grep -o '[0-9]+' 会把键名里的数字也抠出来。
+    sed -n "s/.*\"$1\": \([0-9][0-9]*\).*/\1/p" "$RELAY_COUNTS"
+}
+
 cleanup() {
-    [ "$KEEP_E2E" = 1 ] && { log "KEEP_E2E=1：保留进程与 $E2E_ROOT"; return; }
+    if [ "$KEEP_E2E" = 1 ]; then
+        log "KEEP_E2E=1：保留进程与 $RUN_DIR"
+        return
+    fi
+    # 只终止本轮显式启动/记录的进程；绝不全局 pkill 清场（Important 4）。
+    # -s stop 仅在此处作为失败后的兜底清理（Important 3）。
     client_stop "$RUN_DIR/client1.json" "$LOG_DIR/client1.log" 2>/dev/null
     client_stop "$RUN_DIR/client2.json" "$LOG_DIR/client2.log" 2>/dev/null
     client_stop "$RUN_DIR/client_bad.json" "$LOG_DIR/client_bad.log" 2>/dev/null
-    sleep 0.3
-    pkill -f "$MIERU_BIN run" 2>/dev/null
-    [ -f "$RUN_DIR/nginx.pid" ] && nginx_ctl -s stop >> "$LOG_DIR/nginx-stop.log" 2>&1
-    [ -n "$HTTP_PID" ] && kill "$HTTP_PID" 2>/dev/null
+    client_stop "$RUN_DIR/client1-old.json" "$LOG_DIR/client1-old.log" 2>/dev/null
     sleep 0.5
-    pkill -f "http.server $PORT_HTTP" 2>/dev/null
+    local p
+    for p in $CLIENT_PIDS; do
+        kill "$p" 2>/dev/null
+    done
+    if [ -n "$RELAY_PID" ]; then
+        kill "$RELAY_PID" 2>/dev/null
+        wait "$RELAY_PID" 2>/dev/null
+    fi
+    [ -f "$RUN_DIR/nginx.pid" ] && nginx_ctl -s stop >> "$LOG_DIR/nginx-stop.log" 2>&1
+    if [ -n "$HTTP_PID" ]; then
+        kill "$HTTP_PID" 2>/dev/null
+        wait "$HTTP_PID" 2>/dev/null
+    fi
     return 0
 }
 trap cleanup EXIT
 
 # ---------------- 准备 ----------------
 
-for cmd in curl python3 sha256sum ss go; do
+for cmd in curl python3 sha256sum ss go pgrep nohup make; do
     command -v "$cmd" > /dev/null || die "缺少命令：$cmd"
 done
 
-mkdir -p "$RUN_DIR/www" "$RUN_DIR/logs" "$LOG_DIR" "$(dirname "$MIERU_BIN")"
+mkdir -p "$RUN_DIR/www" "$LOG_DIR" "$(dirname "$MIERU_BIN")"
 
-# 官方客户端（go build 不写入 $MIERU_SRC）。
+# ---- 官方客户端：版本校验与构建（Minor 2） ----
+src_rev="" src_dirty=""
+if [ -d "$MIERU_SRC/.git" ] && command -v git > /dev/null; then
+    src_rev=$(git -C "$MIERU_SRC" rev-parse HEAD 2>/dev/null || true)
+    if [ -n "$(git -C "$MIERU_SRC" status --porcelain 2>/dev/null | head -1)" ]; then
+        src_dirty=1
+    fi
+fi
+if [ -n "$MIERU_EXPECT_REV" ]; then
+    [ -n "$src_rev" ] \
+        || die "MIERU_EXPECT_REV=$MIERU_EXPECT_REV 已设置，但 MIERU_SRC=$MIERU_SRC 不是 git 仓库"
+    [ "$src_rev" = "$MIERU_EXPECT_REV" ] \
+        || die "客户端源码 revision $src_rev 与固定值 $MIERU_EXPECT_REV 不符"
+fi
+bin_rev="" bin_mod=""
+if [ -x "$MIERU_BIN" ]; then
+    bin_rev=$(go version -m "$MIERU_BIN" 2>/dev/null \
+        | sed -n 's/.*vcs\.revision=\([0-9a-f]*\).*/\1/p' | head -1)
+    bin_mod=$(go version -m "$MIERU_BIN" 2>/dev/null \
+        | sed -n 's/.*vcs\.modified=\(true\|false\).*/\1/p' | head -1)
+fi
+cur_mod=false
+[ -n "$src_dirty" ] && cur_mod=true
+need_build=0
 if [ ! -x "$MIERU_BIN" ]; then
-    [ -d "$MIERU_SRC/cmd/mieru" ] || die "MIERU_SRC=$MIERU_SRC 无 cmd/mieru"
-    log "构建官方客户端：$MIERU_SRC → $MIERU_BIN"
+    need_build=1
+elif [ -n "$src_rev" ]; then
+    # 二进制 vcs 指纹与源码树状态不符（修订不同或 dirty 状态不同）→ 重建。
+    if [ "$bin_rev" != "$src_rev" ] || [ "${bin_mod:-false}" != "$cur_mod" ]; then
+        need_build=1
+    fi
+fi
+if [ "$need_build" -eq 1 ]; then
+    [ -d "$MIERU_SRC/cmd/mieru" ] \
+        || die "缺少官方客户端源码：请 git clone https://github.com/enfein/mieru $MIERU_SRC（或设置 MIERU_SRC 指向源码树 / MIERU_BIN 指向已构建二进制）"
+    log "构建官方客户端：$MIERU_SRC → $MIERU_BIN（src_rev=${src_rev:-unknown} dirty=${cur_mod} bin_rev=${bin_rev:-none}）"
     (cd "$MIERU_SRC" && GOFLAGS=-mod=readonly go build -o "$MIERU_BIN" ./cmd/mieru) \
         || die "go build mieru 失败"
+    bin_rev=$(go version -m "$MIERU_BIN" 2>/dev/null \
+        | sed -n 's/.*vcs\.revision=\([0-9a-f]*\).*/\1/p' | head -1)
+    if [ -n "$src_rev" ] && [ "$bin_rev" != "$src_rev" ]; then
+        die "重建后二进制 vcs.revision=$bin_rev 仍 != 源码 HEAD $src_rev"
+    fi
 fi
-ok "官方客户端就绪：$MIERU_BIN"
+client_vcs=$(go version -m "$MIERU_BIN" 2>/dev/null \
+    | grep -E 'vcs\.(revision|time|modified)=' | tr -d '\t ' | tr '\n' ' ')
+ok "官方客户端就绪：$MIERU_BIN（${client_vcs:-无 vcs 构建信息}）"
 
-# 模块 .so。
-if [ ! -f "$MODULE_SO" ]; then
-    log "模块缺失，执行 make module"
-    make -C "$REPO_ROOT" module >> "$LOG_DIR/make-module.log" 2>&1 \
-        || die "make module 失败（见 $LOG_DIR/make-module.log）"
+# ---- 模块：验收模式无条件重建 + 输出被测 .so 哈希（Important 1） ----
+log "无条件重建模块：make -C $REPO_ROOT module（增量，源码未变时秒级完成）"
+make -C "$REPO_ROOT" module >> "$LOG_DIR/make-module.log" 2>&1 \
+    || die "make module 失败（见 $LOG_DIR/make-module.log）"
+[ -f "$DEFAULT_MODULE_SO" ] || die "模块仍缺失：$DEFAULT_MODULE_SO"
+if [ "$MODULE_SO" != "$DEFAULT_MODULE_SO" ]; then
+    # 外部覆盖了 MODULE_SO：用刚构建的产物刷新它，保证被测 .so == 本轮源码。
+    cp -f "$DEFAULT_MODULE_SO" "$MODULE_SO" \
+        || die "刷新覆盖 MODULE_SO=$MODULE_SO 失败"
 fi
-[ -f "$MODULE_SO" ] || die "模块仍缺失：$MODULE_SO"
+MODULE_SHA256=$(sha256sum "$MODULE_SO" | cut -d' ' -f1)
 ok "模块就绪：$MODULE_SO"
+log "被测模块 sha256=$MODULE_SHA256"
 [ -x "$NGINX_BIN" ] || die "nginx 缺失：$NGINX_BIN（先 make module 生成安装树）"
 
-# 清理上一轮残留。
-pkill -f "$MIERU_BIN run" 2>/dev/null
-if [ -f "$RUN_DIR/nginx.pid" ]; then
-    nginx_ctl -s stop > /dev/null 2>&1
-    sleep 0.5
-fi
-pkill -f "http.server $PORT_HTTP" 2>/dev/null
-sleep 0.3
-for p in "$PORT_MIERU" "$PORT_HTTP" "$PORT_SOCKS5" "$PORT_RPC"; do
-    port_free "$p" || die "端口 $p 被占用（疑似上一轮残留或冲突）"
+# ---- 端口预检：不做全局清场，只报占用者并退出（Important 4） ----
+for p in "$PORT_MIERU" "$PORT_HTTP" "$PORT_SOCKS5" "$PORT_RPC" "$PORT_RELAY"; do
+    if ! port_free "$p"; then
+        owners=$(port_owner_pids "$p" | tr '\n' ' ')
+        die "端口 $p 被占用（pid: ${owners:-未知}）。本脚本不做全局清场；请手动结束残留进程后重跑"
+    fi
 done
 
-# 测试内容：小固定文件（仓库内）+ 大随机文件（运行期生成，跨轮复用）。
+# 测试内容：小固定文件（仓库内）+ 大随机文件（每轮重新生成）。
 cp "$SCRIPT_DIR/www/known.txt" "$RUN_DIR/www/known.txt"
 BIG=$RUN_DIR/www/big.bin
-if [ ! -f "$BIG" ] || [ "$(stat -c %s "$BIG")" != "$((BIG_FILE_MB * 1048576))" ]; then
-    log "生成 ${BIG_FILE_MB}MB 随机文件"
-    head -c $((BIG_FILE_MB * 1048576)) /dev/urandom > "$BIG"
-fi
+log "生成 ${BIG_FILE_MB}MB 随机文件"
+head -c $((BIG_FILE_MB * 1048576)) /dev/urandom > "$BIG"
 
-render "$SCRIPT_DIR/nginx.conf.tpl" "$RUN_DIR/nginx.conf" "$PASS1"
-render "$SCRIPT_DIR/client_config.json.tpl" "$RUN_DIR/client1.json" "$PASS1"
-render "$SCRIPT_DIR/client_config.json.tpl" "$RUN_DIR/client_bad.json" "$PASS_WRONG"
+render_nginx_conf "$PASS1"
+render_client_conf "$RUN_DIR/client1.json" "$PASS1" "$PORT_MIERU"
 
 # ---------------- 步骤 1：nginx -t ----------------
 
@@ -187,6 +356,7 @@ nohup python3 -m http.server "$PORT_HTTP" --bind 127.0.0.1 \
     --directory "$RUN_DIR/www" > "$LOG_DIR/http.log" 2>&1 &
 HTTP_PID=$!
 wait_listen "$PORT_HTTP" 5 || die "HTTP 目标未监听 $PORT_HTTP"
+assert_port_owned_by "目标HTTP" "$PORT_HTTP" "$HTTP_PID"
 curl -sf --max-time 5 "http://127.0.0.1:$PORT_HTTP/known.txt" > /dev/null \
     || die "HTTP 目标直连校验失败"
 ok "本地目标 HTTP 就绪（127.0.0.1:$PORT_HTTP）"
@@ -195,15 +365,19 @@ ok "本地目标 HTTP 就绪（127.0.0.1:$PORT_HTTP）"
 
 nginx_ctl >> "$LOG_DIR/nginx-start.log" 2>&1 || die "nginx 启动失败"
 wait_listen "$PORT_MIERU" 5 || die "nginx 未监听 $PORT_MIERU"
-ok "nginx 已启动（单 worker，mieru 监听 127.0.0.1:$PORT_MIERU）"
 NGINX_MASTER_PID=$(cat "$RUN_DIR/nginx.pid")
+assert_port_owned_by "nginx(mieru)" "$PORT_MIERU" "$NGINX_MASTER_PID" \
+    $(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null)
+ok "nginx 已启动（单 worker，mieru 监听 127.0.0.1:$PORT_MIERU）"
 
 # ---------------- 步骤 4：官方客户端（正确密码） ----------------
 
 client_start "$RUN_DIR/client1.json" "$LOG_DIR/client1.log" \
     || die "mieru 客户端启动失败（见 $LOG_DIR/client1.log）"
 wait_listen "$PORT_SOCKS5" 10 || die "socks5 未监听 $PORT_SOCKS5"
-ok "官方客户端已启动（socks5://127.0.0.1:$PORT_SOCKS5）"
+record_new_client_pids
+assert_port_owned_by "客户端socks5" "$PORT_SOCKS5" $CLIENT_PIDS
+ok "官方客户端已启动（socks5://127.0.0.1:$PORT_SOCKS5，pid:$CLIENT_PIDS）"
 
 # ---------------- 步骤 5a：已知内容 ----------------
 
@@ -260,62 +434,77 @@ else
 fi
 
 # ---------------- 步骤 5d：错误密码黑洞 ----------------
+# 零字节断言基于服务端端口真实应用载荷（Important 2）：
+#   客户端经计数 relay 转发到 nginx，relay 逐方向累计应用字节。
+#   c2s > 0 ⇒ 客户端的尝试真实到达服务端端口（排除"根本没连上"的假阴性）；
+#   s2c = 0 ⇒ 服务端零应用载荷（真黑洞；curl 空 body 可能是合法 SOCKS
+#   失败响应/客户端异常等多种原因，无法证明服务端静默）。
 
 client_stop "$RUN_DIR/client1.json" "$LOG_DIR/client1.log"
+wait_port_free "$PORT_SOCKS5" 5 || die "client1 停止后 socks5 端口未释放"
+curl -sf --max-time 5 "http://127.0.0.1:$PORT_HTTP/known.txt" > /dev/null  # 冲刷 http.log 管线
 sleep 0.5
+http_lines_before=$(wc -l < "$LOG_DIR/http.log")
+relay_start "$RUN_DIR/relay-bad-counts.json"
+render_client_conf "$RUN_DIR/client_bad.json" "$PASS_WRONG" "$PORT_RELAY"
 client_start "$RUN_DIR/client_bad.json" "$LOG_DIR/client_bad.log" \
     || die "错误密码客户端启动失败"
 wait_listen "$PORT_SOCKS5" 10 || die "socks5（错误密码）未监听"
+record_new_client_pids
 rc=0; curl -sS --max-time 12 -x "socks5h://127.0.0.1:$PORT_SOCKS5" \
     "http://127.0.0.1:$PORT_HTTP/known.txt" > "$RUN_DIR/out-bad.txt" 2> /dev/null || rc=$?
 assert_exit "错误密码客户端请求失败（黑洞）" 1 "$rc"
 if [ ! -s "$RUN_DIR/out-bad.txt" ]; then
-    ok "错误密码：零字节响应体"
+    ok "错误密码：curl 零字节响应体（辅助信号）"
 else
     bad "错误密码：竟收到响应体（$(stat -c %s "$RUN_DIR/out-bad.txt") 字节）"
 fi
 rm -f "$RUN_DIR/out-bad.txt"
-if ss -tlnH "sport = :$PORT_MIERU" | grep -q .; then
-    ok "错误密码后 nginx 仍正常监听"
-else
-    bad "错误密码后 nginx 不再监听"
-fi
 client_stop "$RUN_DIR/client_bad.json" "$LOG_DIR/client_bad.log"
 sleep 0.5
+relay_stop
+c2s=$(relay_count c2s)
+s2c=$(relay_count s2c)
+conns=$(relay_count conns)
+if [ "${c2s:-0}" -gt 0 ]; then
+    ok "错误密码：客户端尝试真实到达服务端（relay 实测 c2s=$c2s 字节 / $conns 连接）"
+else
+    bad "错误密码：relay 未见任何客户端→服务端字节（c2s=0），黑洞结论不成立"
+fi
+if [ "${s2c:-1}" -eq 0 ]; then
+    ok "错误密码：服务端零应用载荷（relay 实测 s2c=0，真黑洞）"
+else
+    bad "错误密码：服务端竟下发 $s2c 字节应用载荷"
+fi
+http_lines_after=$(wc -l < "$LOG_DIR/http.log")
+if [ "$http_lines_after" = "$http_lines_before" ]; then
+    ok "错误密码：目标 HTTP 零新请求（未发生上游拨号）"
+else
+    bad "错误密码：目标 HTTP 新增 $((http_lines_after - http_lines_before)) 条请求"
+fi
+assert_port_owned_by "nginx(mieru)" "$PORT_MIERU" "$NGINX_MASTER_PID" \
+    $(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null)
 
 # ---------------- 步骤 5e：畸形数据黑洞 ----------------
+# raw_probe 直接充当服务端的 TCP 对端，字节计数即服务端真实应用载荷；
+# 显式区分 eof/reset（静默断开）与 timeout（服务端挂起连接 → FAIL）。
+# 不再使用 `head | timeout N nc | wc -c`：管道退出码来自 wc（无 pipefail），
+# 且无法区分 EOF 与超时（Important 2）。
 
-if command -v nc > /dev/null; then
-    nbytes=$(head -c 2048 /dev/urandom | timeout 8 nc 127.0.0.1 "$PORT_MIERU" | wc -c)
+head -c 2048 /dev/urandom > "$RUN_DIR/garbage.bin"
+probe_out=$(python3 "$SCRIPT_DIR/raw_probe.py" --host 127.0.0.1 \
+    --port "$PORT_MIERU" --send-file "$RUN_DIR/garbage.bin" --read-timeout 8) \
+    || die "畸形数据探测自身失败（连接/发送错误）"
+log "畸形探测结果：$probe_out"
+outcome=$(printf '%s' "$probe_out" | grep -oE 'outcome=[a-z]+' | cut -d= -f2)
+nbytes=$(printf '%s' "$probe_out" | grep -oE 'bytes=[0-9]+' | cut -d= -f2)
+if [ "$nbytes" = "0" ] && { [ "$outcome" = "eof" ] || [ "$outcome" = "reset" ]; }; then
+    ok "畸形数据：零字节响应，连接被静默关闭（$outcome，非超时）"
 else
-    nbytes=$(python3 - "$PORT_MIERU" <<'PY'
-import socket, sys, os
-s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5)
-s.sendall(os.urandom(2048))
-s.settimeout(5)
-n = 0
-try:
-    while True:
-        b = s.recv(65536)
-        if not b:
-            break
-        n += len(b)
-except (socket.timeout, ConnectionResetError):
-    pass
-print(n)
-PY
-)
+    bad "畸形数据：outcome=$outcome bytes=$nbytes（要求 eof/reset 且零字节；timeout 表示挂起而非静默断开）"
 fi
-if [ "$nbytes" = "0" ]; then
-    ok "畸形数据：静默断开，零字节响应"
-else
-    bad "畸形数据：收到 $nbytes 字节响应"
-fi
-if ss -tlnH "sport = :$PORT_MIERU" | grep -q .; then
-    ok "畸形数据后 nginx 仍正常监听"
-else
-    bad "畸形数据后 nginx 不再监听"
-fi
+assert_port_owned_by "nginx(mieru)" "$PORT_MIERU" "$NGINX_MASTER_PID" \
+    $(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null)
 
 # ---------------- 步骤 6：nginx 日志无异常 ----------------
 
@@ -328,7 +517,7 @@ fi
 
 # ---------------- 步骤 7：reload 换密码 ----------------
 
-render "$SCRIPT_DIR/nginx.conf.tpl" "$RUN_DIR/nginx.conf" "$PASS2"
+render_nginx_conf "$PASS2"
 nginx_ctl -s reload >> "$LOG_DIR/nginx-reload.log" 2>&1 || bad "nginx -s reload 发送失败"
 sleep 1
 if ss -tlnH "sport = :$PORT_MIERU" | grep -q . && kill -0 "$NGINX_MASTER_PID" 2> /dev/null; then
@@ -337,10 +526,11 @@ else
     bad "reload 后 nginx 异常"
 fi
 
-render "$SCRIPT_DIR/client_config.json.tpl" "$RUN_DIR/client2.json" "$PASS2"
+render_client_conf "$RUN_DIR/client2.json" "$PASS2" "$PORT_MIERU"
 client_start "$RUN_DIR/client2.json" "$LOG_DIR/client2.log" \
     || die "新密码客户端启动失败"
 wait_listen "$PORT_SOCKS5" 10 || die "socks5（新密码）未监听"
+record_new_client_pids
 rc=0; curl -sS --max-time 15 -x "socks5h://127.0.0.1:$PORT_SOCKS5" \
     "http://127.0.0.1:$PORT_HTTP/known.txt" > "$RUN_DIR/out2.txt" 2> /dev/null || rc=$?
 assert_exit "reload 后新密码可用" 0 "$rc"
@@ -348,20 +538,53 @@ cmp -s "$RUN_DIR/out2.txt" "$RUN_DIR/www/known.txt" \
     && ok "reload 后内容一致" || bad "reload 后内容不一致"
 rm -f "$RUN_DIR/out2.txt"
 client_stop "$RUN_DIR/client2.json" "$LOG_DIR/client2.log"
-sleep 0.5
+wait_port_free "$PORT_SOCKS5" 5 || die "client2 停止后 socks5 端口未释放"
 
-client_start "$RUN_DIR/client1.json" "$LOG_DIR/client1-old.log" \
+# 旧密码：经计数 relay 验证真实远端尝试 + 零服务端载荷（Important 2）。
+curl -sf --max-time 5 "http://127.0.0.1:$PORT_HTTP/known.txt" > /dev/null  # 冲刷 http.log 管线
+sleep 0.5
+http_lines_before=$(wc -l < "$LOG_DIR/http.log")
+relay_start "$RUN_DIR/relay-old-counts.json"
+render_client_conf "$RUN_DIR/client1-old.json" "$PASS1" "$PORT_RELAY"
+client_start "$RUN_DIR/client1-old.json" "$LOG_DIR/client1-old.log" \
     || die "旧密码客户端重启失败"
 wait_listen "$PORT_SOCKS5" 10 || die "socks5（旧密码）未监听"
+record_new_client_pids
 rc=0; curl -sS --max-time 12 -x "socks5h://127.0.0.1:$PORT_SOCKS5" \
-    "http://127.0.0.1:$PORT_HTTP/known.txt" > /dev/null 2> /dev/null || rc=$?
+    "http://127.0.0.1:$PORT_HTTP/known.txt" > "$RUN_DIR/out-old.txt" 2> /dev/null || rc=$?
 assert_exit "reload 后旧密码被黑洞" 1 "$rc"
-client_stop "$RUN_DIR/client1.json" "$LOG_DIR/client1-old.log"
+if [ ! -s "$RUN_DIR/out-old.txt" ]; then
+    ok "旧密码：curl 零字节响应体（辅助信号）"
+else
+    bad "旧密码：竟收到响应体（$(stat -c %s "$RUN_DIR/out-old.txt") 字节）"
+fi
+rm -f "$RUN_DIR/out-old.txt"
+client_stop "$RUN_DIR/client1-old.json" "$LOG_DIR/client1-old.log"
 sleep 0.5
+relay_stop
+c2s=$(relay_count c2s)
+s2c=$(relay_count s2c)
+conns=$(relay_count conns)
+if [ "${c2s:-0}" -gt 0 ]; then
+    ok "旧密码：客户端尝试真实到达服务端（relay 实测 c2s=$c2s 字节 / $conns 连接）"
+else
+    bad "旧密码：relay 未见任何客户端→服务端字节（c2s=0），黑洞结论不成立"
+fi
+if [ "${s2c:-1}" -eq 0 ]; then
+    ok "旧密码：服务端零应用载荷（relay 实测 s2c=0，真黑洞）"
+else
+    bad "旧密码：服务端竟下发 $s2c 字节应用载荷"
+fi
+http_lines_after=$(wc -l < "$LOG_DIR/http.log")
+if [ "$http_lines_after" = "$http_lines_before" ]; then
+    ok "旧密码：目标 HTTP 零新请求（未发生上游拨号）"
+else
+    bad "旧密码：目标 HTTP 新增 $((http_lines_after - http_lines_before)) 条请求"
+fi
 
 # ---------------- 步骤 8：会话/连接无残留 ----------------
 
-estab=$(ss -tnH state established "( dport = :$PORT_HTTP or sport = :$PORT_HTTP )" 2> /dev/null | wc -l)
+estab=$(ss -tnH state established "( dport = :$PORT_HTTP or sport = :$PORT_HTTP )" 2>/dev/null | wc -l)
 if [ "$estab" -eq 0 ]; then
     ok "无残留已建立连接（目标 HTTP 侧）"
 else
@@ -373,22 +596,78 @@ else
     ok "全流程后 nginx error_log 无异常"
 fi
 
-# ---------------- 步骤 9：干净停止 ----------------
+# ---------------- 步骤 9：干净停止（Important 3） ----------------
+# quit 是唯一验收通道：发送失败立即记 FAIL，不再回退 -s stop
+#（stop 只用于 trap 的失败兜底清理）。轮询 master 与预记录的 worker
+# PID 均退出，并核对 error_log 中 SIGQUIT 与 worker "exited with code 0"。
 
-nginx_ctl -s quit >> "$LOG_DIR/nginx-quit.log" 2>&1 || nginx_ctl -s stop >> "$LOG_DIR/nginx-quit.log" 2>&1
-sleep 1
-if kill -0 "$NGINX_MASTER_PID" 2> /dev/null; then
-    bad "nginx master 未退出"
-else
-    ok "nginx master 已退出"
+WORKER_PID=$(pgrep -P "$NGINX_MASTER_PID" nginx 2>/dev/null | head -1)
+if [ -z "$WORKER_PID" ]; then
+    WORKER_PID=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | head -1)
 fi
-if pgrep -f "$MIERU_BIN run" > /dev/null; then
-    bad "mieru 客户端进程残留"
+if [ -z "$WORKER_PID" ]; then
+    bad "未能记录 worker PID（master=$NGINX_MASTER_PID 无子进程）"
 else
-    ok "mieru 客户端无残留"
+    log "停止前记录：master=$NGINX_MASTER_PID worker=$WORKER_PID"
+fi
+
+rc=0
+nginx_ctl -s quit >> "$LOG_DIR/nginx-quit.log" 2>&1 || rc=$?
+if [ "$rc" -ne 0 ]; then
+    bad "nginx -s quit 发送失败（rc=$rc）"
+else
+    ok "nginx -s quit 已受理"
+fi
+
+master_gone=0
+worker_gone=0
+for i in $(seq 1 50); do
+    kill -0 "$NGINX_MASTER_PID" 2>/dev/null || master_gone=1
+    if [ -n "$WORKER_PID" ]; then
+        kill -0 "$WORKER_PID" 2>/dev/null || worker_gone=1
+    else
+        worker_gone=1
+    fi
+    [ "$master_gone" -eq 1 ] && [ "$worker_gone" -eq 1 ] && break
+    sleep 0.2
+done
+if [ "$master_gone" -eq 1 ]; then
+    ok "nginx master 已退出"
+else
+    bad "nginx master 未在 10s 内退出"
+fi
+if [ -n "$WORKER_PID" ]; then
+    if [ "$worker_gone" -eq 1 ]; then
+        ok "nginx worker（$WORKER_PID）已退出"
+    else
+        bad "nginx worker（$WORKER_PID）未在 10s 内退出"
+    fi
+fi
+if grep -q "SIGQUIT" "$RUN_DIR/nginx-error.log"; then
+    ok "error_log 记录 SIGQUIT（优雅退出信号）"
+else
+    bad "error_log 未见 SIGQUIT 记录"
+fi
+if [ -n "$WORKER_PID" ] \
+    && grep -q "worker process $WORKER_PID exited with code 0" "$RUN_DIR/nginx-error.log"; then
+    ok "worker $WORKER_PID exited with code 0（日志核对）"
+else
+    bad "error_log 未见 worker $WORKER_PID \"exited with code 0\""
+fi
+
+# 客户端进程残留检查：只核对本轮记录的 PID（Important 4）。
+leftover=0
+for p in $CLIENT_PIDS; do
+    kill -0 "$p" 2>/dev/null && leftover=$((leftover + 1))
+done
+if [ "$leftover" -eq 0 ]; then
+    ok "mieru 客户端无残留（本轮记录 PID 均已退出）"
+else
+    bad "mieru 客户端残留 $leftover 个进程"
 fi
 
 # ---------------- 汇总 ----------------
 
-log "PASS=$PASS FAIL=$FAIL（日志：$LOG_DIR，运行目录：$RUN_DIR）"
+log "PASS=$PASS FAIL=$FAIL（运行目录：$RUN_DIR）"
+log "指纹：module sha256=$MODULE_SHA256 client ${client_vcs:-unknown}"
 [ "$FAIL" -eq 0 ]
