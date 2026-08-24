@@ -310,11 +310,16 @@ ngx_stream_mieru_egress_deny(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
     value = cf->args->elts;
 
-    deny = ngx_array_push(mscf->egress_deny != NULL
-                              ? mscf->egress_deny
-                              : (mscf->egress_deny =
-                                     ngx_array_create(cf->pool, 2,
-                                         sizeof(ngx_stream_mieru_deny_t))));
+    /* 创建、NULL 检查、push 拆成三步：ngx_array_create 失败（pool OOM）时
+     * 不得把 NULL 直接传给 ngx_array_push（解引用 NULL 崩 master/reload）。 */
+    if (mscf->egress_deny == NULL) {
+        mscf->egress_deny = ngx_array_create(cf->pool, 2,
+                                        sizeof(ngx_stream_mieru_deny_t));
+        if (mscf->egress_deny == NULL) {
+            return NGX_CONF_ERROR;
+        }
+    }
+    deny = ngx_array_push(mscf->egress_deny);
     if (deny == NULL) {
         return NGX_CONF_ERROR;
     }
@@ -821,7 +826,12 @@ ngx_stream_mieru_down_flush(ngx_stream_mieru_conn_t *conn)
             continue;
         }
         if (n == NGX_AGAIN) {
-            (void) ngx_handle_write_event(c->write, 0);
+            /* 写事件注册失败：无法获知下游可写，残余数据永无法冲刷——
+             * 视为下游故障，返回 NGX_ERROR 让调用方拆除连接，避免留下
+             * 无法收发且不会主动关闭的连接。 */
+            if (ngx_handle_write_event(c->write, 0) != NGX_OK) {
+                return NGX_ERROR;
+            }
             return NGX_OK;
         }
         return NGX_ERROR;
@@ -889,7 +899,10 @@ ngx_stream_mieru_downstream_read(ngx_event_t *rev)
         ngx_stream_mieru_teardown(conn);
         return;
     }
-    (void) ngx_handle_read_event(rev, 0);
+    /* 读事件重挂失败：无法再被唤醒接收客户端数据，走安全延迟拆除。 */
+    if (ngx_handle_read_event(rev, 0) != NGX_OK) {
+        ngx_stream_mieru_defer_teardown(conn);
+    }
 }
 
 static void
@@ -916,7 +929,10 @@ ngx_stream_mieru_downstream_write(ngx_event_t *wev)
     }
     /* flush 有进展：泵送因 wire 高水位暂停的 upstream 读。 */
     ngx_stream_mieru_egress_pump(conn);
-    (void) ngx_handle_write_event(wev, 0);
+    /* 写事件重挂失败：无法再被唤醒发送残余下行数据，走安全延迟拆除。 */
+    if (ngx_handle_write_event(wev, 0) != NGX_OK) {
+        ngx_stream_mieru_defer_teardown(conn);
+    }
 }
 
 static void
@@ -969,4 +985,17 @@ ngx_stream_mieru_teardown(ngx_stream_mieru_conn_t *conn)
 
     /* 黑洞语义：不回任何字节；NGX_STREAM_OK 仅影响访问日志状态。 */
     ngx_stream_finalize_session(s, NGX_STREAM_OK);
+}
+
+void
+ngx_stream_mieru_defer_teardown(ngx_stream_mieru_conn_t *conn)
+{
+    /* mux 回调栈内（on_open_session 同步拨号 NGX_OK 路径等）检测到致命
+     * 错误时调用：仅置 closing 并投递下游读事件，由事件层顶层派发
+     * downstream_read 时执行 teardown。回调栈内绝不同步 mieru_mux_free()/
+     * teardown——否则回调返回后外层 notify_session 继续访问已释放的
+     * entry/m 形成 UAF（见 mieru_mux.h 回调契约）。
+     * ngx_post_event 对已投递事件去重，幂等。 */
+    conn->closing = 1;
+    ngx_post_event(conn->c->read, &ngx_posted_events);
 }

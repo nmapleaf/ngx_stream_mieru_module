@@ -110,6 +110,13 @@ ngx_int_t ngx_stream_mieru_down_flush(ngx_stream_mieru_conn_t *conn);
  * finalize(NGX_STREAM_OK)，不回任何字节（黑洞语义）。幂等。 */
 void ngx_stream_mieru_teardown(ngx_stream_mieru_conn_t *conn);
 
+/* 延迟拆除：置 closing 并把下游读事件投递到 posted 队列，由事件层顶层
+ * 派发 downstream_read 时执行 teardown。用于 mux 回调栈内（on_open_session
+ * 同步拨号 NGX_OK 路径等）检测到致命错误的场景——回调栈内绝不能同步
+ * 调用 mieru_mux_free()/teardown（违反 mux 契约，回调返回后外层 notify
+ * 继续访问已释放的 entry/m 形成 UAF）。幂等。 */
+void ngx_stream_mieru_defer_teardown(ngx_stream_mieru_conn_t *conn);
+
 /* 单调时钟毫秒（CLOCK_MONOTONIC），与 mux 生产模式的 replay/期限
  * 时钟域一致；失败时钳制为上一次取值，保证单调非递减。 */
 uint64_t ngx_stream_mieru_monotonic_ms(void);

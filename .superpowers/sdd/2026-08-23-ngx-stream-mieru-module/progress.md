@@ -64,3 +64,10 @@ Task 13: 关键协议修复：官方客户端两种握手模式都需先读 sock
 Task 14: complete (commits db07758, 5ddcf60, review fix round 1)
 Task 14: fix round 1 — 环境降级：本机无 clang/libFuzzer，采用 gcc standalone corpus-loop driver（ASan/UBSan smoke 级，无覆盖引导）；smoke 命令：`bash fuzz/build.sh` 或 `fuzz/bin/fuzz_segment --corpus fuzz/corpus --duration 300 --max-len 70000 --rss-limit 512 --seed 0xC0FFEE11`（300s 单调时钟主终止，1.5M execs，0 crash）
 Task 14: 遗留限制（已知）：①standalone 驱动器无覆盖引导，完整 fuzz campaign 需 clang/libFuzzer 或 AFL++；②low-entropy (dataC2SLowEntropy/dataS2CLowEntropy) wire 种子缺失——goldvec 流 fixture 不含低熵段，low_entropy_vectors 为编码载荷非完整 wire 帧，需 custom mutator（解密-变异-重加密）方能覆盖合法加密低熵解码路径，当前声明为已知限制；③metadata 字段语义变异需 custom mutator，当前仅字节级变异
+Task 14: fix round 1 (README 真实化 + fuzz duration/RSS/算子 + corpus 累计 wire + harness abort + 计划勾选; commits 5ddcf60..483c83a)
+Task 14: fix round 2 (load_module/MTU 诚实 + ASan 重建命令 + g_last_input 越界 + RSS 假绿 + death callback; commits 483c83a..f566e03)
+Task 14: fix round 3 (checkpoint 进程外方案 + RSS 全出口覆盖; commits f566e03..182d05d)
+Task 14: fix round 4 (checkpoint_write fail-open 修复 + 故障注入红绿; commits 182d05d..a9e933b)
+Task 14: complete (commits 4ae8fbb..a9e933b, review clean)
+Note: LICENSE 与 mieru GPL-3.0 逐字一致（mieru 实为 GPL-3.0）；fuzz 为手写 standalone 驱动器（本机无 clang），libFuzzer target 已保留；低熵 wire fuzz 覆盖缺口为已知限制
+ALL 14 TASKS COMPLETE. 进入最终整分支审查。

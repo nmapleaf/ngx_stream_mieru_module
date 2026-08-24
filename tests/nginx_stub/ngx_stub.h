@@ -62,6 +62,8 @@ void ngx_stub_resolve_fail(ngx_resolver_ctx_t *ctx, ngx_int_t state);
 void ngx_stub_drain_posted(void);
 void ngx_stub_fire_timers(void); /* 每个活动定时器触发一次（不循环重武装） */
 int ngx_stub_timer_active(ngx_event_t *ev);
+/* 当前已注册定时器数量：不依赖任何事件对象指针，可在对象释放后安全断言。 */
+int ngx_stub_timer_count(void);
 
 /* finalize 记录 */
 extern ngx_uint_t ngx_stub_finalize_rc;

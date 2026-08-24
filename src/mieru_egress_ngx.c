@@ -488,9 +488,13 @@ ngx_stream_mieru_connect_complete(ngx_stream_mieru_usess_t *usess)
 
     /* socks5 成功响应必须先于任何上游数据到达客户端（上游读事件此刻
      * 尚未安装完成，不会有数据抢先）。session_write 经 notify_session
-     * 可能重入释放 usess，返回后再次重查。 */
+     * 可能重入释放 usess，返回后再次重查。
+     * 本函数可能在 mux 回调栈内执行（同步拨号 NGX_OK 路径：on_open_session
+     * → egress_open → try_connect → connect_complete）。send_socks_reply 失败
+     * 时绝不能同步 teardown——那会 mieru_mux_free，回调返回后外层
+     * notify_session 继续 access 已释放的 entry/m（UAF）。改走延迟拆除。 */
     if (ngx_stream_mieru_send_socks_reply(usess) == NGX_ERROR) {
-        ngx_stream_mieru_teardown(conn);
+        ngx_stream_mieru_defer_teardown(conn);
         return;
     }
     usess = ngx_stream_mieru_find_usess(conn, sid);

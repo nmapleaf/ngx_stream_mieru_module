@@ -463,6 +463,12 @@ ngx_stub_timer_active(ngx_event_t *ev)
     return 0;
 }
 
+int
+ngx_stub_timer_count(void)
+{
+    return stub_ntimers;
+}
+
 /* 记录事件注册调用，供测试断言下游/upstream 事件被正确挂到事件后端。 */
 int ngx_stub_handle_read_count;
 int ngx_stub_handle_write_count;

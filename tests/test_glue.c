@@ -2481,6 +2481,176 @@ static void test_dp_open_trailing_data_reentrant_free(void) {
     dp_fxt_destroy(&f);
 }
 
+/* 修复 Critical 1：同步拨号 NGX_OK 路径下 send_socks_reply 失败的延迟拆除。
+ * on_open_session 回调栈内 connect_complete 同步执行；send_socks_reply 经
+ * down_flush 命中下游 send 错误返回 NGX_ERROR。旧代码在此同步
+ * ngx_stream_mieru_teardown（mieru_mux_free），回调返回后外层 notify_session
+ * 继续访问已释放的 entry/m —— UAF（ASan 下旧代码必报 heap-use-after-free）。
+ * 修复后改走 ngx_stream_mieru_defer_teardown：仅置 closing + 投递 posted 事件，
+ * 回调返回后由事件层顶层 downstream_read 执行 teardown。 */
+static void test_dp_sync_connect_downstream_send_err(void) {
+    dp_fxt_t f;
+    ngx_stub_conn_t *up;
+    mieru_cipher_t cipher;
+    uint8_t wire[256];
+    size_t wire_len = 0;
+    /* SOCKS5 CONNECT 127.0.0.1:80（atyp=IPv4，直连立即拨号）。 */
+    static const uint8_t socks_req[10] = {
+        0x05, 0x01, 0x00, 0x01, 0x7f, 0x00, 0x00, 0x01, 0x00, 0x50
+    };
+
+    dp_fxt_init(&f, 1);
+    check_int("sync-senderr: cipher init",
+              glue_init_client_cipher(goldvec_stream_vector.unix_sec,
+                                      &cipher), 0);
+    check_int("sync-senderr: build open",
+              glue_append_session_segment(
+                  &cipher, goldvec_stream_vector.unix_sec,
+                  MIERU_PROTOCOL_OPEN_SESSION_REQUEST,
+                  UINT32_C(0x1234abcd), 0, 0, socks_req, sizeof(socks_req),
+                  wire, sizeof(wire), &wire_len), 0);
+    mieru_cipher_clean(&cipher);
+
+    /* 同步拨号 NGX_OK：connect_complete 在 on_open_session 回调栈内执行。
+     * 下游 send 立即错误 → down_flush NGX_ERROR → send_socks_reply NGX_ERROR。 */
+    ngx_stub_connect_mode = 1;
+    f.down->send_err = 1;
+
+    dp_feed(&f, wire, wire_len);
+
+    up = ngx_stub_last_upstream();
+    check_true("sync-senderr: upstream created", up != NULL);
+    /* 延迟拆除经 dp_feed 内 drain_posted 完成：teardown → close_all →
+     * upstream 关闭。stub 仅标记 destroyed 不释放对象，指针仍可断言。 */
+    check_true("sync-senderr: upstream closed by deferred teardown",
+               up != NULL && up->closed);
+    check_int("sync-senderr: deferred finalize exactly once",
+              ngx_stub_finalize_count, 1);
+    dp_fxt_destroy(&f);
+}
+
+/* 修复 Important 1 #1：down_flush 在写事件注册失败时返回 NGX_ERROR。
+ * 旧代码用 (void) 丢弃 ngx_handle_write_event 错误并返回 NGX_OK，留下
+ * 无法冲刷且不会主动关闭的连接。修复后返回 NGX_ERROR，调用方据此拆除。 */
+static void test_dp_down_flush_write_reg_fail(void) {
+    dp_fxt_t f;
+    mieru_cipher_t cipher;
+    uint8_t wire[256];
+    size_t wire_len = 0;
+    static const uint8_t socks_req[10] = {
+        0x05, 0x01, 0x00, 0x01, 0x7f, 0x00, 0x00, 0x01, 0x00, 0x50
+    };
+
+    dp_fxt_init(&f, 1);
+    check_int("downflush-regfail: cipher init",
+              glue_init_client_cipher(goldvec_stream_vector.unix_sec,
+                                      &cipher), 0);
+    check_int("downflush-regfail: build open",
+              glue_append_session_segment(
+                  &cipher, goldvec_stream_vector.unix_sec,
+                  MIERU_PROTOCOL_OPEN_SESSION_REQUEST,
+                  UINT32_C(0x1234abcd), 0, 0, socks_req, sizeof(socks_req),
+                  wire, sizeof(wire), &wire_len), 0);
+    mieru_cipher_clean(&cipher);
+
+    /* 同步拨号 NGX_OK + 下游 send 停滞（AGAIN）+ 写事件注册失败：
+     * down_flush 必须返回 NGX_ERROR（旧代码返回 NGX_OK 留下悬挂连接）。
+     * send_socks_reply 据此走延迟拆除。 */
+    ngx_stub_connect_mode = 1;
+    ngx_stub_handle_reset();
+    f.down->send_stall = 1;
+    ngx_stub_handle_write_fail = 1;
+
+    dp_feed(&f, wire, wire_len);
+
+    check_int("downflush-regfail: deferred finalize",
+              ngx_stub_finalize_count, 1);
+    ngx_stub_handle_write_fail = 0;
+    dp_fxt_destroy(&f);
+}
+
+/* 修复 Important 1 #2：downstream_read 重挂读事件失败时走安全延迟拆除。 */
+static void test_dp_downstream_read_reg_fail(void) {
+    dp_fxt_t f;
+    mieru_cipher_t cipher;
+    uint8_t wire[256];
+    size_t wire_len = 0;
+    static const uint8_t socks_req[10] = {
+        0x05, 0x01, 0x00, 0x01, 0x7f, 0x00, 0x00, 0x01, 0x00, 0x50
+    };
+
+    dp_fxt_init(&f, 1);
+    check_int("dsread-regfail: cipher init",
+              glue_init_client_cipher(goldvec_stream_vector.unix_sec,
+                                      &cipher), 0);
+    check_int("dsread-regfail: build open",
+              glue_append_session_segment(
+                  &cipher, goldvec_stream_vector.unix_sec,
+                  MIERU_PROTOCOL_OPEN_SESSION_REQUEST,
+                  UINT32_C(0x1234abcd), 0, 0, socks_req, sizeof(socks_req),
+                  wire, sizeof(wire), &wire_len), 0);
+    mieru_cipher_clean(&cipher);
+
+    /* 建立已连通会话：同步拨号 NGX_OK + 健康 upstream/downstream。 */
+    ngx_stub_connect_mode = 1;
+    dp_feed(&f, wire, wire_len);
+    check_int("dsread-regfail: conn alive after dial",
+              ngx_stub_finalize_count, 0);
+
+    /* 下游读事件重挂失败（recv 无数据返回 AGAIN 后走到末尾注册）：
+     * 旧代码 (void) 丢弃错误，连接永远无法再被唤醒；修复后走延迟拆除。 */
+    ngx_stub_handle_reset();
+    ngx_stub_handle_read_fail = 1;
+    f.down->c.read->ready = 1;
+    f.down->c.read->handler(f.down->c.read);
+    ngx_stub_drain_posted();
+    check_int("dsread-regfail: deferred finalize",
+              ngx_stub_finalize_count, 1);
+    ngx_stub_handle_read_fail = 0;
+    dp_fxt_destroy(&f);
+}
+
+/* 修复 Important 1 #3：downstream_write 重挂写事件失败时走安全延迟拆除。 */
+static void test_dp_downstream_write_reg_fail(void) {
+    dp_fxt_t f;
+    mieru_cipher_t cipher;
+    uint8_t wire[256];
+    size_t wire_len = 0;
+    static const uint8_t socks_req[10] = {
+        0x05, 0x01, 0x00, 0x01, 0x7f, 0x00, 0x00, 0x01, 0x00, 0x50
+    };
+
+    dp_fxt_init(&f, 1);
+    check_int("dswrite-regfail: cipher init",
+              glue_init_client_cipher(goldvec_stream_vector.unix_sec,
+                                      &cipher), 0);
+    check_int("dswrite-regfail: build open",
+              glue_append_session_segment(
+                  &cipher, goldvec_stream_vector.unix_sec,
+                  MIERU_PROTOCOL_OPEN_SESSION_REQUEST,
+                  UINT32_C(0x1234abcd), 0, 0, socks_req, sizeof(socks_req),
+                  wire, sizeof(wire), &wire_len), 0);
+    mieru_cipher_clean(&cipher);
+
+    /* 建立已连通会话：同步拨号 NGX_OK + 健康 upstream/downstream。 */
+    ngx_stub_connect_mode = 1;
+    dp_feed(&f, wire, wire_len);
+    check_int("dswrite-regfail: conn alive after dial",
+              ngx_stub_finalize_count, 0);
+
+    /* 下游写事件重挂失败（down_flush 无残余返回 OK 后走到末尾注册）：
+     * 旧代码 (void) 丢弃错误，连接无法再被唤醒冲刷；修复后走延迟拆除。 */
+    ngx_stub_handle_reset();
+    ngx_stub_handle_write_fail = 1;
+    f.down->c.write->ready = 1;
+    f.down->c.write->handler(f.down->c.write);
+    ngx_stub_drain_posted();
+    check_int("dswrite-regfail: deferred finalize",
+              ngx_stub_finalize_count, 1);
+    ngx_stub_handle_write_fail = 0;
+    dp_fxt_destroy(&f);
+}
+
 /* tick：定时器运行 mux_tick 并重武器 */
 static void test_dp_tick(void) {
     dp_fxt_t f;
@@ -2504,7 +2674,9 @@ static void test_dp_tick(void) {
     f.down->c.read->ready = 1;
     f.down->c.read->handler(f.down->c.read);
     check_int("tick: eof finalize", ngx_stub_finalize_count, 1);
-    check_true("tick: timer removed", !ngx_stub_timer_active(&conn->tick));
+    /* teardown 已释放 conn：不再寻址 conn->tick 成员，改用 stub 暴露的
+     * 定时器注册数量断言（teardown 内 ngx_del_timer 已摘除 tick）。 */
+    check_int("tick: timer removed", ngx_stub_timer_count(), 0);
     dp_fxt_destroy(&f);
 }
 
@@ -2546,6 +2718,10 @@ int main(void) {
     test_dp_domain_ip_literal();
     test_dp_egress_name_formatter();
     test_dp_open_trailing_data_reentrant_free();
+    test_dp_sync_connect_downstream_send_err();
+    test_dp_down_flush_write_reg_fail();
+    test_dp_downstream_read_reg_fail();
+    test_dp_downstream_write_reg_fail();
     test_dp_tick();
 
     if (failures != 0) {
