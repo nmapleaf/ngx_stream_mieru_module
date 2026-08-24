@@ -20,12 +20,12 @@
  * errors (decrypt failure, malformed metadata, etc.) are treated as normal
  * fuzz outcomes (return 0 so the fuzzer continues).
  *
- * Crash artifact saving: uses __sanitizer_set_death_callback (the official
- * sanitizer-provided mechanism) instead of signal handlers. This avoids
- * overriding ASan's SIGSEGV/SIGBUS diagnostics and avoids calling
- * non-async-signal-safe functions (SHA, snprintf, fopen, fwrite) from a
- * signal handler context. The death callback runs in a sanitizer-permitted
- * context where file I/O is safe. */
+ * Crash artifact saving (fix round 3): uses a "checkpoint" fd — before
+ * each harness call the current input is written to a pre-opened file in
+ * the normal execution context. On crash the file already has the last
+ * input; the death callback only emits an async-signal-safe write(2) to
+ * stderr. This avoids non-async-signal-safe calls in signal context and
+ * works for ASan, UBSan, and raw signals alike. */
 #define _POSIX_C_SOURCE 200809L
 
 #include <stddef.h>
@@ -231,13 +231,20 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
  * Loads seed files from a corpus directory, runs each through the harness, then
  * mutates seeds with byte-level operators for a bounded duration or execution
  * count. Duration (monotonic clock) is the primary termination condition.
- * ASan/UBSan abort on any memory error — that is the crash signal. Crash
- * artifacts are saved via __sanitizer_set_death_callback (the official
- * sanitizer callback), not signal handlers, so ASan's own SIGSEGV/SIGBUS
- * diagnostics are preserved.
+ * ASan/UBSan abort on any memory error — that is the crash signal.
+ *
+ * Crash artifact saving (fix round 3): the "checkpoint" approach — before
+ * each harness call the current input is written to a pre-opened file
+ * (g_checkpoint_fd) in the normal execution context. On crash the file
+ * already contains the last input; the death callback only emits an
+ * async-signal-safe write(2) to stderr announcing the checkpoint path.
+ * This avoids non-async-signal-safe calls in signal context and works for
+ * ASan, UBSan, and raw signals alike.
  * No coverage guidance, so this is a smoke run, not a full fuzz campaign. */
 
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -288,32 +295,74 @@ static uint64_t monotonic_ms(void)
     return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
 }
 
-/* Death callback: invoked by the sanitizer runtime before aborting on a
- * detected error. This runs in a sanitizer-permitted context (not a signal
- * handler) where file I/O and library calls are safe. Replaces the old
- * SIGSEGV/SIGBUS/SIGABRT signal handlers which called non-async-signal-safe
- * functions and overrode ASan's own signal handling. */
-static void sanitizer_death_cb(void)
-{
-    char path[256];
-    uint8_t digest[MIERU_SHA256_LEN];
-    char hex[41]; /* first 20 bytes = 40 hex chars + NUL */
-    FILE *fp;
+/* Crash artifact saving (fix round 3 Major 1):
+ *
+ * The old sanitizer_death_cb called mieru_sha256, snprintf, fopen, fwrite,
+ * fclose, fprintf from the death callback.  Although __sanitizer_set_death_
+ * callback is the official mechanism, on the local libasan the fatal-signal
+ * path is HandleDeadlySignal → Die → callback, so the callback may still
+ * execute in a signal context where those functions are NOT async-signal-
+ * safe (risk of deadlock or lost artifact).  Additionally, ASan and UBSan DSOs
+ * each maintain independent callback state, so a single symbol resolution
+ * cannot reliably cover both.
+ *
+ * Fix: the "checkpoint" approach — the simplest and most reliable option.
+ * Before every harness call (in the normal execution context, where all I/O
+ * is safe) we write the current input to a pre-opened file descriptor
+ * (g_checkpoint_fd).  On crash the file already contains the last input; an
+ * external supervisor or the user can collect it.  This works for ASan,
+ * UBSan, and raw SIGSEGV/SIGBUS alike, with zero signal-context I/O.
+ *
+ * The death callback is kept as a diagnostic hint only: it uses write(2)
+ * to stderr (async-signal-safe per POSIX) to announce that the checkpoint
+ * file holds the crashing input.  It performs NO file I/O and NO library
+ * calls. */
 
-    if (g_last_input == NULL || g_last_input_len == 0) {
+/* Pre-opened fd for crash checkpointing. Written in normal context before
+ * each harness call; survives process crash because data sits in page cache. */
+static int g_checkpoint_fd = -1;
+static char g_checkpoint_path[1024];
+
+/* Write g_last_input to the checkpoint fd (normal context — all I/O safe).
+ * Uses lseek+write+ftruncate so the file always reflects exactly the last
+ * input, even if the current input is shorter than a previous one. */
+static void checkpoint_write(void)
+{
+    if (g_checkpoint_fd < 0 || g_last_input == NULL || g_last_input_len == 0) {
         return;
     }
-    mieru_sha256(g_last_input, g_last_input_len, digest);
-    for (int i = 0; i < 20; i++) {
-        snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    if (lseek(g_checkpoint_fd, 0, SEEK_SET) == (off_t)-1) {
+        return;
     }
-    snprintf(path, sizeof(path), "%s/crash-%s.%d", g_crash_dir, hex,
-             (int)getpid());
-    fp = fopen(path, "wb");
-    if (fp != NULL) {
-        fwrite(g_last_input, 1, g_last_input_len, fp);
-        fclose(fp);
-        fprintf(stderr, "fuzz: crash artifact saved to %s\n", path);
+    /* Write in a loop to handle partial writes. */
+    size_t off = 0;
+    while (off < g_last_input_len) {
+        ssize_t n = write(g_checkpoint_fd, g_last_input + off,
+                          g_last_input_len - off);
+        if (n <= 0) {
+            break;
+        }
+        off += (size_t)n;
+    }
+    /* Truncate to exact length so stale tail data from a longer previous
+     * input does not remain. ftruncate is NOT async-signal-safe, but we
+     * are in normal context here, so it is fine. */
+    if (ftruncate(g_checkpoint_fd, (off_t)g_last_input_len) != 0) {
+ /* best-effort; ignore */
+    }
+}
+
+static void sanitizer_death_cb(void)
+{
+    /* Async-signal-safe only: write(2) to stderr.  No file I/O, no library
+     * calls.  The crash artifact is already in the checkpoint file. */
+    if (g_checkpoint_fd >= 0) {
+        static const char msg[] =
+            "fuzz: crash detected — last input is in checkpoint file: ";
+        write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        write(STDERR_FILENO, g_checkpoint_path,
+              strlen(g_checkpoint_path));
+        write(STDERR_FILENO, "\n", 1);
     }
 }
 
@@ -699,11 +748,11 @@ int main(int argc, char **argv)
      * because ASan's shadow memory requires far more virtual address space
      * than the RSS limit would allow, causing mmap failures. */
 
-    /* Register sanitizer death callback for crash artifact saving (Major 5
-     * fix). This replaces the old SIGSEGV/SIGBUS/SIGABRT signal handlers
-     * which called non-async-signal-safe functions and overrode ASan's own
-     * signal handling. The death callback runs in a sanitizer-permitted
-     * context where file I/O is safe. */
+    /* Register sanitizer death callback (fix round 3 Major 1). The callback
+     * is now async-signal-safe — it only uses write(2) to stderr to announce
+     * that the checkpoint file holds the crashing input. All file I/O for the
+     * artifact itself happens in the normal context via checkpoint_write()
+     * before each harness call. */
     if (__sanitizer_set_death_callback != NULL) {
         __sanitizer_set_death_callback(sanitizer_death_cb);
     }
@@ -727,21 +776,57 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    /* Open the crash checkpoint file in the crash directory (fix round 3
+     * Major 1). The fd stays open for the lifetime of the process; before
+     * each harness call we overwrite its contents with the current input.
+     * On crash the file already has the last input — no signal-context I/O
+     * is needed. */
+    {
+        int n = snprintf(g_checkpoint_path, sizeof(g_checkpoint_path),
+                        "%s/crash-checkpoint.%d", g_crash_dir, (int)getpid());
+        if (n > 0 && (size_t)n < sizeof(g_checkpoint_path)) {
+            g_checkpoint_fd = open(g_checkpoint_path,
+                                   O_RDWR | O_CREAT | O_TRUNC, 0644);
+            if (g_checkpoint_fd < 0) {
+                fprintf(stderr,
+                        "fuzz: cannot open checkpoint file %s — %s\n",
+                        g_checkpoint_path, strerror(errno));
+                return 1;
+            }
+        }
+    }
+
     fprintf(stderr,
             "fuzz_segment: %zu seeds; target_execs=%ld duration=%lus "
-            "max_len=%zu rss=%luMB seed=0x%08x\n",
+            "max_len=%zu rss=%luMB seed=0x%08x checkpoint=%s\n",
             g_seed_count, target_execs, duration_sec, max_input,
-            rss_limit_mb, rng);
+            rss_limit_mb, rng,
+            g_checkpoint_fd >= 0 ? g_checkpoint_path : "(disabled)");
 
     start_ms = monotonic_ms();
+
+    /* Fix round 3 Major 2: check RSS after allocation and corpus loading,
+     * before entering the loop. This catches the case where the process is
+     * already over limit before any fuzz iterations run. */
+    int rss_exceeded = 0;
+    if (rss_over_limit(rss_limit_mb)) {
+        fprintf(stderr,
+                "fuzz_segment: RSS over %luMB before fuzz loop; "
+                "stopping with failure status\n",
+                rss_limit_mb);
+        rss_exceeded = 1;
+    }
 
     /* Duration is the primary termination condition (checked every
      * iteration via monotonic clock). Exec count is a high safety valve
      * to bound total work in pathological scenarios. */
-    int rss_exceeded = 0;
     for (;;) {
         size_t idx = xorshift32(&rng) % g_seed_count;
         size_t len;
+
+        if (rss_exceeded) {
+            break;
+        }
 
         now_ms = monotonic_ms();
         if ((now_ms - start_ms) / 1000 >= duration_sec) {
@@ -769,6 +854,7 @@ int main(int argc, char **argv)
         /* Save input for crash artifact before calling the harness. */
         memcpy(g_last_input, buf, len);
         g_last_input_len = len;
+        checkpoint_write();
 
         LLVMFuzzerTestOneInput(buf, len);
         execs++;
@@ -776,13 +862,26 @@ int main(int argc, char **argv)
 
     now_ms = monotonic_ms();
 
+    /* Fix round 3 Major 2: unconditional RSS check after the loop ends,
+     * regardless of why the loop terminated (duration, exec count, or
+     * periodic check). This catches --duration 0 and --execs < 50000
+     * which previously skipped the 50K-iteration periodic check. */
+    if (!rss_exceeded && rss_over_limit(rss_limit_mb)) {
+        fprintf(stderr,
+                "fuzz_segment: RSS over %luMB after fuzz loop (exec %ld); "
+                "stopping with failure status\n",
+                rss_limit_mb, execs);
+        rss_exceeded = 1;
+    }
+
     if (rss_exceeded) {
-        /* Major 4 fix: RSS exceeded is a failure — do not replay seeds,
-         * do not print a success conclusion, and return non-zero. */
         fprintf(stderr,
                 "fuzz_segment: FAIL — RSS limit exceeded; execs=%ld "
                 "elapsed=%llus\n",
                 execs, (unsigned long long)((now_ms - start_ms) / 1000));
+        if (g_checkpoint_fd >= 0) {
+            close(g_checkpoint_fd);
+        }
         free(buf);
         free(g_last_input);
         return 1;
@@ -800,15 +899,39 @@ int main(int argc, char **argv)
         }
         memcpy(g_last_input, g_seeds[i].data, replay_len);
         g_last_input_len = replay_len;
+        checkpoint_write();
         LLVMFuzzerTestOneInput(g_seeds[i].data, replay_len);
         execs++;
     }
 
+    /* Fix round 3 Major 2: unconditional RSS check after seed replay.
+     * Ensures RSS violations during replay are also caught. */
+    if (rss_over_limit(rss_limit_mb)) {
+        now_ms = monotonic_ms();
+        fprintf(stderr,
+                "fuzz_segment: FAIL — RSS over %luMB after seed replay; "
+                "execs=%ld elapsed=%llus\n",
+                rss_limit_mb, execs,
+                (unsigned long long)((now_ms - start_ms) / 1000));
+        if (g_checkpoint_fd >= 0) {
+            close(g_checkpoint_fd);
+        }
+        free(buf);
+        free(g_last_input);
+        return 1;
+    }
+
+    now_ms = monotonic_ms();
     fprintf(stderr,
             "fuzz_segment: done execs=%ld elapsed=%llus (0 crash; "
             "ASan would abort on crash)\n",
             execs, (unsigned long long)((now_ms - start_ms) / 1000));
 
+    if (g_checkpoint_fd >= 0) {
+        close(g_checkpoint_fd);
+        /* Remove the checkpoint file on clean exit — no crash occurred. */
+        unlink(g_checkpoint_path);
+    }
     free(buf);
     free(g_last_input);
     return 0;

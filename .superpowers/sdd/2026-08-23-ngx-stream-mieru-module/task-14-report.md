@@ -38,7 +38,7 @@
 - **README 构建/配置/限制**：已补齐。v1 仅 TCP、单 worker；UDP/QUOTA/v2 计划已标注。
 - **LICENSE 核实**：原仓库无 LICENSE 文件，已新增 GPL-3.0（对齐 mieru 上游，衍生作品）。
 - **计划文档完成项勾选**：见下方"自检"。
-- **`git log --oneline` 整洁性**：任务前基线 51 个提交，当前 54 个（含本任务 `db07758` + `5ddcf60` + `483c83a`），全部 Conventional Commits 祈使句格式。
+- **`git log --oneline` 整洁性**：任务前基线 51 个提交；基线之上含本任务提交（`db07758` + `5ddcf60` + `483c83a` + 修复轮提交），全部 Conventional Commits 祈使句格式。
 - **已知技术债务（任务 13 用户拍板接受）未遗忘**：e2e harness 进程管理理论加固项（组级 kill 复用窗口 / 日志 inode 前缀哈希原子性 / relay setup-error 全局标志 / pidfd gone 用例同步点 / FakeDst sendall 仿真 / selfcheck 闭环手刻分支 / 报告覆盖范围表述）。README/docs 中不列（按拍板），本报告确认。核心约束未违反：`src/mieru_*.c` libc-only；`-Wall -Wextra -Werror -std=c11`；`make test` 全绿（含 ASan/UBSan）。
 
 ## 自检记录
@@ -179,7 +179,7 @@
 
 ### Minor 4：计划文档 docs/operation.md 引用修正
 
-- 计划文档第 685 行任务 13 步骤 6 引用不存在的 `docs/operation.md`。改为引用实际使用的 `tests/e2e/` 排障流程（客户端 DEBUG 日志在 `build/e2e/run/` + nginx error_log debug）。
+- 计划文档第 685 行任务 13 步骤 6 引用不存在的 `docs/operation.md`。改为引用实际使用的 `tests/e2e/` 排障流程（客户端 DEBUG 日志在 `build/e2e/runs/<RUN_ID>/logs/` + nginx error_log `build/e2e/runs/<RUN_ID>/nginx-error.log`）。
 
 ### 验证
 
@@ -190,3 +190,62 @@
 - `--max-len 1` 回放 229/995 字节 seed → 0 crash rc=0（无 heap overflow）
 - RSS 超限场景 `--rss-limit 1` → “FAIL — RSS limit exceeded” rc=1（非零退出，不打印成功结论）
 - 约束遵守：`src/mieru_*.c` 逻辑未改（仅 fuzz/ 与 README/文档/计划变更）
+
+---
+
+## 修复轮 3
+
+审查发现 2 Major + 2 Minor，全部修复。
+
+### Major 1：crash artifact 保存改用进程外 checkpoint 方案
+
+**问题**：`sanitizer_death_cb` 在死亡回调中调用 `mieru_sha256`/`snprintf`/`fopen`/`fwrite`/`fclose`/`fprintf`——这些函数均非异步信号安全。本机 libasan 致命信号路径为 `HandleDeadlySignal → Die → callback`，回调仍在信号上下文中执行，可能死锁或丢失 artifact。此外 ASan/UBSan DSO 各有独立 callback 状态，单次符号解析不能可靠覆盖两者。
+
+**修复**：改用进程外 checkpoint 方案（审查者建议的“最简单可靠者”）：
+
+1. 在 fuzz loop 开始前预打开一个 checkpoint 文件（`crash-checkpoint.<pid>`），fd 生命周期与进程相同。
+2. 在每次调用 `LLVMFuzzerTestOneInput` 之前（正常执行上下文，所有 I/O 安全），用 `lseek`+`write`+`ftruncate` 将当前输入写入 checkpoint fd。写入的数据驻留页缓存，进程 crash 后不丢失。
+3. crash 后由外部监督者或用户收集 checkpoint 文件——它已包含最后输入。
+4. 死亡回调简化为仅用 `write(STDERR_FILENO, ...)` 输出诊断提示（POSIX 异步信号安全），不做任何文件 I/O 或库调用。
+5. 正常退出时删除 checkpoint 文件（`unlink`）。
+
+此方案对 ASan crash、UBSan crash、原始 SIGSEGV/SIGBUS 均有效，彻底消除了信号上下文中的非异步信号安全调用，且不依赖单一 sanitizer DSO 的 callback 机制。
+
+**红绿验证**：用临时测试程序（`abort()` 模拟 crash）验证 checkpoint 文件在进程中止后包含完整的 22 字节测试输入，进程退出码 134（SIGABRT），无死锁。正式 fuzz run 中 checkpoint 文件在正常退出时被删除。
+
+### Major 2：RSS 检查覆盖所有成功出口
+
+**问题**：RSS 仅在每 50K 次执行时检查，且 duration/exec 终止判断位于检查之前——`--duration 0`、`--execs < 50000`、恰在边界终止时完全跳过 RSS 检查；后续原始 seed 回放也没有检查，最终仍打印“0 crash”返回 0。
+
+**修复**：
+
+1. 在分配与 corpus 加载后、进入 fuzz loop 之前无条件检查一次 RSS。
+2. fuzz loop 结束后无条件再检查一次 RSS（无论因 duration、exec count 还是 periodic check 退出）。
+3. 原始 seed 回放结束后无条件再检查一次 RSS。
+4. 所有 RSS 超限路径统一设置 `rss_exceeded` 标志，跳过 seed 回放，不打印成功结论，返回非零。
+
+**红绿验证**：
+- `--rss-limit 1 --execs 10` → “FAIL — RSS limit exceeded” rc=1（此前漏检）
+- `--rss-limit 1 --duration 0` → “FAIL — RSS limit exceeded” rc=1（此前漏检）
+
+### Minor 1：计划文档日志路径修正
+
+**问题**：计划文档 685 行日志路径 `build/e2e/run/` 实为 `build/e2e/runs/<RUN_ID>/logs/`；`tests/e2e/` 无明确排障流程文档。
+
+**修复**：改为直接引用 `tests/e2e/run_e2e.sh` 及其生成的实际路径：客户端 DEBUG 日志 `build/e2e/runs/<RUN_ID>/logs/client1.log`、nginx error_log `build/e2e/runs/<RUN_ID>/nginx-error.log`，并指向 `run_e2e.sh` 顶部注释中的排障流程。
+
+### Minor 2：提交计数改为相对表述
+
+**问题**：报告第 41 行提交计数（54）已过期（HEAD f566e03 为 55），每次修复轮都要更新易递归失真。
+
+**修复**：改为“基线 51 + 任务提交”的相对表述，不再写绝对计数，避免递归失真。
+
+### 验证
+
+- `make test` → rc=0（12 二进制全绿）
+- `fuzz/bin/fuzz_segment --selftest` → splice selftest PASS + mutator selftest PASS
+- `fuzz/bin/fuzz_segment --corpus fuzz/corpus --duration 300 --max-len 70000 --rss-limit 512 --seed 0xC0FFEE11` → execs=1519842 elapsed=300s 0 crash rc=0
+- `--rss-limit 1 --execs 10` → rc=1（修复前为 rc=0，漏检）
+- `--rss-limit 1 --duration 0` → rc=1（修复前为 rc=0，漏检）
+- crash checkpoint 不死锁演示：临时程序 abort() 后 checkpoint 文件含完整输入，退出码 134，无死锁
+- 约束遵守：`src/mieru_*.c` 逻辑未改（仅 fuzz/ 与文档/计划变更）

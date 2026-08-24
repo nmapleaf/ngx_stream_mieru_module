@@ -682,7 +682,7 @@ mieru_egress_action_t mieru_egress_check(const mieru_egress_rule_t *rules,
   - 并发 50 连接全部成功（覆盖多会话复用）；
   - 错误密码客户端连接被静默关闭且 nginx 无 crash（黑洞语义）；
   - `nginx -s reload` 后新配置生效（改用户密码再连）。
-- [x] **步骤 6：失败排查用客户端 DEBUG 日志（`build/e2e/run/`） + nginx error_log debug——详见 `tests/e2e/` 排障流程。**
+- [x] **步骤 6：失败排查用客户端 DEBUG 日志（`tests/e2e/run_e2e.sh` 生成的 `build/e2e/runs/<RUN_ID>/logs/client1.log`） + nginx error_log（`build/e2e/runs/<RUN_ID>/nginx-error.log`）——详见 `tests/e2e/run_e2e.sh` 顶部注释中的排障流程。**
 - [x] **步骤 7：Commit** `git commit -m "test: add end-to-end interop test with official mieru client"`
 
 ---
