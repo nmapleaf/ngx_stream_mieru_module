@@ -129,6 +129,12 @@ struct ngx_event_s {
     unsigned timer_set : 1;
     ngx_event_handler_pt handler;
     ngx_log_t *log;
+    /* stub 事件状态（对齐真实 nginx 语义）：active=已注册到事件后端
+     * （ngx_handle_read/write_event 成功）；posted=在 posted 队列中
+     * （post 去重）；closed=所属连接已关闭（drain 判 stale 跳过）。 */
+    unsigned active : 1;
+    unsigned posted : 1;
+    unsigned closed : 1;
     /* stub 内部 */
     ngx_msec_t timer_key;
     ngx_int_t timer_active;

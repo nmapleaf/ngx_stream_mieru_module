@@ -482,6 +482,8 @@ ngx_handle_read_event(ngx_event_t *rev, ngx_uint_t flags)
     if (ngx_stub_handle_read_fail) {
         return NGX_ERROR;
     }
+    /* 注册成功：事件已挂到事件后端（对齐真实 nginx 的 active 语义）。 */
+    rev->active = 1;
     return NGX_OK;
 }
 
@@ -494,6 +496,7 @@ ngx_handle_write_event(ngx_event_t *wev, ngx_uint_t flags)
     if (ngx_stub_handle_write_fail) {
         return NGX_ERROR;
     }
+    wev->active = 1;
     return NGX_OK;
 }
 
@@ -511,7 +514,12 @@ ngx_stub_handle_reset(void)
 void
 ngx_stub_post_event(ngx_event_t *ev)
 {
+    /* 对齐真实 ngx_post_event：同一事件重复 post 只入队一次。 */
+    if (ev->posted) {
+        return;
+    }
     if (stub_nposted < STUB_MAX_POSTED) {
+        ev->posted = 1;
         stub_posted[stub_nposted++] = ev;
     }
 }
@@ -526,6 +534,13 @@ ngx_stub_drain_posted(void)
         memmove(stub_posted, stub_posted + 1,
                 (size_t) (stub_nposted - 1) * sizeof(stub_posted[0]));
         stub_nposted--;
+        ev->posted = 0;
+        /* stale 判定：所属连接已关闭的事件不再派发（对齐真实事件层
+         * 不驱动已关闭连接的语义；ngx_close_connection 已摘除本连接
+         * 事件，这里是防御手工构造的悬挂投递）。 */
+        if (ev->closed) {
+            continue;
+        }
         if (handler != NULL) {
             handler(ev);
         }
@@ -543,6 +558,20 @@ ngx_stub_posted_has(ngx_event_t *ev)
         }
     }
     return 0;
+}
+
+int
+ngx_stub_posted_count(ngx_event_t *ev)
+{
+    int i;
+    int n = 0;
+
+    for (i = 0; i < stub_nposted; i++) {
+        if (stub_posted[i] == ev) {
+            n++;
+        }
+    }
+    return n;
 }
 
 void
@@ -716,6 +745,15 @@ ngx_close_connection(ngx_connection_t *c)
         }
     }
 
+    /* 清除事件状态：从事件后端摘除（active=0）、标记 closed 使 drain
+     * 对残留投递（若有）判 stale 跳过。 */
+    c->read->posted = 0;
+    c->read->active = 0;
+    c->read->closed = 1;
+    c->write->posted = 0;
+    c->write->active = 0;
+    c->write->closed = 1;
+
     sc->closed = 1;
     c->destroyed = 1;
 }
@@ -724,6 +762,8 @@ ngx_close_connection(ngx_connection_t *c)
 
 int ngx_stub_connect_mode;
 int ngx_stub_so_error;
+int ngx_stub_connect_auto_post;
+int ngx_stub_connect_send_stall;
 struct sockaddr_storage ngx_stub_connect_addrs[NGX_STUB_MAX_ATTEMPTS];
 ngx_stub_conn_t *ngx_stub_connect_conns[NGX_STUB_MAX_ATTEMPTS];
 int ngx_stub_connect_count;
@@ -743,6 +783,8 @@ ngx_stub_connect_reset(void)
     }
     ngx_stub_connect_mode = 0;
     ngx_stub_so_error = 0;
+    ngx_stub_connect_auto_post = 0;
+    ngx_stub_connect_send_stall = 0;
     ngx_stub_connect_count = 0;
     ngx_memzero(ngx_stub_connect_addrs, sizeof(ngx_stub_connect_addrs));
     ngx_memzero(ngx_stub_connect_conns, sizeof(ngx_stub_connect_conns));
@@ -804,7 +846,22 @@ ngx_event_connect_peer(ngx_peer_connection_t *pc)
         ngx_stub_connect_conns[ngx_stub_connect_count] = up;
     }
     ngx_stub_connect_count++;
-    return ngx_stub_connect_mode == 1 ? NGX_OK : NGX_AGAIN;
+    if (ngx_stub_connect_send_stall) {
+        up->send_stall = 1;
+    }
+    if (ngx_stub_connect_mode == 1) {
+        return NGX_OK;
+    }
+    /* NGX_AGAIN：对齐真实 ngx_event_connect_peer，异步连接立即把
+     * read/write 事件注册到事件后端（active）；ngx_stub_connect_auto_post
+     * 非零时再自动投递（连接完成通知），默认仍由测试手工驱动完成时机。 */
+    (void) ngx_handle_read_event(up->c.read, 0);
+    (void) ngx_handle_write_event(up->c.write, 0);
+    if (ngx_stub_connect_auto_post) {
+        ngx_stub_post_event(up->c.read);
+        ngx_stub_post_event(up->c.write);
+    }
+    return NGX_AGAIN;
 }
 
 /* ================= resolver ================= */

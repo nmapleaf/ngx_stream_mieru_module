@@ -79,6 +79,16 @@ void ngx_stub_handle_reset(void);
 
 /* posted 队列查询：指定事件是否仍在队列中。 */
 int ngx_stub_posted_has(ngx_event_t *ev);
+/* posted 队列中指定事件的实例数（post 去重后应为 0 或 1）。 */
+int ngx_stub_posted_count(ngx_event_t *ev);
+
+/* NGX_AGAIN 拨号语义旋钮：非零时 ngx_event_connect_peer 在异步连接上
+ * 自动投递 read/write 事件到 posted 队列（默认 0：只注册不投递，
+ * 连接完成时机仍由测试手工驱动，对齐既有测试的 dp_complete_connect）。 */
+extern int ngx_stub_connect_auto_post;
+/* 非零时新创建的 upstream stub 连接 send 立即停滞（返回 NGX_AGAIN），
+ * 用于同步拨号（NGX_OK）路径下注入发送背压。 */
+extern int ngx_stub_connect_send_stall;
 
 /* ngx_snprintf 不自动补 NUL 模式：模拟真实 nginx 行为。 */
 extern int ngx_stub_snprintf_no_nul;
