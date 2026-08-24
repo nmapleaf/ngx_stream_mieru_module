@@ -10,6 +10,14 @@ the second instance. This auditor keeps each birth as a DISTINCT instance
 keyed by (birth_line, pid) and correlates it with the NEXT matching exit
 record after its birth line, so every instance is independently verified.
 
+Exit records are consumed ONE-TO-ONE per PID: an exit matched to a birth
+is removed from the candidate pool and cannot match a later birth of the
+same PID. Additionally, an instance's exit must fall between its birth
+line and the next birth of the same PID — if the only exit is at or after
+the next birth, the earlier instance is judged missing-exit (not
+exited-0). This prevents the false-green where instance A (missing exit)
+and instance B (same PID, normal exit) both match B's exit record.
+
 It also cross-checks "still alive" assertions: a (pid, starttime) pair is
 asserted NOT to be currently alive (proc starttime match defeats PID-reuse
 false-alive), and "must-include" pids (pgrep-sighted workers) warn if no
@@ -103,21 +111,49 @@ def main():
     for line, pid, code in exits:
         exits_by_pid.setdefault(pid, []).append((line, code))
 
+    # 定向修复 Bug 2：退出记录必须一对一消费，且某实例的退出必须位于
+    # 其 birth 与下一次同 PID birth 之间。旧代码独立查找 birth_line 之后
+    # 的第一个 exit，不消费——同 PID 实例 A 缺退出行时，实例 B 的退出行
+    # 同时匹配 A 和 B，两实例均判 exited-0（假绿）。
+    # 修复：每个 PID 维护退出消费指针；逐实例查找第一个未消费且在
+    # (birth_line, next_birth_line) 区间内的退出记录，找到即消费（指针
+    # 前移），不再对后续实例可见。无匹配则判 missing-exit。
+    # 预计算每个 birth 的下一次同 PID birth 行号
+    birth_next = {}  # birth_line -> next_birth_line or None
+    pid_birth_lines = {}
+    for bl, pid in births:
+        pid_birth_lines.setdefault(pid, []).append(bl)
+    for pid, lines in pid_birth_lines.items():
+        for i, bl in enumerate(lines):
+            birth_next[bl] = lines[i + 1] if i + 1 < len(lines) else None
+
+    exit_ptrs = {}  # pid -> next index to check in exits_by_pid[pid]
     pass_n = 0
     fail_n = 0
     seen_pids = set()
 
     for birth_line, pid in births:
         seen_pids.add(pid)
-        # 找 birth_line 之后的第一个匹配退出记录（按行号顺序）
+        next_bl = birth_next.get(birth_line)
         candidates = exits_by_pid.get(pid, [])
+        ptr = exit_ptrs.get(pid, 0)
         exit_line = None
         exit_code = None
-        for el, ec in candidates:
-            if el > birth_line:
-                exit_line = el
-                exit_code = ec
+        while ptr < len(candidates):
+            el, ec = candidates[ptr]
+            if el <= birth_line:
+                # 退出在 birth 之前（或同行），属上一实例残留，跳过
+                ptr += 1
+                continue
+            if next_bl is not None and el >= next_bl:
+                # 退出属于下一次同 PID 实例，本实例缺退出
                 break
+            # 命中：消费此退出记录（指针前移，不再对后续实例可见）
+            exit_line = el
+            exit_code = ec
+            ptr += 1
+            break
+        exit_ptrs[pid] = ptr
         if exit_line is None:
             status = "missing-exit"
         elif exit_code == 0:

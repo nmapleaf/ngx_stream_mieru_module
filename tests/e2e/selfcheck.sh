@@ -54,6 +54,10 @@ pid_alive() { # <pid>
 }
 
 # 有界等待子进程退出（Major 3，修复轮 4）：超时 SIGKILL，绝不无界阻塞。
+# 定向修复 Bug 3：SIGKILL 后立即无期限 wait 仍可永久阻塞——进程处于
+# 不可中断睡眠（D 状态）时 SIGKILL 不会立即生效，wait 会一直挂着。
+# 修复：SIGKILL 后做第二段有界 pid_alive 轮询（3s），确认进程真正退出
+# （变僵尸/消失）后才 wait 收割，避免无界阻塞。
 # 返回子进程退出码。
 bounded_wait() { # <pid> <timeout_sec>
     local p=$1 tmo=$2 i rc=0
@@ -63,6 +67,11 @@ bounded_wait() { # <pid> <timeout_sec>
     done
     if pid_alive "$p"; then
         kill -KILL "$p" 2>/dev/null
+        # 第二段有界轮询：确认 SIGKILL 生效后再 wait，避免无界阻塞
+        for i in $(seq 1 30); do
+            pid_alive "$p" || break
+            sleep 0.1
+        done
         wait "$p" 2>/dev/null
         return 137
     fi
@@ -72,6 +81,9 @@ bounded_wait() { # <pid> <timeout_sec>
 
 # 有界等待 relay 退出（Major 3，修复轮 4）：relay 屏障若回归死锁，绝不让
 # 自检永久阻塞。超时 SIGKILL 记 FAIL。返回 relay 退出码。
+# 定向修复 Bug 3：与 bounded_wait 同类问题——SIGKILL 后立即无期限 wait
+# 仍可永久阻塞。修复：SIGKILL 后做第二段有界 pid_alive 轮询（3s），
+# 确认进程退出后才 wait。
 relay_bounded_wait() { # <pid> <timeout_sec> <name>
     local p=$1 tmo=$2 name=$3 rc=0
     for i in $(seq 1 $((tmo * 10))); do
@@ -80,8 +92,13 @@ relay_bounded_wait() { # <pid> <timeout_sec> <name>
     done
     if pid_alive "$p"; then
         kill -KILL "$p" 2>/dev/null
-        wait "$p" 2>/dev/null
+        # 第二段有界轮询：确认 SIGKILL 生效后再 wait，避免无界阻塞
+        for i in $(seq 1 30); do
+            pid_alive "$p" || break
+            sleep 0.1
+        done
         bad "$name：relay $p 未在 ${tmo}s 内退出，已 SIGKILL（屏障回归死锁）"
+        wait "$p" 2>/dev/null
         return 137
     fi
     wait "$p" 2>/dev/null || rc=$?
@@ -191,8 +208,12 @@ fi
 rc=0
 timeout 10 python3 "$SCRIPT_DIR/raw_probe.py" --host 127.0.0.1 --port "$P_BLAST" \
     --send-file "$SC_DIR/send.bin" --max-bytes 0 > /dev/null 2>&1 || rc=$?
-[ "$rc" -eq 124 ] && rc=2  # timeout 也判为拒绝路径
-if [ "$rc" -eq 2 ]; then
+# 定向修复 Bug 3：rc=124（超时）必须判 FAIL，绝不转换为参数拒绝成功。
+# 旧代码 `[ rc=124 ] && rc=2` 把 --max-bytes 0 挂死 10s 后的 timeout 当
+# 作"拒绝路径"PASS——假绿。修复：只有真正的 argparse 拒绝（rc=2）才 PASS。
+if [ "$rc" -eq 124 ]; then
+    bad "maxbytes：--max-bytes 0 探测整体超时挂死（rc=124），绝非拒绝路径"
+elif [ "$rc" -eq 2 ]; then
     ok "maxbytes：非正值被拒绝（rc=2）"
 else
     bad "maxbytes：--max-bytes 0 期望 rc=2，实得 rc=$rc"

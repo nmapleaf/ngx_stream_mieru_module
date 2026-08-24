@@ -624,10 +624,20 @@ record_worker_st() { # <pid>
 # 短命 worker 也不会漏）；按 reload 日志边界分代。注意：sort -u 按 PID
 # 去重会丢失 PID 复用实例——退出码逐实例核验请用 worker_audit.py。
 log_workers() { # <from_line> <to_line|空=EOF>
-    local range="${1},$p"
+    # 定向修复 Bug 1：EOF 路径写 "${1},$p" 时 $p 被 shell 展开为变量
+    # （空或遗留全局值），sed 收到无效地址静默失败，管道无 pipefail 导致
+    # 空 PID 集合被当正常结果——"master 退出后重读 EOF 取并集"实际未生效。
+    # 修复：转义 $ 使 sed 收到 "N,$p"（$=末行，p=打印）；检查 sed 返回码，
+    # 失败时输出诊断并返回非零，禁止静默空结果。
+    local range="${1},\$p"
     [ -n "${2:-}" ] && range="$1,$2p"
-    sed -n "$range" "$RUN_DIR/nginx-error.log" 2>/dev/null \
-        | grep -oE 'start worker process [0-9]+' | awk '{print $NF}' | sort -u
+    local out rc
+    out=$(sed -n "$range" "$RUN_DIR/nginx-error.log" 2>/dev/null) || {
+        rc=$?
+        echo "log_workers: sed 失败 rc=$rc range='$range' (日志不存在或范围无效)" >&2
+        return $rc
+    }
+    printf '%s' "$out" | grep -oE 'start worker process [0-9]+' | awk '{print $NF}' | sort -u
 }
 
 # log_inode_size（Major 4）：返回 "<inode> <bytes>"，用于日志边界绑定——

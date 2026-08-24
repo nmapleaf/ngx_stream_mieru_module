@@ -219,3 +219,87 @@ RUN3: 自检 PASS=15 FAIL=0；e2e PASS=53 FAIL=0 rc=0
 
 - 断言数由 51 增至 53（新增：日志完整性 ×2、worker 逐实例退出码核验 ×2；reload/quit 旧的逐 PID grep 核对被 worker_audit 替代）。自检由 12 项增至 15 项（新增：pidfd_send_signal 方法追踪、核对后目标退出返回 gone、部分发送红面）。
 - 退出后五个端口全部释放、无本轮残留进程；`bash -n` / `py_compile` 通过；`make test` 全绿。
+
+---
+
+# 定向修复（用户拍板）：三项真实 bug
+
+用户裁定只修第 4 轮复审中的三个假绿通道 bug，其余审查发现记技术债务不动代码。以下为逐项修复与红绿证据。
+
+## Bug 1（sed $p 展开）
+
+**文件**：`tests/e2e/run_e2e.sh` `log_workers` 函数
+
+**根因**：EOF 路径写 `local range="${1},$p"`，双引号内 `$p` 被 shell 当变量展开（空或遗留全局值），sed 收到无效地址 `"4,"` 而非预期的 `"4,$p"`（$=末行, p=打印）。错误被 `2>/dev/null` 吞掉、管道无 pipefail，下游 grep/awk/sort 静默返回空集合——"master 退出后重读 EOF 取并集"实际从未生效，SIGQUIT 后诞生的短命 worker 漏核。
+
+**修复**：`range="${1},\$p"`（转义 $ 使 sed 收到 `N,$p`）；sed 输出捕获到变量后检查返回码，失败时输出诊断到 stderr 并 return 非零，禁止静默空结果。
+
+**红绿验证**：构造"前 3 行旧代 worker + reload 边界后追加 2 行新代 worker"日志夹具。旧代码 `range="4,"` → sed 失败 → 重读仍为空（假绿）；新代码 `range="4,$p"` → 重读取到追加行 200/201。
+
+```
+旧代码重读结果: ''（仍为空——'master 退出后重读 EOF' 未生效）
+新代码重读结果: '200\n201'（取到追加的 200/201）
+PASS: Bug 1 红绿验证——旧代码 EOF 快照为空（假绿），新代码取到追加行 200/201
+```
+
+## Bug 2（worker_audit 退出记录不消费不配对）
+
+**文件**：`tests/e2e/worker_audit.py` 主循环
+
+**根因**：每个 birth 独立查找 `birth_line` 之后的第一个 exit，不消费退出记录——同 PID 实例 A（缺退出行）与实例 B（正常退出）同时匹配 B 的退出行，两实例均判 exited-0（假绿）。
+
+**修复**：退出记录一对一消费。每个 PID 维护退出消费指针；逐实例查找第一个未消费且在 `(birth_line, next_birth_line)` 区间内的退出记录，找到即消费（指针前移，不再对后续实例可见）。退出在 birth 之前/同行的跳过；退出 >= 下一次同 PID birth 的不消费（属于下一实例）。无匹配则判 missing-exit。
+
+**红绿验证**：构造夹具 `start 100 / start 100 / 100 exited code 0`（实例 A birth=L1 缺退出，实例 B birth=L3 正常退出 L4）。旧代码两实例均 exited-0（假绿）；新代码 A 判 missing-exit（FAIL）、B 判 exited-0。
+
+```
+RED:   实例 A: exited-0（应 missing-exit，旧代码假绿）  实例 B: exited-0  ← 假绿
+GREEN: pid=100 birth=1 exit=- status=missing-exit
+       pid=100 birth=3 exit=4 code=0 status=exited-0
+PASS: Bug 2 红绿验证——旧代码两实例均 exited-0（假绿），新代码 A 判 missing-exit（FAIL）
+```
+
+## Bug 3（selfcheck rc=124 误判 + bounded_wait SIGKILL 后无界 wait）
+
+**文件**：`tests/e2e/selfcheck.sh`
+
+### Bug 3a：rc=124 被转为 rc=2 当 PASS
+
+**根因**：maxbytes 红路径 `[ "$rc" -eq 124 ] && rc=2`——`--max-bytes 0` 若因回归挂死 10s 触发 timeout（rc=124），被转为 rc=2 当作"参数拒绝"PASS，假绿。
+
+**修复**：rc=124 明确判 FAIL（超时挂死绝非拒绝路径），只有真正的 argparse 拒绝（rc=2）才 PASS。
+
+### Bug 3b：SIGKILL 后立即无界 wait 可永久阻塞
+
+**根因**：`bounded_wait` 和 `relay_bounded_wait` 在 SIGKILL 后立即 `wait "$p"`——进程处于不可中断睡眠（D 状态）时 SIGKILL 不会立即生效，wait 永久阻塞。
+
+**修复**：SIGKILL 后做第二段有界 `pid_alive` 轮询（3s = 30×0.1s），确认进程真正退出（变僵尸/消失）后才 `wait` 收割。
+
+**红绿验证**：
+
+- Part A：旧代码 `rc=124 -> rc=2 -> PASS`（假绿）；新代码 `rc=124 -> FAIL`、`rc=2 -> PASS`。
+- Part B：新代码 SIGKILL 路径 rc=137，第二段轮询确认退出后才 wait；外层 timeout(10s) 未触发（rc=137 非 124），证明有界等待不阻塞。
+
+```
+Part A: 旧代码判定: PASS（rc=124 被转为 rc=2 当拒绝路径）← 假绿
+        新代码判定: FAIL（rc=124 = 超时挂死，绝非拒绝路径）
+Part B: 新代码 SIGKILL 路径: rc=137，第二段轮询确认退出后才 wait
+        外层 timeout(10s) rc=137（非124=未超时，证明有界等待不阻塞）
+PASS: Part A 旧代码 rc=124 假绿、新代码判 FAIL；Part B 新代码 SIGKILL 后有界轮询再 wait
+```
+
+## 重跑验证
+
+```
+selfcheck: PASS=15 FAIL=0 rc=0
+    maxbytes：非正值被拒绝（rc=2）  ← Bug 3a 修复后正确判 PASS
+    pidfd_sig / partial-send 等 15 项全绿
+
+e2e: PASS=53 FAIL=0 rc=0
+    reload 旧代 worker 审计：pid=2019909 birth=7 exit=27 code=0 exited-0（PASS=2 FAIL=0）
+    quit 新代 worker 审计：pid=2020436 birth=22 exit=36 code=0 exited-0（PASS=2 FAIL=0）
+      ← log_workers EOF 重读生效（Bug 1 修复），worker_audit 一对一消费（Bug 2 修复）
+    module sha256=1578702e…bf67（生产代码零改动）
+```
+
+生产代码（src/）零改动，模块 sha256 与修复轮 1-4 完全相同。`bash -n` / `py_compile` 通过。
