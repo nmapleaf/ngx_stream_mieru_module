@@ -38,7 +38,7 @@
 - **README 构建/配置/限制**：已补齐。v1 仅 TCP、单 worker；UDP/QUOTA/v2 计划已标注。
 - **LICENSE 核实**：原仓库无 LICENSE 文件，已新增 GPL-3.0（对齐 mieru 上游，衍生作品）。
 - **计划文档完成项勾选**：见下方"自检"。
-- **`git log --oneline` 整洁性**：任务前基线 51 个提交，当前 53 个（含本任务 `db07758` + `5ddcf60`），全部 Conventional Commits 祈使句格式。
+- **`git log --oneline` 整洁性**：任务前基线 51 个提交，当前 54 个（含本任务 `db07758` + `5ddcf60` + `483c83a`），全部 Conventional Commits 祈使句格式。
 - **已知技术债务（任务 13 用户拍板接受）未遗忘**：e2e harness 进程管理理论加固项（组级 kill 复用窗口 / 日志 inode 前缀哈希原子性 / relay setup-error 全局标志 / pidfd gone 用例同步点 / FakeDst sendall 仿真 / selfcheck 闭环手刻分支 / 报告覆盖范围表述）。README/docs 中不列（按拍板），本报告确认。核心约束未违反：`src/mieru_*.c` libc-only；`-Wall -Wextra -Werror -std=c11`；`make test` 全绿（含 ASan/UBSan）。
 
 ## 自检记录
@@ -116,7 +116,7 @@
 
 ### Minor 3：提交计数
 
-- 报告第 41 行修正为"任务前基线 51，当前 53"。
+- 报告第 41 行修正为"任务前基线 51，当前 54"。
 
 ### 附加项：第三方许可证说明
 
@@ -127,4 +127,66 @@
 - `make test` → rc=0（12 二进制全绿）
 - `fuzz/bin/fuzz_segment --selftest` → PASS
 - `fuzz/bin/fuzz_segment --corpus fuzz/corpus --duration 300 --max-len 70000 --rss-limit 512 --seed 0xC0FFEE11` → execs=1517600 elapsed=300s 0 crash
+- 约束遵守：`src/mieru_*.c` 逻辑未改（仅 fuzz/ 与 README/文档/计划变更）
+
+---
+
+## 修复轮 2
+
+审查发现 5 Major + 4 Minor，全部修复。
+
+### Major 1：README 配置示例补 load_module、域名示例修正、MTU 如实说明
+
+- nginx.conf 示例顶部补 `load_module /opt/.../ngx_stream_mieru_module.so;`，并附说明：本模块仅动态模块，缺 load_module 会报 unknown directive。
+- `mieru_egress_deny domain .internal` 改为 `domain internal`——`.internal` 以 `.` 开头会被 `mieru_egress.c` 校验拒绝（domains[i][0] == '.' goto invalid）。
+- `mieru_mtu` 说明从“段大小上限（字节）”改为“配置时校验并保留，当前版本未用于段大小限制（StreamTransport 不受 MTU 约束）”——对齐 `mieru_mux.c:509` 的 `(void)m->mtu` 实际行为。
+
+### Major 2：README ASan/UBSan 命令改为先 clean
+
+- 改变 CFLAGS 不会使已有 `tests/bin/*` 自动重建。README ASan/UBSan 命令改为先 `make -C tests clean` 再带 sanitizer 的 `make test`，并加说明文字。
+
+### Major 3：fuzz g_last_input heap overflow 修复
+
+- 原样回放 seed 时 `g_last_input` 仅 `max_input` 字节但按原始 seed 长度复制：`--max-len 1` 配合 229/995 字节 stream seed 会 heap overflow。
+- 修复：回放用 `min(seed.len, max_input)`，同时传入 harness 的长度也截断到 `max_input`，不再绕过 `--max-len`。
+
+### Major 4：fuzz duration/RSS 检查假绿修复
+
+- `monotonic_ms()` 在 `clock_gettime` 失败时返回 0 可致立即结束或无期限运行。修复：失败时 `fprintf` + `exit(1)`。
+- `rss_over_limit()` 在 `/proc/self/status` 打开或 VmRSS 解析失败时静默返回 0（禁用限制）。修复：失败时 `fprintf` + `exit(1)`。
+- RSS 超限只 break 后仍回放 seeds、打印“0 crash”并返回 0。修复：设置 `rss_exceeded` 标志，跳过 seed 回放，不打印成功结论，返回非零。
+
+### Major 5：crash handler 信号安全修复
+
+- 原 `crash_handler` 在信号上下文调用 SHA/snprintf/fopen/fwrite/fclose/fprintf（非异步信号安全）；安装 SIGSEGV/SIGBUS handler 覆盖 ASan handler，重置 SIG_DFL 重发不恢复 ASan 诊断。
+- 修复：移除全部信号 handler（SIGABRT/SIGSEGV/SIGBUS），改用 `__sanitizer_set_death_callback`（官方 sanitizer 机制，在 sanitizer 许可语境中运行，文件 I/O 安全）。声明为 weak symbol 以兼容非 sanitizer 构建。
+
+### Minor 1：splice selftest 精确字节断言 + 两种构建模式
+
+- 抽出 `splice_within()` helper（可指定 from/span/at），mutator case 4 改为调用它。
+- 新增 `run_splice_selftest()`：固定边界 + 精确输出字节 `memcmp` 断言（3 个用例：中间插入、头部插入、无效参数 no-op）。
+- `run_splice_selftest()` 在 `#ifdef FUZZ_STANDALONE` 之外定义，`LLVMFuzzerInitialize` 调用它——两种构建模式（standalone + libFuzzer）均运行 splice selftest，失败即 abort。
+
+### Minor 2：seedgen le_payload 注释修正
+
+- 文件头注释原写“the low-entropy decode path is still exercised when mutation flips the protocol byte”与真实调用链矛盾（AEAD 先于 low-entropy decode，会先拒绝）。修正为：这些是 codec 层 payload 样本，当前 mux fuzz 不消费到 decoder，low-entropy decode path NOT exercised by current corpus。
+- 内联注释同步修正。
+
+### Minor 3：build.sh 注释 + 提交计数
+
+- `build.sh` 第 16 行注释 `FUZZ_MAX_EXEC (default 1000000)` 修正为 `100000000`（对齐实际代码 `FUZZ_MAX_EXEC=${FUZZ_MAX_EXEC:-100000000}`）。
+- 报告第 41 行提交计数从“当前 53”修正为“当前 54”（修复轮 1 提交 `483c83a` 已计入）。
+
+### Minor 4：计划文档 docs/operation.md 引用修正
+
+- 计划文档第 685 行任务 13 步骤 6 引用不存在的 `docs/operation.md`。改为引用实际使用的 `tests/e2e/` 排障流程（客户端 DEBUG 日志在 `build/e2e/run/` + nginx error_log debug）。
+
+### 验证
+
+- `make test` → rc=0（12 二进制全绿）
+- `make -C tests clean && make test CFLAGS="... -fsanitize=address,undefined"` → rc=0（ASan/UBSan 全绿）
+- `fuzz/bin/fuzz_segment --selftest` → splice selftest PASS + mutator selftest PASS
+- `fuzz/bin/fuzz_segment --corpus fuzz/corpus --duration 300 --max-len 70000 --rss-limit 512 --seed 0xC0FFEE11` → execs=1544496 elapsed=300s 0 crash rc=0
+- `--max-len 1` 回放 229/995 字节 seed → 0 crash rc=0（无 heap overflow）
+- RSS 超限场景 `--rss-limit 1` → “FAIL — RSS limit exceeded” rc=1（非零退出，不打印成功结论）
 - 约束遵守：`src/mieru_*.c` 逻辑未改（仅 fuzz/ 与 README/文档/计划变更）

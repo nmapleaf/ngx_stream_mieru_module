@@ -13,15 +13,16 @@
  * small probes; they exercise the unmarshal path directly when mutation
  * combines them with a nonce prefix.
  *
- * Known coverage gap (Major 4): the goldvec stream fixture does not contain
+ * Known coverage gap: the goldvec stream fixture does not contain
  * low-entropy (dataC2SLowEntropy / dataS2CLowEntropy) wire segments, and the
- * low_entropy_vectors are encoded payloads without a full wire frame (nonce +
- * encrypted metadata). To fuzz low-entropy decode with legally encrypted
- * input, a custom mutator that decrypts → mutates metadata → re-encrypts
- * would be needed. This is declared as a known limitation; the low-entropy
- * decode path is still exercised when mutation flips the protocol byte of a
- * valid data segment to the low-entropy type, but such inputs will fail AEAD
- * or metadata validation rather than reaching a valid low-entropy decode.
+ * low_entropy_vectors are codec-layer encoded payloads without a full wire
+ * frame (nonce + encrypted metadata). The current mux fuzz target feeds
+ * bytes to mieru_mux_input, which runs AEAD open before any low-entropy
+ * decode — these payload samples cannot reach the decoder because the AEAD
+ * layer rejects them first. True low-entropy wire coverage requires a custom
+ * mutator that decrypts → mutates metadata → re-encrypts. This is declared
+ * as a known limitation; the low-entropy decode path is NOT exercised by
+ * the current corpus.
  *
  * Usage: seedgen <corpus_dir>
  * Each file is a distinct wire frame the mux can consume as one input. */
@@ -122,12 +123,12 @@ int main(int argc, char **argv)
         }
     }
 
-    /* Low-entropy encoded payload vectors: these are the low-entropy encoded
-     * payloads (not full wire frames). They serve as probes for the
-     * low-entropy decode path when mutation wraps them with a metadata prefix.
-     * NOTE: these are not legally encrypted — the AEAD layer will reject them
-     * before low-entropy decode runs. True low-entropy wire coverage requires
-     * a custom mutator (see file header). */
+    /* Low-entropy encoded payload vectors: these are codec-layer encoded
+     * payloads (not full wire frames). They are included as corpus samples
+     * for the mutator to recombine, but the current mux fuzz target cannot
+     * consume them through to the low-entropy decoder — the AEAD layer
+     * rejects them first because they are not legally encrypted. True
+     * low-entropy wire coverage requires a custom mutator (see file header). */
     for (i = 0; i < sizeof(goldvec_low_entropy_vectors) /
                      sizeof(goldvec_low_entropy_vectors[0]); i++) {
         char name[64];

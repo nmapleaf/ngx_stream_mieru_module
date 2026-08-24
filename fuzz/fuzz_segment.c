@@ -18,7 +18,14 @@
  * / replay / mux allocation, handler/time setup) are bugs in the test harness,
  * not protocol errors — they abort immediately. Only mieru_mux_input protocol
  * errors (decrypt failure, malformed metadata, etc.) are treated as normal
- * fuzz outcomes (return 0 so the fuzzer continues). */
+ * fuzz outcomes (return 0 so the fuzzer continues).
+ *
+ * Crash artifact saving: uses __sanitizer_set_death_callback (the official
+ * sanitizer-provided mechanism) instead of signal handlers. This avoids
+ * overriding ASan's SIGSEGV/SIGBUS diagnostics and avoids calling
+ * non-async-signal-safe functions (SHA, snprintf, fopen, fwrite) from a
+ * signal handler context. The death callback runs in a sanitizer-permitted
+ * context where file I/O is safe. */
 #define _POSIX_C_SOURCE 200809L
 
 #include <stddef.h>
@@ -39,12 +46,97 @@ static mieru_user_table_t *g_users;
  * harness never accumulates state because the mux is rebuilt per call. */
 static uint8_t g_drain[4096];
 
+/* Splice-within helper: copy 'span' bytes from buf+from and insert them at
+ * buf+at. The buffer grows by 'span' bytes. Returns the new length.
+ * Caller must ensure from+span <= *len, at <= *len, and *len+span <= cap.
+ * Extracted from the mutator (case 4) so the selftest can exercise it with
+ * fixed boundaries and exact byte assertions in both build modes. */
+static size_t splice_within(uint8_t *buf, size_t len, size_t cap,
+                            size_t from, size_t span, size_t at)
+{
+    uint8_t tmp[8];
+
+    if (from + span > len || at > len || len + span > cap || span == 0) {
+        return len; /* no-op on invalid params */
+    }
+    if (span > sizeof(tmp)) {
+        span = sizeof(tmp);
+    }
+    memcpy(tmp, buf + from, span);
+    memmove(buf + at + span, buf + at, len - at);
+    memcpy(buf + at, tmp, span);
+    return len + span;
+}
+
+/* Selftest for the splice_within helper: fixed boundaries + exact output
+ * byte assertions. Available in both build modes (standalone and libFuzzer).
+ * Returns 0 on success, 1 on failure. */
+static int run_splice_selftest(void)
+{
+    /* Test 1: buf=[41 42 43 44], splice 2 bytes from pos 1 to pos 3.
+     * Expected: [41 42 43 42 43 44] (len=6). */
+    uint8_t buf1[16];
+    size_t len1;
+    static const uint8_t exp1[] = {0x41,0x42,0x43,0x42,0x43,0x44};
+
+    memset(buf1, 0, sizeof(buf1));
+    buf1[0] = 0x41; buf1[1] = 0x42; buf1[2] = 0x43; buf1[3] = 0x44;
+    len1 = splice_within(buf1, 4, sizeof(buf1), 1, 2, 3);
+    if (len1 != 6 || memcmp(buf1, exp1, 6) != 0) {
+        fprintf(stderr,
+                "fuzz: splice selftest FAIL test1 — len=%zu buf=[%02x %02x %02x %02x %02x %02x]\n",
+                len1, buf1[0], buf1[1], buf1[2], buf1[3], buf1[4], buf1[5]);
+        return 1;
+    }
+
+    /* Test 2: buf=[10 20 30], splice 1 byte from pos 1 to pos 0.
+     * Expected: [20 10 20 30] (len=4). */
+    {
+        uint8_t buf2[16];
+        size_t len2;
+        static const uint8_t exp2[] = {0x20,0x10,0x20,0x30};
+
+        memset(buf2, 0, sizeof(buf2));
+        buf2[0] = 0x10; buf2[1] = 0x20; buf2[2] = 0x30;
+        len2 = splice_within(buf2, 3, sizeof(buf2), 1, 1, 0);
+        if (len2 != 4 || memcmp(buf2, exp2, 4) != 0) {
+            fprintf(stderr,
+                    "fuzz: splice selftest FAIL test2 — len=%zu buf=[%02x %02x %02x %02x]\n",
+                    len2, buf2[0], buf2[1], buf2[2], buf2[3]);
+            return 1;
+        }
+    }
+
+    /* Test 3: invalid params — should be no-op (len unchanged). */
+    {
+        uint8_t buf3[16] = {0xFF};
+        size_t len3 = splice_within(buf3, 1, sizeof(buf3), 0, 8, 0);
+        if (len3 != 1) {
+            fprintf(stderr,
+                    "fuzz: splice selftest FAIL test3 — len=%zu expected 1\n",
+                    len3);
+            return 1;
+        }
+    }
+
+    fprintf(stderr, "fuzz: splice selftest PASS\n");
+    return 0;
+}
+
 int LLVMFuzzerInitialize(int *argc, char ***argv)
 {
     uint8_t hashed[MIERU_SHA256_LEN];
 
     (void)argc;
     (void)argv;
+
+    /* Run splice selftest on every fuzzer start (both build modes) to catch
+     * mutator bugs early. Abort on failure — a broken mutator invalidates all
+     * fuzz results. */
+    if (run_splice_selftest() != 0) {
+        abort();
+    }
+
     mieru_hash_password(goldvec_stream_vector.username,
                         goldvec_stream_vector.password, hashed);
     g_users = mieru_user_table_new(NULL, 0);
@@ -139,8 +231,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
  * Loads seed files from a corpus directory, runs each through the harness, then
  * mutates seeds with byte-level operators for a bounded duration or execution
  * count. Duration (monotonic clock) is the primary termination condition.
- * ASan/UBSan abort on any memory error — that is the crash signal. A signal
- * handler saves the crashing input to crash-<sha256prefix> before re-raising.
+ * ASan/UBSan abort on any memory error — that is the crash signal. Crash
+ * artifacts are saved via __sanitizer_set_death_callback (the official
+ * sanitizer callback), not signal handlers, so ASan's own SIGSEGV/SIGBUS
+ * diagnostics are preserved.
  * No coverage guidance, so this is a smoke run, not a full fuzz campaign. */
 
 #include <dirent.h>
@@ -179,22 +273,32 @@ static uint32_t xorshift32(uint32_t *state)
     return x;
 }
 
-/* Monotonic wall-clock in milliseconds. */
+/* Monotonic wall-clock in milliseconds.
+ * Infrastructure-failure policy (Major 4 fix): clock_gettime failure is a
+ * harness bug, not a normal condition. Exit non-zero instead of returning 0
+ * (which could cause infinite running or immediate false termination). */
 static uint64_t monotonic_ms(void)
 {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return 0;
+        fprintf(stderr,
+                "fuzz: clock_gettime(CLOCK_MONOTONIC) failed — harness bug\n");
+        exit(1);
     }
     return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
 }
 
-/* Save crash artifact: crash-<sha256prefix>.<pid> */
-static void save_crash_artifact(void)
+/* Death callback: invoked by the sanitizer runtime before aborting on a
+ * detected error. This runs in a sanitizer-permitted context (not a signal
+ * handler) where file I/O and library calls are safe. Replaces the old
+ * SIGSEGV/SIGBUS/SIGABRT signal handlers which called non-async-signal-safe
+ * functions and overrode ASan's own signal handling. */
+static void sanitizer_death_cb(void)
 {
     char path[256];
     uint8_t digest[MIERU_SHA256_LEN];
     char hex[41]; /* first 20 bytes = 40 hex chars + NUL */
+    FILE *fp;
 
     if (g_last_input == NULL || g_last_input_len == 0) {
         return;
@@ -205,7 +309,7 @@ static void save_crash_artifact(void)
     }
     snprintf(path, sizeof(path), "%s/crash-%s.%d", g_crash_dir, hex,
              (int)getpid());
-    FILE *fp = fopen(path, "wb");
+    fp = fopen(path, "wb");
     if (fp != NULL) {
         fwrite(g_last_input, 1, g_last_input_len, fp);
         fclose(fp);
@@ -213,14 +317,9 @@ static void save_crash_artifact(void)
     }
 }
 
-static void crash_handler(int sig)
-{
-    (void)sig;
-    save_crash_artifact();
-    /* Restore default handler and re-raise so ASan's diagnostic prints. */
-    signal(sig, SIG_DFL);
-    raise(sig);
-}
+/* Weak symbol: only available when compiled with sanitizers (-fsanitize).
+ * Declared weak so the binary links without it in a non-sanitizer build. */
+extern void __sanitizer_set_death_callback(void (*)(void)) __attribute__((weak));
 
 /* Compare function for qsort of filename strings. */
 static int cmp_str(const void *a, const void *b)
@@ -416,21 +515,11 @@ static size_t mutate(const uint8_t *src, size_t src_len, uint8_t *dst,
                     size_t from = xorshift32(rng) % (len - 4);
                     size_t span = 1 + (xorshift32(rng) % 4);
                     size_t at = xorshift32(rng) % len;
-                    uint8_t tmp[8];
                     if (from + span > len) {
                         span = len - from;
                     }
-                    if (span > sizeof(tmp)) {
-                        span = sizeof(tmp);
-                    }
-                    /* Save the source region before memmove shifts it. */
-                    memcpy(tmp, dst + from, span);
-                    memmove(dst + at + span, dst + at, len - at);
-                    memcpy(dst + at, tmp, span);
-                    len += span;
-                    if (len > dst_cap) {
-                        len = dst_cap;
-                    }
+                    len = splice_within(dst, len, dst_cap,
+                                         from, span, at);
                 }
                 break;
             case 5: /* insert one random byte at random position */
@@ -536,23 +625,36 @@ static int run_selftest(void)
     return 0;
 }
 
-/* Check RSS against limit by reading /proc/self/status. Returns 1 if over. */
+/* Check RSS against limit by reading /proc/self/status. Returns 1 if over.
+ * Infrastructure-failure policy (Major 4 fix): if /proc/self/status cannot
+ * be opened or VmRSS cannot be parsed, exit non-zero rather than silently
+ * disabling the RSS limit — a missing /proc is a harness environment bug. */
 static int rss_over_limit(unsigned long limit_mb)
 {
     FILE *fp = fopen("/proc/self/status", "r");
     char line[256];
     unsigned long vmsize_kb = 0;
+    int found = 0;
 
     if (fp == NULL) {
-        return 0; /* Can't check — don't false-positive. */
+        fprintf(stderr,
+                "fuzz: cannot open /proc/self/status — harness bug\n");
+        exit(1);
     }
     while (fgets(line, sizeof(line), fp) != NULL) {
         if (strncmp(line, "VmRSS:", 6) == 0) {
-            sscanf(line + 6, "%lu", &vmsize_kb);
+            if (sscanf(line + 6, "%lu", &vmsize_kb) == 1) {
+                found = 1;
+            }
             break;
         }
     }
     fclose(fp);
+    if (!found) {
+        fprintf(stderr,
+                "fuzz: VmRSS not found in /proc/self/status — harness bug\n");
+        exit(1);
+    }
     return vmsize_kb > limit_mb * 1024;
 }
 
@@ -597,10 +699,14 @@ int main(int argc, char **argv)
      * because ASan's shadow memory requires far more virtual address space
      * than the RSS limit would allow, causing mmap failures. */
 
-    /* Register crash handlers for artifact saving. */
-    signal(SIGABRT, crash_handler);
-    signal(SIGSEGV, crash_handler);
-    signal(SIGBUS, crash_handler);
+    /* Register sanitizer death callback for crash artifact saving (Major 5
+     * fix). This replaces the old SIGSEGV/SIGBUS/SIGABRT signal handlers
+     * which called non-async-signal-safe functions and overrode ASan's own
+     * signal handling. The death callback runs in a sanitizer-permitted
+     * context where file I/O is safe. */
+    if (__sanitizer_set_death_callback != NULL) {
+        __sanitizer_set_death_callback(sanitizer_death_cb);
+    }
 
     buf = malloc(max_input);
     g_last_input = malloc(max_input);
@@ -632,6 +738,7 @@ int main(int argc, char **argv)
     /* Duration is the primary termination condition (checked every
      * iteration via monotonic clock). Exec count is a high safety valve
      * to bound total work in pathological scenarios. */
+    int rss_exceeded = 0;
     for (;;) {
         size_t idx = xorshift32(&rng) % g_seed_count;
         size_t len;
@@ -649,8 +756,9 @@ int main(int argc, char **argv)
             if (rss_over_limit(rss_limit_mb)) {
                 fprintf(stderr,
                         "fuzz_segment: RSS over %luMB at exec %ld; "
-                        "stopping\n",
+                        "stopping with failure status\n",
                         rss_limit_mb, execs);
+                rss_exceeded = 1;
                 break;
             }
         }
@@ -666,16 +774,36 @@ int main(int argc, char **argv)
         execs++;
     }
 
+    now_ms = monotonic_ms();
+
+    if (rss_exceeded) {
+        /* Major 4 fix: RSS exceeded is a failure — do not replay seeds,
+         * do not print a success conclusion, and return non-zero. */
+        fprintf(stderr,
+                "fuzz_segment: FAIL — RSS limit exceeded; execs=%ld "
+                "elapsed=%llus\n",
+                execs, (unsigned long long)((now_ms - start_ms) / 1000));
+        free(buf);
+        free(g_last_input);
+        return 1;
+    }
+
     /* Also run each original seed verbatim to confirm no crash on the valid
-     * corpus itself. */
+     * corpus itself. Capped to max_input to respect --max-len (Major 3 fix):
+     * g_last_input is only max_input bytes; copying the full seed length
+     * would heap-overflow when max_input < seed length (e.g. --max-len 1
+     * with a 229/995-byte stream seed). */
     for (i = 0; (size_t)i < g_seed_count; i++) {
-        memcpy(g_last_input, g_seeds[i].data, g_seeds[i].len);
-        g_last_input_len = g_seeds[i].len;
-        LLVMFuzzerTestOneInput(g_seeds[i].data, g_seeds[i].len);
+        size_t replay_len = g_seeds[i].len;
+        if (replay_len > max_input) {
+            replay_len = max_input;
+        }
+        memcpy(g_last_input, g_seeds[i].data, replay_len);
+        g_last_input_len = replay_len;
+        LLVMFuzzerTestOneInput(g_seeds[i].data, replay_len);
         execs++;
     }
 
-    now_ms = monotonic_ms();
     fprintf(stderr,
             "fuzz_segment: done execs=%ld elapsed=%llus (0 crash; "
             "ASan would abort on crash)\n",

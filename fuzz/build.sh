@@ -13,7 +13,7 @@
 #   fuzz/build.sh run        # run only (requires prior build)
 #
 # Environment overrides:
-#   CC, CFLAGS, FUZZ_DURATION_SEC (default 300), FUZZ_MAX_EXEC (default 1000000),
+#   CC, CFLAGS, FUZZ_DURATION_SEC (default 300), FUZZ_MAX_EXEC (default 100000000),
 #   FUZZ_MAX_LEN (default 70000), FUZZ_RSS_LIMIT_MB (default 512)
 set -eu
 

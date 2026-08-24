@@ -48,6 +48,8 @@ make module        # 下载 nginx 源码并编译 build/ngx_stream_mieru_module.
 在 `nginx.conf` 顶层（可直接 `nginx -t` 通过）：
 
 ```nginx
+load_module /opt/ngx_stream_mieru_module/ngx_stream_mieru_module.so;
+
 worker_processes 1;          # 模块强制单 worker，否则启动失败
 
 events {}
@@ -61,11 +63,13 @@ stream {
         # mieru_user_hint_mandatory off;   # 可选，默认 off
         # mieru_egress_default allow;      # 可选，默认 allow
         # mieru_egress_deny cidr 10.0.0.0/8;
-        # mieru_egress_deny domain .internal;
+        # mieru_egress_deny domain internal;
         proxy_pass 127.0.0.1:8080;
     }
 }
 ```
+
+> `load_module` 路径需改为 `build/ngx_stream_mieru_module.so` 的实际绝对路径。本模块为动态模块，不提供静态编译选项；缺少 `load_module` 指令会报 `unknown directive "mieru"`。
 
 ### 指令
 
@@ -73,7 +77,7 @@ stream {
 |------|--------|------|------|
 | `mieru on\|off` | stream server | `off` | 启用 mieru 代理接入；`off` 时该 server 退回普通 stream 代理 |
 | `mieru_user name=<u> password=<p>` | stream server | —（`on` 时必填） | 用户凭证，可重复声明多对，按声明顺序匹配 |
-| `mieru_mtu <size>` | stream server | `1400` | 段大小上限（字节） |
+| `mieru_mtu <size>` | stream server | `1400` | 配置时校验并保留，当前版本未用于段大小限制（StreamTransport 不受 MTU 约束） |
 | `mieru_user_hint_mandatory on\|off` | stream server | `off` | 为 `on` 时要求 nonce user hint 必须命中已声明用户，否则拒绝 |
 | `mieru_egress_deny cidr\|domain <value>` | stream server | — | 出口拒绝规则，可重复，按配置顺序首命中生效 |
 | `mieru_egress_default allow\|deny` | stream server | `allow` | 无规则命中时的默认出口动作 |
@@ -118,7 +122,10 @@ make test          # 编译并运行全部单测（12 个 C 二进制）
 
 ### ASan/UBSan 验证（独立命令）
 
+改变 CFLAGS 不会自动重建已有 `tests/bin/*`——先清理再带 sanitizer 编译，否则会复用无 sanitizer 的旧二进制：
+
 ```bash
+make -C tests clean
 make test CFLAGS="-Wall -Wextra -Werror -std=c11 -g -fsanitize=address,undefined"
 ```
 
