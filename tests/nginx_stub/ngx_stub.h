@@ -1,0 +1,73 @@
+/* nginx stub 的测试侧接口：连接/事件/解析器/时钟均由测试驱动。 */
+#ifndef NGX_STUB_H
+#define NGX_STUB_H
+
+#include <ngx_config.h>
+#include <ngx_core.h>
+#include <ngx_stream.h>
+
+/* stub 连接：ngx_connection_t 为首成员，后接测试队列与旋钮。 */
+typedef struct {
+    ngx_connection_t c;
+    ngx_event_t rev;
+    ngx_event_t wev;
+    ngx_log_t log;
+
+    uint8_t *recv_q; /* 下游/上游可供 recv 的字节 */
+    size_t recv_len;
+    size_t recv_off;
+    size_t recv_cap;
+
+    uint8_t *send_q; /* send 出去的字节（测试断言用） */
+    size_t send_len;
+    size_t send_cap;
+
+    int recv_eof;    /* recv 队列空时返回 0 */
+    int recv_err;    /* recv 返回 NGX_ERROR */
+    int send_stall;  /* send 返回 NGX_AGAIN */
+    int send_err;    /* send 返回 NGX_ERROR */
+    size_t send_max; /* 单次 send 上限（0=不限），模拟部分写 */
+    int closed;
+} ngx_stub_conn_t;
+
+ngx_stub_conn_t *ngx_stub_conn_new(void);
+void ngx_stub_conn_free(ngx_stub_conn_t *sc);
+
+void ngx_stub_conn_feed(ngx_stub_conn_t *sc, const uint8_t *data, size_t len);
+void ngx_stub_conn_unstall_send(ngx_stub_conn_t *sc);
+
+/* connect hook：记录尝试，按旋钮返回。 */
+extern int ngx_stub_connect_mode; /* 0=AGAIN（默认） 1=OK 2=ERROR */
+extern int ngx_stub_so_error;     /* __wrap_getsockopt 注入的 SO_ERROR */
+
+#define NGX_STUB_MAX_ATTEMPTS 32
+extern struct sockaddr_storage ngx_stub_connect_addrs[NGX_STUB_MAX_ATTEMPTS];
+extern ngx_stub_conn_t *ngx_stub_connect_conns[NGX_STUB_MAX_ATTEMPTS];
+extern int ngx_stub_connect_count;
+void ngx_stub_connect_reset(void);
+/* 最近一次尝试的 upstream 连接（无则 NULL）。 */
+ngx_stub_conn_t *ngx_stub_last_upstream(void);
+
+/* resolver */
+ngx_resolver_t *ngx_stub_resolver_new(void); /* NULL 传给 cscf 表示无 resolver */
+ngx_resolver_ctx_t *ngx_stub_resolve_pending(void); /* 第一个待决 ctx */
+/* 以单个 IPv4/IPv6 文本地址完成解析并触发 handler。 */
+void ngx_stub_resolve_ok(ngx_resolver_ctx_t *ctx, const char *ip_text);
+void ngx_stub_resolve_fail(ngx_resolver_ctx_t *ctx, ngx_int_t state);
+
+/* posted events 与定时器 */
+void ngx_stub_drain_posted(void);
+void ngx_stub_fire_timers(void); /* 每个活动定时器触发一次（不循环重武装） */
+int ngx_stub_timer_active(ngx_event_t *ev);
+
+/* finalize 记录 */
+extern ngx_uint_t ngx_stub_finalize_rc;
+extern int ngx_stub_finalize_count;
+void ngx_stub_finalize_reset(void);
+
+/* 日志记录（断言配置错误消息用） */
+extern char ngx_stub_last_log[1024];
+extern int ngx_stub_last_log_level;
+void ngx_stub_log_clear(void);
+
+#endif /* NGX_STUB_H */
