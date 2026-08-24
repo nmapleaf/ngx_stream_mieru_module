@@ -144,3 +144,33 @@ RUN3: PASS=51 FAIL=0 rc=0   错误密码 c2s=233/s2c=0；旧密码 c2s=218/s2c=0
 - 断言数由 41 增至 51（新增：每客户端 socks5+RPC 所有权 ×8、reload 旧 worker 退出+exit code ×2、reload 后端口所有权 ×1、quit 逐 worker 退出+日志核对 ×2 等；计数 relay 每轮输出 `events` 与 `stop` 状态入日志）。
 - relay 事件证实黑洞语义为真：服务端方向 `s2c` 的结束事件是 `eof`（模块主动静默断开）而非 relay 自造；cleanup 中 RPC owner 已退出时跳过 RPC stop 的日志按预期出现 4 次/轮。
 - 退出后五个端口全部释放、无本轮残留进程；`bash -n` / `py_compile` 通过。
+
+---
+
+# 修复轮 3：计数口径 / 线程屏障 / 进程身份权威化 / worker 权威清单（Major 1-5 / Minor 1-2）
+
+## 修复清单
+
+- **Major 1（部分发送漏计 / 黑洞断言口径）**：`tcp_relay.py` 的 `pipe` 改为 `send(memoryview)` 循环，按每次 `send()` 返回值累计 forwarded——`sendall` 中途失败时已部分发送的字节不再漏计；received 与 forwarded 分别计数（`<dir>_recv` / `<dir>`）。`run_e2e.sh` 黑洞断言改为 **`s2c_recv==0`**（服务端未下发任何字节），不再仅断言 forwarded；`s2c`（forwarded）作辅助信息一并输出；新增 `relay_flagged_events`，每条断言输出附带非 eof 事件（reset/oserror/timeout/dial-failed）。
+- **Major 2（handler 线程未跟踪 / join 未启动线程 / shell 无界等待）**：relay 跟踪 handler 与 pipe 两级线程；线程一律**先 start() 后注册**，排空循环不会 join 未启动线程；停止为同步屏障"停 accept → 等全部 handler 完成 connect 与 pipe 注册（阶段 1）→ 排空全部 pipe（阶段 2）"，任一环节未在 drain 期限内结束落 `"stop":"stuck"` 且 exit 3——停止瞬间刚 accept 的连接不再被"clean exit 0"丢弃。shell 侧 `relay_stop` 改为 12s 有界轮询（`pid_alive` 僵尸安全），超时 SIGKILL 并记 FAIL，绝不无界阻塞。
+- **Major 3/4（进程身份权威化，按控制器裁定①②③）**：
+  - **①身份在 spawn 时刻确立**：客户端改以 `setsid` 独立会话/进程组启动（`$!` 即 pgid）；上游 `pkg/cli/client.go clientStartFunc` 以 `exec.Command(self, "run")` 直接 spawn daemon（无二次 setsid），daemon 留在本组。`record_client_pids` 改为枚举组内成员（`/proc/exe` 必须为本轮 `MIERU_BIN`），**不依赖端口发现/readiness**——daemon 已启动但未绑定端口（Major 4）也能记录；cleanup 有界重试补记（6×0.5s）+ 进程组兜底（组内至少一名成员 exe 校验通过才组级 SIGKILL，组号复用不误伤外部进程）。
+  - **②每次发信号前重新核对完整三元组**：`client_stop` 的 RPC stop 不再只查 PID membership，先用 pidfd 复核 starttime+exe；`kill_verified` 同理。
+  - **③pidfd 消除 check-to-kill 窗口**：新增 `tests/e2e/pidfd_sig.py`——`pidfd_open` 钉住 struct pid（持有 fd 期间数字 PID 不可复用），核对 `/proc/stat` starttime + `/proc/exe` 后原子发信号；rc：0 已发信号/核对通过、3 身份不符（拒杀）、4 已退出。本机 Python 3.11 构建缺 `os.pidfd_open` 包装，已实现 ctypes 直发 `SYS_pidfd_open`(434) 回退（实测系统调用可用）。
+- **Major 5（reload/quit worker 核对不全）**：以 error_log `start worker process <pid>` 为 worker 诞生的**权威清单**，按 reload 日志边界行号分代；pgrep 在信号前后持续收集取并集作补充（覆盖日志未落盘尾巴）；存活性核对改用 `pid_is_nginx`（`/proc/exe` 比对，防 PID 复用假存活）。reload：应退出清单 = 边界前日志 worker ∪ pgrep 并集 − 当前代，补等 5s 后逐一核对 `exited with code 0`。quit：权威清单 = pgrep 并集 ∪ 边界后日志 worker，逐一核对退出与退出码。
+- **Minor 1（raw_probe 严格上限）**：`--max-bytes` 非正值拒绝（rc=2）；每次 `recv(min(65536, max_bytes-n))`，上限严格（设 1 不会再收 65536）。
+- **Minor 2（自检入库）**：新增 `tests/e2e/selfcheck.sh` + `tests/e2e/fixtures/`（dribble/silent/blast/echo 四个最小夹具），覆盖：dribble 绝对期限（outcome=timeout bytes=2 elapsed≈4.03s，旧实现永久挂起）、maxbytes 严格上限（bytes 恰好=1000）与非法值拒绝、relay stuck（exit=3/stop=stuck/c2s_recv=5）、relay clean（exit=0/双向计数对称）、pidfd_sig 五项（核对通过/复用拒绝×2/信号送达/gone 识别）。`run_e2e.sh` 每轮开头自动执行自检（失败即 die；`E2E_SKIP_SELFCHECK=1` 跳过；`run_e2e.sh selfcheck` 单独执行）。执行命令：`./tests/e2e/selfcheck.sh`，本轮输出：`PASS=12 FAIL=0`。
+
+生产代码（src/）零改动：三轮被测模块 sha256 与修复轮 1/2 完全相同（`1578702e…bf67`）。
+
+## 重跑验证（连续 3 次，每轮含自检 12 项）
+
+```
+RUN1: PASS=51 FAIL=0 rc=0   错误密码 c2s=220 c2s_recv=220 s2c_recv=0（事件均 eof，stop=clean）；旧密码 c2s=282 s2c_recv=0；reload 权威清单=1926540 exited code 0；quit 权威清单=1927096 exited code 0
+RUN2: PASS=51 FAIL=0 rc=0   错误密码 c2s=224 s2c_recv=0；旧密码 c2s=324 s2c_recv=0；reload 1930877 / quit 1931393 exited code 0
+RUN3: PASS=51 FAIL=0 rc=0   错误密码 c2s=223 s2c_recv=0；旧密码 c2s=241 s2c_recv=0；reload 1934986 / quit 1935538 exited code 0
+三轮 module sha256 均为 1578702eb116a59e153a7962190de3cb799467772a38fffc6ce59fafa246bf67；自检 12 项每轮全绿
+```
+
+- 断言总数保持 51（项内口径升级：s2c_recv 断言、权威清单核对），每轮 relay 事件与 stop 状态入日志；cleanup 中 RPC owner 已退出时跳过 RPC stop 的日志按预期出现。
+- 退出后五个端口全部释放、无本轮残留进程；`bash -n` / `py_compile` 通过。
