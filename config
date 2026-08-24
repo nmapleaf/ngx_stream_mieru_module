@@ -1,22 +1,27 @@
 ngx_addon_name=ngx_stream_mieru_module
-if test "$ngx_module_link" = DYNAMIC; then
-    ngx_module_type=STREAM
-    ngx_module_name=ngx_stream_mieru_module
-    ngx_module_srcs="$ngx_addon_dir/src/ngx_stream_mieru_module.c \
-                     $ngx_addon_dir/src/mieru_egress_ngx.c \
-                     $ngx_addon_dir/src/mieru_cipher.c \
-                     $ngx_addon_dir/src/mieru_egress.c \
-                     $ngx_addon_dir/src/mieru_key.c \
-                     $ngx_addon_dir/src/mieru_mux.c \
-                     $ngx_addon_dir/src/mieru_replay.c \
-                     $ngx_addon_dir/src/mieru_segment.c \
-                     $ngx_addon_dir/src/mieru_session.c \
-                     $ngx_addon_dir/src/mieru_sha256.c \
-                     $ngx_addon_dir/src/mieru_socks.c \
-                     $ngx_addon_dir/src/mieru_user.c"
-    ngx_module_libs="-lsodium"
-    . auto/module
-else
-    echo "ngx_stream_mieru_module: only dynamic module build is supported" >&2
-    exit 1
+
+# libsodium linkage. Override for static builds against a local libsodium,
+# e.g. MIERU_SODIUM_LIBS=/path/to/libsodium.a MIERU_SODIUM_INCS=/path/to/include
+mieru_sodium_libs="${MIERU_SODIUM_LIBS:--lsodium}"
+
+# Both static (--add-module) and dynamic (--add-dynamic-module) builds are
+# supported; auto/module dispatches on $ngx_module_link.
+ngx_module_type=STREAM
+ngx_module_name=ngx_stream_mieru_module
+ngx_module_srcs="$ngx_addon_dir/src/ngx_stream_mieru_module.c \
+                 $ngx_addon_dir/src/mieru_egress_ngx.c \
+                 $ngx_addon_dir/src/mieru_cipher.c \
+                 $ngx_addon_dir/src/mieru_egress.c \
+                 $ngx_addon_dir/src/mieru_key.c \
+                 $ngx_addon_dir/src/mieru_mux.c \
+                 $ngx_addon_dir/src/mieru_replay.c \
+                 $ngx_addon_dir/src/mieru_segment.c \
+                 $ngx_addon_dir/src/mieru_session.c \
+                 $ngx_addon_dir/src/mieru_sha256.c \
+                 $ngx_addon_dir/src/mieru_socks.c \
+                 $ngx_addon_dir/src/mieru_user.c"
+ngx_module_libs="$mieru_sodium_libs"
+if test -n "$MIERU_SODIUM_INCS"; then
+    ngx_module_incs="$MIERU_SODIUM_INCS"
 fi
+. auto/module

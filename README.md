@@ -37,11 +37,31 @@ nginx **1.25+**（动态模块，`--with-stream`）。
 
 ## 构建
 
+### 动态模块（默认）
+
 ```bash
 make module        # 下载 nginx 源码并编译 build/ngx_stream_mieru_module.so
 ```
 
 `NGINX_VERSION` 环境变量可覆盖默认版本（默认 1.28.0）。
+
+### 静态构建（`--add-module`，适用于 nginx / Angie 源码构建）
+
+```bash
+./configure ... --with-stream --add-module=/path/to/ngx_stream_mieru_module
+make
+```
+
+链接系统 libsodium（需先安装 libsodium-dev）。使用本地构建的 libsodium 时，
+在 **configure 时**传入覆盖变量：
+
+```bash
+MIERU_SODIUM_LIBS=/path/to/libsodium.a \
+MIERU_SODIUM_INCS=/path/to/include \
+./configure ... --add-module=/path/to/ngx_stream_mieru_module
+```
+
+静态构建不需要 `load_module` 指令；`--with-compat` 仅对动态模块有意义。
 
 ## 配置
 
