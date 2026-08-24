@@ -1026,6 +1026,88 @@ static int glue_append_session_segment(mieru_cipher_t *cipher,
     return 0;
 }
 
+/* ---------------- 服务端 wire 解密（校验下行内容） ---------------- */
+
+/* 解密并跳过 open 响应段（首段，72 字节元数据 + suffix）。
+ * cipher 为新建的连接级解密状态（与加密同钥，nonce 状态随调用推进）。 */
+static int glue_decrypt_open_resp(mieru_cipher_t *cipher,
+                                  const uint8_t *wire, size_t wire_len,
+                                  size_t *offset) {
+    uint8_t plain[MIERU_METADATA_LEN];
+    size_t plain_len = 0;
+    mieru_session_meta_t meta;
+
+    if (wire_len < MIERU_MUX_FIRST_METADATA_WIRE_LEN) {
+        return -1;
+    }
+    if (mieru_cipher_decrypt(cipher, wire, MIERU_MUX_FIRST_METADATA_WIRE_LEN,
+                             plain, &plain_len) != 0 ||
+        plain_len != MIERU_METADATA_LEN ||
+        mieru_session_meta_unmarshal(
+            plain, (uint32_t)(goldvec_stream_vector.unix_sec / 60U),
+            &meta) != 0) {
+        return -1;
+    }
+    if (meta.protocol != MIERU_PROTOCOL_OPEN_SESSION_RESPONSE ||
+        meta.payload_len != 0) {
+        return -1;
+    }
+    if (MIERU_MUX_FIRST_METADATA_WIRE_LEN + meta.suffix_len > wire_len) {
+        return -1;
+    }
+    *offset = MIERU_MUX_FIRST_METADATA_WIRE_LEN + meta.suffix_len;
+    return 0;
+}
+
+/* 解密一个数据段：元数据 48 字节 → prefix 填充（明文）→ 加密 payload →
+ * suffix 填充（明文）。payload 可为空（纯 ACK）。返回 0 成功，
+ * *offset 推进到段尾；payload 缓冲由调用方提供，容量至少
+ * MIERU_MAX_PAYLOAD。 */
+static int glue_decrypt_data_seg(mieru_cipher_t *cipher,
+                                 const uint8_t *wire, size_t wire_len,
+                                 size_t *offset, mieru_data_meta_t *meta,
+                                 uint8_t *payload, size_t *payload_len) {
+    uint8_t plain[MIERU_METADATA_LEN];
+    size_t plain_len = 0;
+    size_t off = *offset;
+
+    if (wire_len - off < MIERU_MUX_METADATA_WIRE_LEN) {
+        return -1;
+    }
+    if (mieru_cipher_decrypt(cipher, wire + off, MIERU_MUX_METADATA_WIRE_LEN,
+                             plain, &plain_len) != 0 ||
+        plain_len != MIERU_METADATA_LEN ||
+        mieru_data_meta_unmarshal(
+            plain, (uint32_t)(goldvec_stream_vector.unix_sec / 60U),
+            meta) != 0) {
+        return -1;
+    }
+    off += MIERU_MUX_METADATA_WIRE_LEN;
+    if (meta->prefix_len > wire_len - off) {
+        return -1;
+    }
+    off += meta->prefix_len;
+    if (meta->payload_len != 0) {
+        if ((size_t) meta->payload_len + MIERU_TAG_LEN > wire_len - off) {
+            return -1;
+        }
+        if (mieru_cipher_decrypt(cipher, wire + off,
+                                 meta->payload_len + MIERU_TAG_LEN,
+                                 payload, payload_len) != 0 ||
+            *payload_len != meta->payload_len) {
+            return -1;
+        }
+        off += meta->payload_len + MIERU_TAG_LEN;
+    } else {
+        *payload_len = 0;
+    }
+    if (meta->suffix_len > wire_len - off) {
+        return -1;
+    }
+    *offset = off + meta->suffix_len;
+    return 0;
+}
+
 /* ---------------- 接管语义 ---------------- */
 
 static void test_takeover_declined_when_off(void) {
@@ -1283,6 +1365,210 @@ static void test_dp_happy_path(void) {
     check_int("happy: eof rc OK", (long) ngx_stub_finalize_rc,
               NGX_STREAM_OK);
     dp_fxt_destroy(&f);
+}
+
+/* 任务 13 修复（端到端暴露的协议缺陷）：拨号成功后必须向会话写入 socks5
+ * 成功响应，对齐官方服务端 handleConnect 的
+ * WriteSocks5Response(Socks5ReplySuccess, bind=upstream 本地地址)。
+ * 官方客户端两种握手模式（STANDARD / NO_WAIT）在转发载荷前都必须先读到
+ * 格式合法的 socks5 响应；缺失时客户端把上游首字节（如 "HTTP/1.1"）当
+ * 响应头解析 → "unrecognized address type" → 断开会话（e2e 实测复现）。
+ * 失败路径（dial 失败 / REJECT）维持 v1 黑洞语义，不发响应字节。
+ *
+ * real_fd < 0：stub 假 fd，getsockname 失败 → 零绑定（Go zeroBindAddr）；
+ * real_fd >= 0：真实已连通 socket 顶替 stub fd → 绑定 == 其本地地址。 */
+static void dp_check_socks5_reply(const char *tag, int real_fd) {
+    dp_fxt_t f;
+    ngx_stub_conn_t *up;
+    mieru_cipher_t cipher;
+    mieru_cipher_t recv;
+    mieru_data_meta_t dmeta;
+    uint8_t wire[256];
+    size_t wire_len = 0;
+    size_t down_before;
+    size_t offset;
+    size_t payload_len;
+    uint8_t payload[64];
+    uint8_t want[10];
+    char name[96];
+    /* SOCKS5 CONNECT 127.0.0.1:80（静态 IPv4，直连拨号，不经 resolver）。 */
+    static const uint8_t socks_req[10] = {
+        0x05, 0x01, 0x00, 0x01, 0x7f, 0x00, 0x00, 0x01, 0x00, 0x50
+    };
+
+    /* 期望的响应：VER=5 REP=0 RSV=0 ATYP=1 + 绑定地址 + 端口大端。 */
+    want[0] = 5; want[1] = 0; want[2] = 0; want[3] = 1;
+    if (real_fd >= 0) {
+        struct sockaddr_storage ss;
+        socklen_t slen = sizeof(ss);
+        struct sockaddr_in *sin = (struct sockaddr_in *) &ss;
+
+        snprintf(name, sizeof(name), "%s: getsockname real fd", tag);
+        check_int(name,
+                  getsockname(real_fd, (struct sockaddr *) &ss, &slen), 0);
+        snprintf(name, sizeof(name), "%s: real fd is AF_INET", tag);
+        check_int(name, sin->sin_family, AF_INET);
+        memcpy(want + 4, &sin->sin_addr.s_addr, 4);
+        want[8] = (uint8_t)(ntohs(sin->sin_port) >> 8);
+        want[9] = (uint8_t)(ntohs(sin->sin_port) & 0xff);
+    } else {
+        memset(want + 4, 0, 6);   /* 零绑定 0.0.0.0:0 */
+    }
+
+    dp_fxt_init(&f, 1);
+    snprintf(name, sizeof(name), "%s: cipher init", tag);
+    check_int(name,
+              glue_init_client_cipher(goldvec_stream_vector.unix_sec,
+                                      &cipher), 0);
+    snprintf(name, sizeof(name), "%s: build open segment", tag);
+    check_int(name,
+              glue_append_session_segment(
+                  &cipher, goldvec_stream_vector.unix_sec,
+                  MIERU_PROTOCOL_OPEN_SESSION_REQUEST,
+                  UINT32_C(0x1234abcd), 0, 0, socks_req, sizeof(socks_req),
+                  wire, sizeof(wire), &wire_len), 0);
+    mieru_cipher_clean(&cipher);
+
+    dp_feed(&f, wire, wire_len);
+    up = ngx_stub_last_upstream();
+    snprintf(name, sizeof(name), "%s: dial started (AGAIN)", tag);
+    check_true(name, up != NULL && !up->closed);
+    if (up == NULL) {
+        dp_fxt_destroy(&f);
+        return;
+    }
+    down_before = f.down->send_len;
+    snprintf(name, sizeof(name), "%s: open response out", tag);
+    check_true(name, down_before > 0);
+
+    /* 拨号完成前：下行只有 open 响应，不得有会话数据段（响应顺序断言）。 */
+    check_int("reply: cipher init pre-dial",
+              glue_init_client_cipher(goldvec_stream_vector.unix_sec,
+                                      &recv), 0);
+    offset = 0;
+    snprintf(name, sizeof(name), "%s: pre-dial decrypt open resp", tag);
+    check_int(name,
+              glue_decrypt_open_resp(&recv, f.down->send_q, down_before,
+                                     &offset), 0);
+    snprintf(name, sizeof(name), "%s: pre-dial wire ends at open resp", tag);
+    check_int(name, (long) offset, (long) down_before);
+    mieru_cipher_clean(&recv);
+
+    if (real_fd >= 0) {
+        up->c.fd = real_fd;   /* 顶替假 fd，走 getsockname 成功路径 */
+    }
+    dp_complete_connect(&f);
+    snprintf(name, sizeof(name), "%s: upstream alive after dial", tag);
+    check_true(name, !up->closed);
+    snprintf(name, sizeof(name), "%s: downstream grew after dial", tag);
+    check_true(name, f.down->send_len > down_before);
+    if (f.down->send_len <= down_before) {
+        /* 未修复代码（无响应段）：后续解密必失败，提前结束避免噪声。 */
+        f.down->recv_eof = 1;
+        f.down->c.read->ready = 1;
+        f.down->c.read->handler(f.down->c.read);
+        ngx_stub_drain_posted();
+        dp_fxt_destroy(&f);
+        return;
+    }
+
+    /* 解密完整下行：open 响应后必须紧跟一个 DATA_SERVER_TO_CLIENT 段，
+     * payload 是 socks5 成功响应。 */
+    snprintf(name, sizeof(name), "%s: cipher init post-dial", tag);
+    check_int(name,
+              glue_init_client_cipher(goldvec_stream_vector.unix_sec,
+                                      &recv), 0);
+    offset = 0;
+    snprintf(name, sizeof(name), "%s: decrypt open resp", tag);
+    check_int(name,
+              glue_decrypt_open_resp(&recv, f.down->send_q, f.down->send_len,
+                                     &offset), 0);
+    payload_len = 0;
+    snprintf(name, sizeof(name), "%s: decrypt data seg", tag);
+    check_int(name,
+              glue_decrypt_data_seg(&recv, f.down->send_q, f.down->send_len,
+                                    &offset, &dmeta, payload, &payload_len),
+              0);
+    snprintf(name, sizeof(name), "%s: data seg protocol", tag);
+    check_int(name, dmeta.protocol, MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT);
+    snprintf(name, sizeof(name), "%s: data seg session id", tag);
+    check_int(name, (long) dmeta.session_id, (long) 0x1234abcd);
+    snprintf(name, sizeof(name), "%s: reply payload len", tag);
+    check_int(name, (long) payload_len, 10);
+    snprintf(name, sizeof(name), "%s: reply payload bytes", tag);
+    check_mem(name, payload, want, sizeof(want));
+    snprintf(name, sizeof(name), "%s: downstream wire fully consumed", tag);
+    check_int(name, (long) offset, (long) f.down->send_len);
+    mieru_cipher_clean(&recv);
+
+    f.down->recv_eof = 1;
+    f.down->c.read->ready = 1;
+    f.down->c.read->handler(f.down->c.read);
+    ngx_stub_drain_posted();
+    snprintf(name, sizeof(name), "%s: eof finalize", tag);
+    check_int(name, ngx_stub_finalize_count, 1);
+    dp_fxt_destroy(&f);
+}
+
+/* 创建一对真实连通的 loopback TCP socket，返回客户端端 fd（*srv_fd 为
+ * 服务端端），失败返回 -1。用于顶替 stub upstream 的假 fd，使生产代码的
+ * getsockname 走真实成功路径（stub 从不对 fd 做真实 IO，安全）。 */
+static int dp_real_loopback_conn(int *srv_fd) {
+    int lfd;
+    int cfd;
+    int afd;
+    struct sockaddr_in addr;
+    socklen_t alen = sizeof(addr);
+
+    lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) {
+        return -1;
+    }
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(lfd, (struct sockaddr *) &addr, sizeof(addr)) != 0 ||
+        listen(lfd, 1) != 0 ||
+        getsockname(lfd, (struct sockaddr *) &addr, &alen) != 0) {
+        close(lfd);
+        return -1;
+    }
+    cfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (cfd < 0) {
+        close(lfd);
+        return -1;
+    }
+    if (connect(cfd, (struct sockaddr *) &addr, sizeof(addr)) != 0) {
+        close(cfd);
+        close(lfd);
+        return -1;
+    }
+    afd = accept(lfd, NULL, NULL);
+    close(lfd);
+    if (afd < 0) {
+        close(cfd);
+        return -1;
+    }
+    *srv_fd = afd;
+    return cfd;
+}
+
+static void test_dp_connect_sends_socks5_reply(void) {
+    int srv_fd = -1;
+    int cfd;
+
+    /* 场景 A：stub 假 fd → getsockname EBADF → 零绑定响应。 */
+    dp_check_socks5_reply("reply-zero-bind", -1);
+
+    /* 场景 B：真实 loopback 连接 → 响应绑定 == 连接本地地址。 */
+    cfd = dp_real_loopback_conn(&srv_fd);
+    check_true("reply-real: loopback pair created", cfd >= 0);
+    if (cfd >= 0) {
+        dp_check_socks5_reply("reply-real-bind", cfd);
+        close(cfd);
+        close(srv_fd);
+    }
 }
 
 /* 一次性喂入完整线序：关闭先于拨号完成 */
@@ -2223,6 +2509,9 @@ static void test_dp_tick(void) {
 }
 
 int main(void) {
+    /* 行缓冲：崩溃时保留到崩溃点为止的全部断言输出，便于定位。 */
+    setvbuf(stdout, NULL, _IOLBF, 0);
+
     test_conf_defaults();
     test_conf_users();
     test_conf_user_errors();
@@ -2238,6 +2527,7 @@ int main(void) {
     test_takeover_event_registration();
     test_takeover_preread_buffer();
     test_dp_happy_path();
+    test_dp_connect_sends_socks5_reply();
     test_dp_close_before_dial();
     test_dp_byte_slicing();
     test_dp_egress_reject();

@@ -81,4 +81,30 @@ typedef struct {
 int mieru_socks_read_request(const uint8_t *in, size_t inlen,
                              mieru_socks_request_t *out);
 
+/* socks5 响应序列化（对齐 Go apis/model/socks.go
+ * Response.WriteToSocks5 + addr.go AddrSpec.WriteToSocks5）。
+ * 官方服务端在 CONNECT 拨号成功后总会把成功响应写回会话
+ * （pkg/socks5/handler.go handleConnect：
+ * WriteSocks5Response(Socks5ReplySuccess, bind=upstream 本地地址)）；
+ * 官方客户端两种握手模式（HANDSHAKE_STANDARD / HANDSHAKE_NO_WAIT）
+ * 都必须在转发载荷前先读到一个格式合法的响应，否则解析失败断开会话。 */
+
+#define MIERU_SOCKS5_VERSION 5
+#define MIERU_SOCKS5_REPLY_SUCCESS 0
+/* 线上最大长度：3 字节头 + 1 ATYP + 16 IPv6 + 2 端口 = 22。 */
+#define MIERU_SOCKS5_REPLY_MAX_LEN 22
+
+/* 绑定地址族：family 4 = IPv4（addr 取前 4 字节），6 = IPv6（addr 取
+ * 16 字节），0 = 零绑定 0.0.0.0:0（对齐 Go zeroBindAddr()；拨号失败
+ * 响应与无法获得本地地址时的成功响应用）。family==6 且地址为
+ * v4-mapped（前 10 字节 0、第 11/12 字节 0xff 0xff）时按 Go
+ * net.IP.To4() 语义折叠为 IPv4 形式。
+ *
+ * 成功返回 0 并经 *outlen 返回写入长度（10 或 22）。
+ * out/outlen 为 NULL、outcap 不足、family 非 0/4/6、family 非 0 而
+ * addr 为 NULL 时返回 MIERU_SOCKS_ERR_MALFORMED，且不写任何字节。 */
+int mieru_socks_write_reply(uint8_t reply, int family,
+                            const uint8_t *addr, uint16_t port,
+                            uint8_t *out, size_t outcap, size_t *outlen);
+
 #endif /* MIERU_SOCKS_H */

@@ -90,6 +90,121 @@ static void check_malformed(const char *name, const uint8_t *in,
     check_int(sub, memcmp(&req, &snapshot, sizeof(req)), 0);
 }
 
+/* ---------- socks5 响应序列化（mieru_socks_write_reply）----------
+ * 对齐 Go Response.WriteToSocks5 + AddrSpec.WriteToSocks5：
+ * [0x05, reply, 0x00] + 绑定地址（IPv4 10 字节 / IPv6 22 字节）。 */
+
+static void check_reply(const char *name, uint8_t reply, int family,
+                        const uint8_t *addr, uint16_t port,
+                        const uint8_t *want, size_t want_len) {
+    uint8_t out[MIERU_SOCKS5_REPLY_MAX_LEN];
+    size_t outlen = 0xdead;
+    char sub[160];
+    int ret;
+
+    memset(out, 0xAA, sizeof(out)); /* 毒化：确认恰好写 outlen 字节 */
+    ret = mieru_socks_write_reply(reply, family, addr, port,
+                                  out, sizeof(out), &outlen);
+    snprintf(sub, sizeof(sub), "%s ret", name);
+    check_int(sub, ret, 0);
+    snprintf(sub, sizeof(sub), "%s len", name);
+    check_int(sub, (long)outlen, (long)want_len);
+    if (ret == 0 && outlen == want_len && memcmp(out, want, want_len) != 0) {
+        size_t i;
+        printf("FAIL %s bytes: got", name);
+        for (i = 0; i < outlen; i++) printf(" %02x", out[i]);
+        printf(" want");
+        for (i = 0; i < want_len; i++) printf(" %02x", want[i]);
+        printf("\n");
+        failures++;
+    } else if (ret == 0 && outlen == want_len) {
+        printf("ok   %s bytes\n", name);
+    }
+    /* 越界写检查：outcap 之后的毒化字节必须保持 0xAA。 */
+    if (ret == 0 && want_len < sizeof(out) &&
+        out[sizeof(out) - 1] != 0xAA) {
+        printf("FAIL %s: wrote past declared outlen\n", name);
+        failures++;
+    }
+}
+
+static void test_write_reply(void) {
+    /* 成功 + IPv4 绑定 127.0.0.1:18080（对齐 Go handleConnect 成功路径，
+     * bind = upstream 连接本地地址）。 */
+    static const uint8_t ip4_loopback[4] = {127, 0, 0, 1};
+    static const uint8_t want_v4[10] = {
+        5, 0, 0, 1, 127, 0, 0, 1, 0x46, 0xa0
+    };
+    /* 成功 + IPv6 绑定 ::1:8080。 */
+    static const uint8_t ip6_loopback[16] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+    };
+    static const uint8_t want_v6[22] = {
+        5, 0, 0, 4,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        0x1f, 0x90
+    };
+    /* v4-mapped IPv6 ::ffff:10.0.0.1:443 → Go To4() 折叠为 IPv4 形式。 */
+    static const uint8_t ip6_v4mapped[16] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 1
+    };
+    static const uint8_t want_v4mapped[10] = {
+        5, 0, 0, 1, 10, 0, 0, 1, 0x01, 0xbb
+    };
+    /* 零绑定（family 0，对齐 Go zeroBindAddr）：失败码 2 + 0.0.0.0:0。 */
+    static const uint8_t want_zero[10] = {
+        5, 2, 0, 1, 0, 0, 0, 0, 0, 0
+    };
+
+    check_reply("reply-v4", 0, 4, ip4_loopback, 18080,
+                want_v4, sizeof(want_v4));
+    check_reply("reply-v6", 0, 6, ip6_loopback, 8080,
+                want_v6, sizeof(want_v6));
+    check_reply("reply-v4mapped", 0, 6, ip6_v4mapped, 443,
+                want_v4mapped, sizeof(want_v4mapped));
+    check_reply("reply-zero-bind", 2, 0, NULL, 0,
+                want_zero, sizeof(want_zero));
+    /* 零绑定忽略调用方传入的地址与端口（地址可能无意义）。 */
+    check_reply("reply-zero-bind-ignores-addr", 2, 0, ip4_loopback, 1234,
+                want_zero, sizeof(want_zero));
+
+    /* 失败路径：缓冲不足、NULL、非法 family；均不写任何字节。 */
+    {
+        uint8_t out[MIERU_SOCKS5_REPLY_MAX_LEN];
+        size_t outlen;
+
+        memset(out, 0xAA, sizeof(out));
+        outlen = 0;
+        check_int("reply-small-buffer", mieru_socks_write_reply(
+                      0, 4, ip4_loopback, 80, out, 9, &outlen),
+                  MIERU_SOCKS_ERR_MALFORMED);
+        check_int("reply-small-buffer untouched", out[0], 0xAA);
+        check_int("reply-small-buffer v6", mieru_socks_write_reply(
+                      0, 6, ip6_loopback, 80, out, 21, &outlen),
+                  MIERU_SOCKS_ERR_MALFORMED);
+        check_int("reply-null-out", mieru_socks_write_reply(
+                      0, 4, ip4_loopback, 80, NULL, sizeof(out), &outlen),
+                  MIERU_SOCKS_ERR_MALFORMED);
+        check_int("reply-null-outlen", mieru_socks_write_reply(
+                      0, 4, ip4_loopback, 80, out, sizeof(out), NULL),
+                  MIERU_SOCKS_ERR_MALFORMED);
+        check_int("reply-v4-null-addr", mieru_socks_write_reply(
+                      0, 4, NULL, 80, out, sizeof(out), &outlen),
+                  MIERU_SOCKS_ERR_MALFORMED);
+        check_int("reply-v6-null-addr", mieru_socks_write_reply(
+                      0, 6, NULL, 80, out, sizeof(out), &outlen),
+                  MIERU_SOCKS_ERR_MALFORMED);
+        check_int("reply-bad-family", mieru_socks_write_reply(
+                      0, 5, ip4_loopback, 80, out, sizeof(out), &outlen),
+                  MIERU_SOCKS_ERR_MALFORMED);
+        /* 恰好够大的缓冲必须成功（边界）。 */
+        memset(out, 0xAA, sizeof(out));
+        check_int("reply-exact-buffer", mieru_socks_write_reply(
+                      0, 4, ip4_loopback, 18080, out, 10, &outlen), 0);
+        check_int("reply-exact-buffer len", (long)outlen, 10);
+    }
+}
+
 int main(void) {
     /* ---------- 合法用例 ---------- */
 
@@ -311,6 +426,8 @@ int main(void) {
               &(mieru_socks_request_t){0}), MIERU_SOCKS_ERR_MALFORMED);
     check_int("null-out", mieru_socks_read_request(v4_connect,
               sizeof(v4_connect), NULL), MIERU_SOCKS_ERR_MALFORMED);
+
+    test_write_reply();
 
     if (failures) {
         printf("FAILED: %d failure(s)\n", failures);

@@ -169,3 +169,61 @@ int mieru_socks_read_request(const uint8_t *in, size_t inlen,
 
     return (int)need;
 }
+
+int mieru_socks_write_reply(uint8_t reply, int family,
+                            const uint8_t *addr, uint16_t port,
+                            uint8_t *out, size_t outcap, size_t *outlen) {
+    static const uint8_t zero4[4] = {0, 0, 0, 0};
+    const uint8_t *ip4 = NULL;
+    uint8_t *p = out;
+    size_t need;
+
+    if (out == NULL || outlen == NULL) {
+        return MIERU_SOCKS_ERR_MALFORMED;
+    }
+    if (family == 4) {
+        if (addr == NULL) {
+            return MIERU_SOCKS_ERR_MALFORMED;
+        }
+        ip4 = addr;
+    } else if (family == 6) {
+        static const uint8_t v4mapped_prefix[12] = {
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff
+        };
+        if (addr == NULL) {
+            return MIERU_SOCKS_ERR_MALFORMED;
+        }
+        /* Go AddrSpec.WriteToSocks5 先判 a.IP.To4()：v4-mapped IPv6
+         * 折叠为 IPv4 形式。 */
+        if (memcmp(addr, v4mapped_prefix, sizeof(v4mapped_prefix)) == 0) {
+            ip4 = addr + 12;
+        }
+    } else if (family == 0) {
+        ip4 = zero4; /* 对齐 Go zeroBindAddr() = 0.0.0.0:0 */
+        port = 0;
+    } else {
+        return MIERU_SOCKS_ERR_MALFORMED;
+    }
+
+    need = ip4 != NULL ? 10 : MIERU_SOCKS5_REPLY_MAX_LEN;
+    if (outcap < need) {
+        return MIERU_SOCKS_ERR_MALFORMED;
+    }
+
+    *p++ = MIERU_SOCKS5_VERSION;
+    *p++ = reply;
+    *p++ = 0;
+    if (ip4 != NULL) {
+        *p++ = MIERU_ADDR_IPV4;
+        memcpy(p, ip4, 4);
+        p += 4;
+    } else {
+        *p++ = MIERU_ADDR_IPV6;
+        memcpy(p, addr, 16);
+        p += 16;
+    }
+    *p++ = (uint8_t)(port >> 8);
+    *p++ = (uint8_t)(port & 0xff);
+    *outlen = (size_t)(p - out);
+    return 0;
+}

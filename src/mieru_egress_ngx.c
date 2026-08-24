@@ -6,7 +6,12 @@
  * 裁定要点：
  *   - REJECT 与一切 dial 失败走同一可观察行为：error close 静默断开
  *     （mieru_mux_session_upstream_result 非零状态），不序列化 socks5
- *     reply 字节（v1 不做）；
+ *     失败 reply 字节（v1 黑洞语义，不做）；
+ *   - dial 成功必须向会话写入 socks5 成功响应（任务 13 修复，对齐官方
+ *     服务端 handleConnect 的 WriteSocks5Response(Socks5ReplySuccess,
+ *     bind=upstream 本地地址)）：官方客户端两种握手模式在转发载荷前
+ *     都必须先读到格式合法的 socks5 响应，缺失会把上游首字节当响应头
+ *     解析失败而断开会话（e2e 实测 "unrecognized address type"）；
  *   - PROXY 动作 v1 留桩：配置层无法产生 PROXY 规则，此处防御性
  *     fail-closed；
  *   - upstream EOF → mieru_mux_close_session 优雅关闭（对齐 Go
@@ -28,6 +33,8 @@ static void ngx_stream_mieru_upstream_read(ngx_event_t *rev);
 static void ngx_stream_mieru_upstream_write(ngx_event_t *wev);
 static ngx_int_t ngx_stream_mieru_test_connect(ngx_connection_t *c);
 static ngx_int_t ngx_stream_mieru_up_flush(ngx_stream_mieru_usess_t *usess);
+static ngx_int_t ngx_stream_mieru_send_socks_reply(
+    ngx_stream_mieru_usess_t *usess);
 
 static ngx_stream_mieru_usess_t *
 ngx_stream_mieru_find_usess(ngx_stream_mieru_conn_t *conn, uint32_t sid)
@@ -374,6 +381,75 @@ ngx_stream_mieru_try_next_connect(ngx_stream_mieru_usess_t *usess)
     ngx_stream_mieru_usess_fail(usess);
 }
 
+/* 拨号成功后向会话写入 socks5 成功响应（对齐官方服务端 handleConnect
+ * 成功路径的 WriteSocks5Response(Socks5ReplySuccess, bind)，bind 取
+ * upstream 连接的本地地址 getsockname；getsockname 失败或地址族不支持
+ * 时退回零绑定 0.0.0.0:0，对齐 Go 失败路径的 zeroBindAddr）。
+ * 响应必须是会话下行方向的首批载荷字节——官方客户端在转发载荷前必读。
+ *
+ * mieru_mux_session_write 内经 notify_session 可能重入释放 usess，
+ * 调用方返回后必须按 conn/sid 重新查找，不得沿用原指针。
+ * 返回 NGX_OK 已排队（含会话关闭中 DROPPED 跳过）；NGX_ERROR 为
+ * 序列化/wire 级硬错误（conn->closing 已置位），调用方整体拆除连接。 */
+static ngx_int_t
+ngx_stream_mieru_send_socks_reply(ngx_stream_mieru_usess_t *usess)
+{
+    ngx_stream_mieru_conn_t *conn = usess->conn;
+    struct sockaddr_storage ss;
+    socklen_t sslen;
+    uint8_t reply[MIERU_SOCKS5_REPLY_MAX_LEN];
+    size_t reply_len = 0;
+    size_t zero = 0;
+    int family = 0;
+    const uint8_t *addr = NULL;
+    uint16_t port = 0;
+    int rc;
+
+    sslen = sizeof(ss);
+    if (getsockname(usess->pc.connection->fd, (struct sockaddr *) &ss,
+                    &sslen)
+        == 0)
+    {
+        if (ss.ss_family == AF_INET) {
+            struct sockaddr_in *sin = (struct sockaddr_in *) &ss;
+
+            family = 4;
+            addr = (uint8_t *) &sin->sin_addr;
+            port = ntohs(sin->sin_port);
+        } else if (ss.ss_family == AF_INET6) {
+            struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *) &ss;
+
+            family = 6;
+            addr = sin6->sin6_addr.s6_addr;
+            port = ntohs(sin6->sin6_port);
+        }
+    }
+
+    if (mieru_socks_write_reply(MIERU_SOCKS5_REPLY_SUCCESS, family, addr,
+                                port, reply, sizeof(reply), &reply_len)
+        != 0)
+    {
+        /* 固定缓冲对 10/22 字节恒足够，不可达；防御性按硬错误处理。 */
+        conn->closing = 1;
+        return NGX_ERROR;
+    }
+
+    rc = mieru_mux_session_write(conn->mux, usess->sid, reply, reply_len,
+                                 NULL, &zero);
+    if (rc == MIERU_MUX_DROPPED) {
+        return NGX_OK;   /* 会话关闭中：跳过响应（黑洞语义不变） */
+    }
+    if (rc != MIERU_MUX_OK) {
+        conn->closing = 1;
+        return NGX_ERROR;
+    }
+    if (ngx_stream_mieru_down_flush(conn) == NGX_ERROR) {
+        conn->closing = 1;
+        return NGX_ERROR;
+    }
+    return NGX_OK;
+}
+
 /* 拨号完成（含立即连通路径）：标记就绪、完成 mux 拨号、冲刷积压。 */
 static void
 ngx_stream_mieru_connect_complete(ngx_stream_mieru_usess_t *usess)
@@ -408,6 +484,18 @@ ngx_stream_mieru_connect_complete(ngx_stream_mieru_usess_t *usess)
     usess = ngx_stream_mieru_find_usess(conn, sid);
     if (usess == NULL) {
         return;   /* 回调栈内已被 usess_fail 重入释放 */
+    }
+
+    /* socks5 成功响应必须先于任何上游数据到达客户端（上游读事件此刻
+     * 尚未安装完成，不会有数据抢先）。session_write 经 notify_session
+     * 可能重入释放 usess，返回后再次重查。 */
+    if (ngx_stream_mieru_send_socks_reply(usess) == NGX_ERROR) {
+        ngx_stream_mieru_teardown(conn);
+        return;
+    }
+    usess = ngx_stream_mieru_find_usess(conn, sid);
+    if (usess == NULL) {
+        return;
     }
     if (ngx_stream_mieru_up_flush(usess) == NGX_ERROR) {
         ngx_stream_mieru_usess_fail(usess);
