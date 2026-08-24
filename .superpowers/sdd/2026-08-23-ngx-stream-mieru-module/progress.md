@@ -71,3 +71,4 @@ Task 14: fix round 4 (checkpoint_write fail-open 修复 + 故障注入红绿; co
 Task 14: complete (commits 4ae8fbb..a9e933b, review clean)
 Note: LICENSE 与 mieru GPL-3.0 逐字一致（mieru 实为 GPL-3.0）；fuzz 为手写 standalone 驱动器（本机无 clang），libFuzzer target 已保留；低熵 wire fuzz 覆盖缺口为已知限制
 ALL 14 TASKS COMPLETE. 进入最终整分支审查。
+Final review: REJECT→fix (mux 回调栈 UAF 延迟 teardown + 事件错误传播 + array NULL + test UAF; commit 4f11bef) → re-review clean APPROVE
