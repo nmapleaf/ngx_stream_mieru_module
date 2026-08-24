@@ -240,3 +240,90 @@ stub 增强：新增 `ngx_stub_snprintf_no_nul` 旋钮。非零时 `ngx_snprintf
 | 错误配置拒绝 | `nginx -t`（mieru on 无 mieru_user） | `[emerg] mieru is on but no mieru_user configured`，exit 1 |
 | 确定性 | `bin/test_glue` 连续运行 5 次 | 全绿，无随机失败 |
 | Major 1 红绿 | 旧代码（pre-hash goto fail → return NGX_CONF_ERROR） | 4 个 wipe-fail 断言全红；恢复后全绿 |
+
+---
+
+## 修复轮 3
+
+状态：**DONE**
+
+提交：
+- `16b72cf` fix: re-lookup usess after mux callbacks and wipe every password arg
+- `b81917a` test: cover reentrant usess release, stub event states, and high-water edges
+
+针对复审 Critical 1、Major 1、Minor 1/2/3 逐项修复，`make test`（含 ASan/UBSan/LSan）全绿，真实 nginx 1.28.0 `make module`（-Werror）+ `nginx -t` 复验通过。
+
+### Critical 1：mux 回调重入释放 usess 后的 UAF
+
+`src/mieru_egress_ngx.c`：修复轮 2 新增的 `usess_fail()` 在已连接会话收到 DROPPED 时直接 `close_usess` 释放 usess。立即成功拨号（NGX_OK）发生在 `notify_session()` 的 on_open_session 回调栈内；若 open payload 在 SOCKS 请求后有尾随数据，`connect_complete()` 内 `mieru_mux_session_upstream_result(...,0)` 会再次同步进入 `notify_session()` → on_session_data → `egress_session_data`；此时 upstream send() 返回 NGX_AGAIN 且写事件注册失败会重入 `usess_fail()` 释放 usess，返回后 `connect_complete()` 仍执行 `up_flush(usess)`，形成 UAF。
+
+修复（采纳审查方案二"重查确认存活"）：
+- `usess_fail()`：先保存 `conn`/`sid`，调用 mux 后一律 `find_usess(conn, sid)` 重查——NULL 说明 on_close_session 已重入释放（拨号期失败路径），直接返回；非 NULL 才 `close_usess`（已连接故障/mux 自身失败路径）。不再依赖返回值分支判断 usess 存亡，对 notify 重入的所有情形统一安全。
+- `connect_complete()`：mux 拨号完成调用前保存 `conn`/`sid`；OK 分支重查，NULL 即返回（回调栈内已被 usess_fail 释放）；非 OK 防御分支同样先重查再 `close_usess`，避免 notify 重入已释放时的 double-free。
+- `src/mieru_*.c` 保持 libc-only 未动（修复全部在胶水层完成，无需 mux/session 接口变更）。
+
+测试：新增 `test_dp_open_trailing_data_reentrant_free`——手工构造 open 段（借用 test_mux 同款 client cipher/segment 助手，SOCKS5 CONNECT 127.0.0.1:80 + 尾随 `PAYLOAD-TAIL!`），stub 旋钮 `ngx_stub_connect_mode=1`（NGX_OK 立即连通）+ 新增 `ngx_stub_connect_send_stall`（新 upstream 连接 send 立即 AGAIN）+ `ngx_stub_handle_write_fail=1`。断言：upstream 被重入关闭、未发出字节、usess 链表已空、连接整体存活、EOF 后正常 finalize。
+
+**红绿验证证据**：临时回退 `usess_fail`/`connect_complete` 为修复轮 2 形态，ASan 构建运行：
+```
+==1783950==ERROR: AddressSanitizer: heap-use-after-free ... in ngx_stream_mieru_up_flush
+    #0 ngx_stream_mieru_up_flush
+    #1 ngx_stream_mieru_connect_complete
+    #2 ngx_stream_mieru_try_next_connect
+    #3 ngx_stream_mieru_egress_open
+    #4 ngx_stream_mieru_on_open_session
+    #5 notify_session
+    #6 dispatch_session_segment ... #9 mieru_mux_input
+```
+与复审给出的调用链完全一致。恢复修复后：`ALL OK`（ASan/UBSan/LSan 无报告）。
+
+### Major 1：失败出口与成功路径统一遍历清零所有 password= 参数
+
+`src/ngx_stream_mieru_module.c`：原 `fail:` 只清当前 `password` 指针指向的一个参数——`mieru_user foo=bar password=s3cret` 在非法 key 处早退时 password 尚未赋值；`password=one password=two` 循环覆盖只清第二个。
+
+修复：新增 `ngx_stream_mieru_wipe_password_args(cf)`，遍历 `cf->args` 对每个 `password=` token 清零其后缀（幂等）。成功路径（哈希后）与 `fail:` 出口统一调用，替代单指针清零；移除已无意义的 `password.len = 0` 标记。
+
+测试：`test_conf_password_wiped_on_failure` 新增两案——
+- Case 5：非法 key 在 password= 之前（`foo=bar` + `password=s3cret`），断言错误返回且口令已清零；
+- Case 6：多个 password= 参数（`name=multi password=one password=two`），断言成功返回、两个口令缓冲均已清零、pair 哈希取最后一个（`mieru_hash_password("multi","two")`）。
+
+**红绿验证证据**：临时回退为修复轮 2 单指针清零，ASan 构建运行：
+```
+FAIL wipe-fail: password zeroed when invalid key first: got 0 want 1
+FAIL wipe-fail: first password zeroed on success: got 0 want 1
+FAILED: 2 check(s)
+```
+（其余 4 个旧用例仍绿，证明回退精确对应本轮修补的两个缺口。）恢复修复后：`ALL OK`。
+
+### Minor 1：SOCKS5 failure frame 按 ATYP 解析可变长度
+
+`tests/test_glue.c` `test_dp_egress_reject()`：原匹配仅覆盖 ATYP=IPv4 且绑定字段全零的固定 10 字节形态。修复：扫描候选位置按 ATYP 解析——VER=5、REP 非零、RSV=0、ATYP∈{1,3,4}，帧长按 ATYP 计算（IPv4=10、IPv6=22、DOMAIN=7+len 可变）且不越出缓冲即判 failure frame。加密 mux 输出与该结构碰撞概率可忽略；错误实现发出任意 ATYP/绑定字段的 socks5 reply 都会被拒绝。
+
+### Minor 2：stub 事件状态机
+
+`tests/nginx_stub/`：
+- `ngx_event_t` 新增 `active`/`posted`/`closed` 标志；`ngx_handle_read/write_event` 成功时置 active（失败保持不活跃）。
+- `ngx_stub_post_event` 按 posted 标志去重（对齐真实 `ngx_post_event`）；`ngx_stub_drain_posted` 出队清 posted，并对 `closed` 事件判 stale 跳过不派发。
+- `ngx_close_connection` 除既有的 posted 队列摘除外，清除 read/write 的 active/posted 并标记 closed。
+- `ngx_event_connect_peer` 的 NGX_AGAIN 分支自动把 read/write 注册到事件后端（对齐真实 nginx）；新增 `ngx_stub_connect_auto_post` 旋钮（默认 0，保持既有测试的连接完成时机由 `dp_complete_connect` 手工驱动），非零时自动投递 read/write；新增 `ngx_stub_posted_count()` 查询。
+- 新增 `test_stub_event_state` 自测：post 去重、close 前后队列状态（摘除/标志清除/不再派发）、drain stale 跳过、AGAIN connect 自动注册与 auto_post 投递后恰好派发一次。
+- `test_dp_connect_fail_multi_addr` 增补断言：首连接事件自动注册（active）、关闭后 closed 标记与 active 清除。
+
+### Minor 3：高水位断言直接化 + 读事件失败注入
+
+`tests/test_glue.c`：
+- `test_dp_upstream_high_water` 重写断言：高水位断点前后直接检查 `mieru_mux_pending_output_size(conn->mux)`（>= HIGH_WATER 命中、flush 后 < HIGH_WATER）；高水位期间断言 posted 队列无 upstream read（无重复投递）；解除停滞后断言 `ngx_stub_posted_count(up->c.read) == 1`（恰好重新投递一次）再 drain。
+- 新增 `test_dp_upstream_read_event_fail`：高水位 break 出口注入 `ngx_stub_handle_read_fail=1`，断言 pending 达高水位、upstream 连接被 `usess_fail` 关闭、连接整体存活、EOF 后正常 finalize。
+
+### 验证
+
+| 验证 | 命令 | 结果 |
+|---|---|---|
+| 标准测试套件 | `make test` | 12 个测试二进制全绿，`bin/test_glue: ALL OK`，exit 0 |
+| ASan/UBSan + LeakSanitizer | `make test CFLAGS='-O0 -fsanitize=address,undefined -fno-omit-frame-pointer'` | 全绿，无 ASan/UBSan/泄漏报告，exit 0 |
+| 真实 nginx 编译 | `make module`（nginx 1.28.0，-Werror） | 编译链接通过，产出 `build/ngx_stream_mieru_module.so`，无 warning/error，exit 0 |
+| 配置语法 | `nginx -t` 加载模块 + mieru 指令 | `syntax is ok` / `test is successful`，exit 0 |
+| 错误配置拒绝 | `nginx -t`（mieru on 无 mieru_user） | `[emerg] mieru is on but no mieru_user configured`，exit 1 |
+| 确定性 | `bin/test_glue` 连续运行 5 次 | 全部 `ALL OK`，无随机失败 |
+| Critical 1 红绿 | 回退为轮 2 形态 + ASan | `heap-use-after-free in ngx_stream_mieru_up_flush`（栈与复审调用链一致）；恢复后全绿 |
+| Major 1 红绿 | 回退为轮 2 单指针清零 | 2 个新用例红（非法 key 在前 / 多 password），恢复后全绿 |
