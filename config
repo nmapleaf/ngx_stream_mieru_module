@@ -2,7 +2,18 @@ ngx_addon_name=ngx_stream_mieru_module
 if test "$ngx_module_link" = DYNAMIC; then
     ngx_module_type=STREAM
     ngx_module_name=ngx_stream_mieru_module
-    ngx_module_srcs="$ngx_addon_dir/src/ngx_stream_mieru_module.c"
+    ngx_module_srcs="$ngx_addon_dir/src/ngx_stream_mieru_module.c \
+                     $ngx_addon_dir/src/mieru_egress_ngx.c \
+                     $ngx_addon_dir/src/mieru_cipher.c \
+                     $ngx_addon_dir/src/mieru_egress.c \
+                     $ngx_addon_dir/src/mieru_key.c \
+                     $ngx_addon_dir/src/mieru_mux.c \
+                     $ngx_addon_dir/src/mieru_replay.c \
+                     $ngx_addon_dir/src/mieru_segment.c \
+                     $ngx_addon_dir/src/mieru_session.c \
+                     $ngx_addon_dir/src/mieru_sha256.c \
+                     $ngx_addon_dir/src/mieru_socks.c \
+                     $ngx_addon_dir/src/mieru_user.c"
     ngx_module_libs="-lsodium"
     . auto/module
 else

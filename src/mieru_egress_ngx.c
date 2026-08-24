@@ -1,0 +1,708 @@
+/* mieru 出口的 nginx 事件驱动部分：openSession → egress 决策 →
+ * 直连（ngx_event_connect_peer）或域名解析（ngx_resolver）→ 双向转发。
+ * 本文件允许 include nginx 头；协议决策本身在 libc-only 的
+ * mieru_egress.c（mieru_egress_decide）。
+ *
+ * 裁定要点：
+ *   - REJECT 与一切 dial 失败走同一可观察行为：error close 静默断开
+ *     （mieru_mux_session_upstream_result 非零状态），不序列化 socks5
+ *     reply 字节（v1 不做）；
+ *   - PROXY 动作 v1 留桩：配置层无法产生 PROXY 规则，此处防御性
+ *     fail-closed；
+ *   - upstream EOF → mieru_mux_close_session 优雅关闭（对齐 Go
+ *     BidiCopy 一端结束即收尾）；upstream 错误 → error close；
+ *   - 域名解析结果深拷贝后逐地址尝试（对齐 Go DialContext 的地址
+ *     遍历，首个连通即停）。
+ */
+#include "ngx_stream_mieru_module.h"
+
+static ngx_stream_mieru_usess_t *ngx_stream_mieru_find_usess(
+    ngx_stream_mieru_conn_t *conn, uint32_t sid);
+static void ngx_stream_mieru_close_usess(ngx_stream_mieru_usess_t *usess);
+static void ngx_stream_mieru_usess_fail(ngx_stream_mieru_usess_t *usess);
+static void ngx_stream_mieru_try_next_connect(ngx_stream_mieru_usess_t *usess);
+static void ngx_stream_mieru_connect_complete(ngx_stream_mieru_usess_t *usess);
+static void ngx_stream_mieru_resolve_handler(ngx_resolver_ctx_t *ctx);
+static void ngx_stream_mieru_connect_handler(ngx_event_t *ev);
+static void ngx_stream_mieru_upstream_read(ngx_event_t *rev);
+static void ngx_stream_mieru_upstream_write(ngx_event_t *wev);
+static ngx_int_t ngx_stream_mieru_test_connect(ngx_connection_t *c);
+static ngx_int_t ngx_stream_mieru_up_flush(ngx_stream_mieru_usess_t *usess);
+
+static ngx_stream_mieru_usess_t *
+ngx_stream_mieru_find_usess(ngx_stream_mieru_conn_t *conn, uint32_t sid)
+{
+    ngx_stream_mieru_usess_t *usess;
+
+    for (usess = conn->usess_head; usess != NULL; usess = usess->next) {
+        if (usess->sid == sid) {
+            return usess;
+        }
+    }
+    return NULL;
+}
+
+/* 关闭并释放 usess（关 upstream 连接、取消解析、释放缓冲并从链表摘除）。
+ * 可在 mux 回调栈内运行（不触碰 mux 会话对象）。 */
+static void
+ngx_stream_mieru_close_usess(ngx_stream_mieru_usess_t *usess)
+{
+    ngx_stream_mieru_conn_t *conn = usess->conn;
+    ngx_stream_mieru_usess_t **link;
+
+    if (usess->rctx != NULL) {
+        ngx_resolve_name_done(usess->rctx);
+        usess->rctx = NULL;
+    }
+    if (usess->pc.connection != NULL) {
+        usess->pc.connection->data = NULL;
+        ngx_close_connection(usess->pc.connection);
+        usess->pc.connection = NULL;
+    }
+
+    for (link = &conn->usess_head; *link != NULL; link = &(*link)->next) {
+        if (*link == usess) {
+            *link = usess->next;
+            break;
+        }
+    }
+
+    free(usess->addrs);
+    free(usess->up_buf);
+    free(usess->name.data);
+    free(usess);
+}
+
+/* error close：静默断开（无新增 wire 字节）。on_close_session 回调会
+ * 重入执行 ngx_stream_mieru_close_usess 释放 usess —— 调用本函数后
+ * 调用方不得再触碰 usess。 */
+static void
+ngx_stream_mieru_usess_fail(ngx_stream_mieru_usess_t *usess)
+{
+    ngx_stream_mieru_conn_t *conn = usess->conn;
+
+    (void) mieru_mux_session_upstream_result(conn->mux, usess->sid, 1);
+}
+
+void
+ngx_stream_mieru_egress_close_session(ngx_stream_mieru_conn_t *conn,
+                                      uint32_t sid)
+{
+    ngx_stream_mieru_usess_t *usess;
+
+    usess = ngx_stream_mieru_find_usess(conn, sid);
+    if (usess != NULL) {
+        ngx_stream_mieru_close_usess(usess);
+    }
+}
+
+void
+ngx_stream_mieru_egress_close_all(ngx_stream_mieru_conn_t *conn)
+{
+    while (conn->usess_head != NULL) {
+        ngx_stream_mieru_close_usess(conn->usess_head);
+    }
+}
+
+/* 客户端 → upstream 待发队列追加。返回 0 / -1 (NOMEM) / -2 (超硬上限)。 */
+static int
+ngx_stream_mieru_usess_buf_append(ngx_stream_mieru_usess_t *usess,
+                                  const uint8_t *data, size_t len)
+{
+    size_t pending;
+
+    if (len == 0) {
+        return 0;
+    }
+    pending = usess->up_len - usess->up_sent;
+    if (pending + len > NGX_STREAM_MIERU_UP_BACKLOG_MAX) {
+        return -2;
+    }
+    if (usess->up_sent != 0) {
+        /* 压缩已发送前缀。 */
+        memmove(usess->up_buf, usess->up_buf + usess->up_sent, pending);
+        usess->up_len = pending;
+        usess->up_sent = 0;
+    }
+    if (usess->up_len + len > usess->up_cap) {
+        size_t cap = usess->up_cap == 0 ? 8192 : usess->up_cap;
+        uint8_t *buf;
+
+        while (cap < usess->up_len + len) {
+            cap *= 2;
+        }
+        buf = realloc(usess->up_buf, cap);
+        if (buf == NULL) {
+            return -1;
+        }
+        usess->up_buf = buf;
+        usess->up_cap = cap;
+    }
+    ngx_memcpy(usess->up_buf + usess->up_len, data, len);
+    usess->up_len += len;
+    return 0;
+}
+
+/* 冲刷待发队列。返回 NGX_OK（含 AGAIN 保留残余）/ NGX_ERROR。 */
+static ngx_int_t
+ngx_stream_mieru_up_flush(ngx_stream_mieru_usess_t *usess)
+{
+    ngx_connection_t *pc = usess->pc.connection;
+
+    if (pc == NULL || !usess->connected) {
+        return NGX_OK;
+    }
+    while (usess->up_sent < usess->up_len) {
+        ssize_t n = pc->send(pc, usess->up_buf + usess->up_sent,
+                             usess->up_len - usess->up_sent);
+        if (n > 0) {
+            usess->up_sent += (size_t) n;
+            continue;
+        }
+        if (n == NGX_AGAIN) {
+            (void) ngx_handle_write_event(pc->write, 0);
+            return NGX_OK;
+        }
+        return NGX_ERROR;
+    }
+    usess->up_len = usess->up_sent = 0;
+    return NGX_OK;
+}
+
+void
+ngx_stream_mieru_egress_session_data(ngx_stream_mieru_conn_t *conn,
+                                     uint32_t sid, const uint8_t *data,
+                                     size_t len)
+{
+    ngx_stream_mieru_usess_t *usess;
+    ngx_connection_t *pc;
+    ssize_t n;
+    int rc;
+
+    usess = ngx_stream_mieru_find_usess(conn, sid);
+    if (usess == NULL) {
+        return;   /* 会话已在关闭途中：丢弃（session 层同样丢弃） */
+    }
+
+    pc = usess->pc.connection;
+    if (usess->connected && pc != NULL && usess->up_len == 0) {
+        /* 快路径：直接发送。 */
+        n = pc->send(pc, (u_char *) data, len);
+        if (n > 0) {
+            data += n;
+            len -= (size_t) n;
+        } else if (n == NGX_ERROR) {
+            ngx_stream_mieru_usess_fail(usess);
+            return;
+        }
+        /* NGX_AGAIN：整体排队 */
+        if (len == 0) {
+            return;
+        }
+    }
+
+    rc = ngx_stream_mieru_usess_buf_append(usess, data, len);
+    if (rc == 0) {
+        if (usess->connected &&
+            ngx_stream_mieru_up_flush(usess) == NGX_ERROR)
+        {
+            ngx_stream_mieru_usess_fail(usess);
+        }
+        return;
+    }
+    /* NOMEM 或积压超上限：协议流不允许丢字节，判 upstream 故障。 */
+    ngx_stream_mieru_usess_fail(usess);
+}
+
+ngx_uint_t
+ngx_stream_mieru_egress_backpressured(ngx_stream_mieru_conn_t *conn)
+{
+    ngx_stream_mieru_usess_t *usess;
+
+    for (usess = conn->usess_head; usess != NULL; usess = usess->next) {
+        if (usess->up_len - usess->up_sent > NGX_STREAM_MIERU_UP_BACKLOG_GATE) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void
+ngx_stream_mieru_egress_pump(ngx_stream_mieru_conn_t *conn)
+{
+    ngx_stream_mieru_usess_t *usess;
+
+    /* 投递而非直接调用：避免 handler 内 teardown 造成嵌套释放；
+     * posted 事件由事件循环顶层派发。 */
+    for (usess = conn->usess_head; usess != NULL; usess = usess->next) {
+        ngx_connection_t *pc = usess->pc.connection;
+
+        if (usess->connected && pc != NULL && pc->read->ready) {
+            ngx_post_event(pc->read, &ngx_posted_events);
+        }
+    }
+}
+
+void
+ngx_stream_mieru_egress_resume_downstream(ngx_stream_mieru_conn_t *conn)
+{
+    if (conn->down_stalled &&
+        !ngx_stream_mieru_egress_backpressured(conn))
+    {
+        conn->down_stalled = 0;
+        if (conn->c->read->ready) {
+            ngx_post_event(conn->c->read, &ngx_posted_events);
+        }
+    }
+}
+
+/* ---------------- 拨号 ---------------- */
+
+static ngx_int_t
+ngx_stream_mieru_test_connect(ngx_connection_t *c)
+{
+    int        err;
+    socklen_t  len;
+
+#if (NGX_HAVE_KQUEUE)
+
+    if (ngx_event_flags & NGX_USE_KQUEUE_EVENT)  {
+        err = c->write->kq_errno ? c->write->kq_errno : c->read->kq_errno;
+
+        if (err) {
+            (void) ngx_connection_error(c, err,
+                                    "kevent() reported that connect() failed");
+            return NGX_ERROR;
+        }
+
+    } else
+#endif
+    {
+        err = 0;
+        len = sizeof(int);
+
+        if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, (void *) &err, &len)
+            == -1)
+        {
+            err = ngx_socket_errno;
+        }
+
+        if (err) {
+            (void) ngx_connection_error(c, err, "connect() failed");
+            return NGX_ERROR;
+        }
+    }
+
+    return NGX_OK;
+}
+
+/* 依次尝试候选地址；全部失败 → error close。 */
+static void
+ngx_stream_mieru_try_next_connect(ngx_stream_mieru_usess_t *usess)
+{
+    ngx_stream_mieru_conn_t *conn = usess->conn;
+    ngx_peer_connection_t *pc;
+    ngx_int_t rc;
+
+    while (usess->next_addr < usess->naddrs) {
+        struct sockaddr *sa;
+        socklen_t salen;
+
+        sa = (struct sockaddr *) &usess->addrs[usess->next_addr++];
+        salen = sa->sa_family == AF_INET6 ? sizeof(struct sockaddr_in6)
+                                          : sizeof(struct sockaddr_in);
+
+        pc = &usess->pc;
+        ngx_memzero(pc, sizeof(*pc));
+        pc->sockaddr = sa;
+        pc->socklen = salen;
+        pc->name = &usess->name;
+        pc->get = ngx_event_get_peer;
+        pc->type = SOCK_STREAM;
+        pc->log = conn->c->log;
+        pc->log_error = NGX_ERROR_ERR;
+
+        rc = ngx_event_connect_peer(pc);
+        if (rc == NGX_ERROR || rc == NGX_BUSY || rc == NGX_DECLINED) {
+            pc->connection = NULL;   /* 失败路径连接已被内部关闭 */
+            continue;
+        }
+
+        pc->connection->data = usess;
+        pc->connection->read->handler = ngx_stream_mieru_connect_handler;
+        pc->connection->write->handler = ngx_stream_mieru_connect_handler;
+
+        if (rc == NGX_AGAIN) {
+            return;
+        }
+
+        /* NGX_OK：本地环回等立即连通。complete 内的失败路径会重入
+         * 释放 usess，调用后不得再触碰。 */
+        ngx_stream_mieru_connect_complete(usess);
+        return;
+    }
+
+    ngx_stream_mieru_usess_fail(usess);
+}
+
+/* 拨号完成（含立即连通路径）：标记就绪、完成 mux 拨号、冲刷积压。 */
+static void
+ngx_stream_mieru_connect_complete(ngx_stream_mieru_usess_t *usess)
+{
+    ngx_connection_t *c = usess->pc.connection;
+    ngx_stream_mieru_conn_t *conn = usess->conn;
+
+    usess->connected = 1;
+    c->read->handler = ngx_stream_mieru_upstream_read;
+    c->write->handler = ngx_stream_mieru_upstream_write;
+
+    if (mieru_mux_session_upstream_result(conn->mux, usess->sid, 0)
+            != MIERU_MUX_OK)
+    {
+        /* 会话已不在可完成拨号的状态（理论上不可达：会话关闭会先经
+         * on_close_session 释放 usess，本处理器不会被调用）。防御性
+         * 直接拆除 upstream。 */
+        ngx_stream_mieru_close_usess(usess);
+        return;
+    }
+
+    if (ngx_stream_mieru_up_flush(usess) == NGX_ERROR) {
+        ngx_stream_mieru_usess_fail(usess);
+        return;
+    }
+    ngx_stream_mieru_egress_resume_downstream(conn);
+}
+
+static void
+ngx_stream_mieru_connect_handler(ngx_event_t *ev)
+{
+    ngx_connection_t *c;
+    ngx_stream_mieru_usess_t *usess;
+    ngx_stream_mieru_conn_t *conn;
+
+    c = ev->data;
+    usess = c->data;
+    if (usess == NULL) {
+        return;   /* 会话已关闭，连接随 close_usess 拆除 */
+    }
+    conn = usess->conn;
+
+    if (conn->closing) {
+        return;
+    }
+    if (ev->timedout ||
+        ngx_stream_mieru_test_connect(c) != NGX_OK)
+    {
+        ngx_stream_mieru_try_next_connect(usess);
+        return;
+    }
+
+    ngx_stream_mieru_connect_complete(usess);
+}
+
+static void
+ngx_stream_mieru_resolve_handler(ngx_resolver_ctx_t *ctx)
+{
+    ngx_stream_mieru_usess_t *usess = ctx->data;
+    ngx_stream_mieru_conn_t *conn = usess->conn;
+    ngx_uint_t i;
+
+    /* conn 仅出现在被 stub 的 ngx_log_debug2 丢弃的 log 形参中；
+     * 显式引用以保持 -Werror 下可用（真实构建 log 形参会被求值）。 */
+    (void) conn;
+
+    usess->rctx = NULL;
+
+    if (ctx->state != NGX_OK || ctx->naddrs == 0) {
+        ngx_log_debug2(NGX_LOG_DEBUG_STREAM, conn->c->log, 0,
+                       "mieru resolve \"%V\" failed: %i",
+                       &ctx->name, ctx->state);
+        ngx_resolve_name_done(ctx);
+        ngx_stream_mieru_usess_fail(usess);
+        return;
+    }
+
+    /* 深拷贝地址（resolver 内存在 resolve_name_done 后失效）并写端口。 */
+    usess->addrs = malloc(ctx->naddrs * sizeof(struct sockaddr_storage));
+    if (usess->addrs == NULL) {
+        ngx_resolve_name_done(ctx);
+        ngx_stream_mieru_usess_fail(usess);
+        return;
+    }
+    usess->naddrs = 0;
+    for (i = 0; i < ctx->naddrs; i++) {
+        struct sockaddr_storage *ss;
+        socklen_t salen = ctx->addrs[i].socklen;
+
+        if (salen == 0 || salen > sizeof(struct sockaddr_storage)) {
+            continue;
+        }
+        ss = &usess->addrs[usess->naddrs];
+        ngx_memcpy(ss, ctx->addrs[i].sockaddr, salen);
+        switch (ss->ss_family) {
+        case AF_INET:
+            ((struct sockaddr_in *) ss)->sin_port = htons(usess->port);
+            break;
+#if (NGX_HAVE_INET6)
+        case AF_INET6:
+            ((struct sockaddr_in6 *) ss)->sin6_port = htons(usess->port);
+            break;
+#endif
+        default:
+            continue;
+        }
+        usess->naddrs++;
+    }
+    ngx_resolve_name_done(ctx);
+
+    if (usess->naddrs == 0) {
+        ngx_stream_mieru_usess_fail(usess);
+        return;
+    }
+    usess->next_addr = 0;
+    ngx_stream_mieru_try_next_connect(usess);
+}
+
+/* ---------------- openSession 入口 ---------------- */
+
+void
+ngx_stream_mieru_egress_open(ngx_stream_mieru_conn_t *conn, uint32_t sid,
+                             const mieru_socks_request_t *req)
+{
+    ngx_stream_mieru_usess_t *usess;
+    mieru_egress_decision_t dec;
+    ngx_stream_core_srv_conf_t *cscf;
+    size_t name_len;
+
+    usess = calloc(1, sizeof(*usess));
+    if (usess == NULL) {
+        (void) mieru_mux_session_upstream_result(conn->mux, sid, 1);
+        return;
+    }
+    usess->sid = sid;
+    usess->conn = conn;
+    usess->port = req->port;
+    usess->next = conn->usess_head;
+    conn->usess_head = usess;
+
+    /* peer 名（日志）：host 字节 + ":port"，malloc 持有以覆盖异步解析
+     * 全程（req 指向 mux 会话内部存储，解析期间会话可能关闭）。内嵌
+     * NUL 原样保留，ngx_str_t 按长度界定。 */
+    name_len = req->host_len;
+    usess->name.len = name_len + 7;
+    usess->name.data = malloc(usess->name.len + 1);
+    if (usess->name.data == NULL) {
+        ngx_stream_mieru_usess_fail(usess);
+        return;
+    }
+    ngx_memcpy(usess->name.data, req->host, name_len);
+    ngx_snprintf(usess->name.data + name_len, 8, ":%d", req->port);
+    usess->name.len = name_len + ngx_strlen(usess->name.data + name_len);
+
+    mieru_egress_decide(conn->conf->egress, req, (uint32_t) ngx_random(),
+                        &dec);
+    if (dec.action != MIERU_EGRESS_DIRECT) {
+        /* REJECT（策略拒绝）与 PROXY（v1 配置不可达，防御性
+         * fail-closed）：静默 error close。 */
+        ngx_stream_mieru_usess_fail(usess);
+        return;
+    }
+
+    /* 直连：atyp 为 IP，或 DOMAIN 内容实为 IP 文本（客户端可能如此）。
+     * host 内嵌 NUL 时跳过 IP 直解，避免前缀误配。 */
+    if (req->atyp == MIERU_ADDR_IPV4 || req->atyp == MIERU_ADDR_IPV6 ||
+        (req->atyp == MIERU_ADDR_DOMAIN &&
+         memchr(req->host, '\0', req->host_len) == NULL))
+    {
+        struct sockaddr_storage ss;
+        char host_z[256];
+        int parsed;
+
+        ngx_memzero(&ss, sizeof(ss));
+        ngx_memcpy(host_z, req->host, req->host_len);
+        host_z[req->host_len] = '\0';
+        parsed = 0;
+
+        if (req->atyp == MIERU_ADDR_IPV4 || req->atyp == MIERU_ADDR_DOMAIN) {
+            struct sockaddr_in *sin = (struct sockaddr_in *) &ss;
+
+            if (inet_pton(AF_INET, host_z, &sin->sin_addr) == 1) {
+                sin->sin_family = AF_INET;
+                sin->sin_port = htons(req->port);
+                parsed = 1;
+            }
+        }
+        if (!parsed &&
+            (req->atyp == MIERU_ADDR_IPV6 || req->atyp == MIERU_ADDR_DOMAIN))
+        {
+#if (NGX_HAVE_INET6)
+            struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *) &ss;
+
+            if (inet_pton(AF_INET6, host_z, &sin6->sin6_addr) == 1) {
+                sin6->sin6_family = AF_INET6;
+                sin6->sin6_port = htons(req->port);
+                parsed = 1;
+            }
+#endif
+        }
+
+        if (parsed) {
+            usess->addrs = malloc(sizeof(struct sockaddr_storage));
+            if (usess->addrs == NULL) {
+                ngx_stream_mieru_usess_fail(usess);
+                return;
+            }
+            ngx_memcpy(usess->addrs, &ss, sizeof(ss));
+            usess->naddrs = 1;
+            usess->next_addr = 0;
+            ngx_stream_mieru_try_next_connect(usess);
+            return;
+        }
+
+        if (req->atyp != MIERU_ADDR_DOMAIN) {
+            /* atyp 声称 IP 但文本不可解析：静默失败（不应发生，
+             * socks 层已保证 IP 文本形态）。 */
+            ngx_stream_mieru_usess_fail(usess);
+            return;
+        }
+    }
+
+    /* 域名：经 stream server 块的 resolver 指令解析。 */
+    cscf = ngx_stream_get_module_srv_conf(conn->s, ngx_stream_core_module);
+    {
+        ngx_resolver_ctx_t *ctx, temp;
+
+        ngx_memzero(&temp, sizeof(temp));
+        /* resolver 只读 name 数据；usess->name.data 的前 host_len 字节
+         * 即主机名（malloc 持有，生命周期覆盖异步解析）。 */
+        temp.name.data = usess->name.data;
+        temp.name.len = req->host_len;
+
+        ctx = ngx_resolve_start(cscf->resolver, &temp);
+        if (ctx == NULL) {
+            ngx_stream_mieru_usess_fail(usess);
+            return;
+        }
+        if (ctx == NGX_NO_RESOLVER) {
+            ngx_log_error(NGX_LOG_ERR, conn->c->log, 0,
+                          "no resolver defined to resolve mieru target");
+            ngx_stream_mieru_usess_fail(usess);
+            return;
+        }
+
+        ctx->name = temp.name;
+        ctx->handler = ngx_stream_mieru_resolve_handler;
+        ctx->data = usess;
+        ctx->timeout = cscf->resolver_timeout;
+        usess->rctx = ctx;
+
+        if (ngx_resolve_name(ctx) != NGX_OK) {
+            usess->rctx = NULL;
+            ngx_stream_mieru_usess_fail(usess);
+            return;
+        }
+        /* quick（IP 字面量缓存）路径：handler 已同步执行完毕，
+         * usess 可能已被释放，此处不得再触碰。 */
+    }
+}
+
+/* ---------------- upstream 数据面 ---------------- */
+
+static void
+ngx_stream_mieru_upstream_read(ngx_event_t *rev)
+{
+    ngx_connection_t *pc;
+    ngx_stream_mieru_usess_t *usess;
+    ngx_stream_mieru_conn_t *conn;
+    uint8_t buf[16384];
+
+    pc = rev->data;
+    usess = pc->data;
+    if (usess == NULL) {
+        return;
+    }
+    conn = usess->conn;
+
+    if (conn->closing || rev->timedout) {
+        return;
+    }
+
+    for (;;) {
+        ssize_t n;
+        size_t zero;
+        int rc;
+
+        /* wire 高水位：暂停读 upstream，把 TCP 背压回传给目标端；
+         * 下行 flush 完成后由 egress_pump 重新泵送。 */
+        if (mieru_mux_pending_output_size(conn->mux) >=
+            NGX_STREAM_MIERU_WIRE_HIGH_WATER)
+        {
+            return;
+        }
+
+        n = pc->recv(pc, buf, sizeof(buf));
+        if (n == NGX_AGAIN) {
+            break;
+        }
+        if (n == 0) {
+            /* upstream EOF：优雅关闭会话（closeSessionRequest 进 wire）。
+             * on_close_session 重入释放 usess 并关闭 pc —— 此后不得
+             * 再触碰 usess/pc。 */
+            (void) mieru_mux_close_session(conn->mux, usess->sid);
+            if (conn->closing) {
+                return;
+            }
+            if (ngx_stream_mieru_down_flush(conn) == NGX_ERROR) {
+                conn->closing = 1;
+                ngx_stream_mieru_teardown(conn);
+            }
+            return;
+        }
+        if (n == NGX_ERROR) {
+            ngx_stream_mieru_usess_fail(usess);
+            return;
+        }
+
+        zero = 0;
+        rc = mieru_mux_session_write(conn->mux, usess->sid, buf,
+                                     (size_t) n, NULL, &zero);
+        if (rc == MIERU_MUX_DROPPED) {
+            continue;   /* 会话关闭中：丢弃 */
+        }
+        if (rc != MIERU_MUX_OK) {
+            /* 输出序列化失败（含 wire 超限）：黑洞整个连接。 */
+            conn->closing = 1;
+            ngx_stream_mieru_teardown(conn);
+            return;
+        }
+        if (ngx_stream_mieru_down_flush(conn) == NGX_ERROR) {
+            ngx_stream_mieru_teardown(conn);
+            return;
+        }
+        if (conn->closing || !rev->ready) {
+            return;
+        }
+    }
+}
+
+static void
+ngx_stream_mieru_upstream_write(ngx_event_t *wev)
+{
+    ngx_connection_t *pc;
+    ngx_stream_mieru_usess_t *usess;
+
+    pc = wev->data;
+    usess = pc->data;
+    if (usess == NULL) {
+        return;
+    }
+
+    if (usess->conn->closing || wev->timedout) {
+        return;
+    }
+    if (ngx_stream_mieru_up_flush(usess) == NGX_ERROR) {
+        ngx_stream_mieru_usess_fail(usess);
+        return;
+    }
+    ngx_stream_mieru_egress_resume_downstream(usess->conn);
+}

@@ -1,77 +1,917 @@
-#include <ngx_config.h>
-#include <ngx_core.h>
-#include <ngx_stream.h>
+/* ngx_stream_mieru_module：mieru v3.36 服务端协议栈接入 nginx stream 框架。
+ *
+ * 结构参照 ngx_stream_proxy_module.c，但上游连接不走 ngx_stream_upstream
+ * 框架（该框架与 stream 会话 1:1 绑定并接管 finalize 语义），原因：一条
+ * 下游连接上 mux 复用多条 mieru 会话，每条会话各需要一个独立的 upstream
+ * TCP 连接，由本模块用裸 ngx_event_connect_peer 自行管理（见
+ * mieru_egress_ngx.c）。
+ *
+ * 接管语义（控制器裁定："独占接管"）：server 块配置 `mieru on;` 后，该
+ * 端口的所有 TCP 流量一律按 mieru 协议处理；协议/AEAD/认证失败一律黑洞
+ * （静默断开，零响应字节），不回退 proxy_pass。preread 阶段首次调用即
+ * 接管（返回 NGX_DONE），此刻核心尚未读取任何字节，规避了 preread 的
+ * MSG_PEEK/消费双路径歧义；仅当其他 preread 模块（如 ssl_preread）先行
+ * 返回 NGX_AGAIN 时才可能已有缓冲字节，此时按 ngx_stream_preread_can_peek
+ * 的同款条件区分：peek 路径字节仍在 socket（丢弃缓冲），非 peek 路径
+ * 字节已被消费（先喂给 mux）。
+ *
+ * 时钟域：replay 缓存与 mux_tick 的 now_ms 必须使用 CLOCK_MONOTONIC
+ * （mux 生产模式内部即以 clock_gettime(CLOCK_MONOTONIC) 采样，见
+ * mieru_mux.c mux_refresh_time/mux_replay_now）。ngx_current_msec 是墙钟
+ * （gettimeofday），若混入会使防重放判重的过期比较跨时钟域，故本层一律
+ * 使用 ngx_stream_mieru_monotonic_ms()（对派发补充上下文中"用
+ * ngx_current_msec"建议的有意偏离，理由见任务报告）。
+ *
+ * v1 有意裁剪（对齐控制器裁定与 Go stream 事实）：
+ *   - 无 idle 超时（Go readOneSegmentTimeout 超时不语义化断连，retry）；
+ *   - 无 connect 超时定时器（Go net.Dialer{} 无超时，依赖 OS）；
+ *   - socks5 reply 字节不序列化到会话（REJECT 与 dial 失败同为静默
+ *     error close）；
+ *   - worker_processes 强制为 1（init_process 校验，否则 emerg）。
+ */
+#include "ngx_stream_mieru_module.h"
 
-typedef struct {
-    ngx_flag_t enable;
-} ngx_stream_mieru_srv_conf_t;
+#include "mieru_key.h"
+#include "mieru_replay.h"
+
+/* 下游读/upstream 读共用的每连接暂存缓冲（单线程事件循环内串行使用）。 */
+#define NGX_STREAM_MIERU_RECV_BUF_SIZE 16384
 
 static void *ngx_stream_mieru_create_srv_conf(ngx_conf_t *cf);
-static char *ngx_stream_mieru_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child);
+static char *ngx_stream_mieru_merge_srv_conf(ngx_conf_t *cf, void *parent,
+    void *child);
+static char *ngx_stream_mieru_user(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
+static char *ngx_stream_mieru_egress_deny(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
+static char *ngx_stream_mieru_egress_default(ngx_conf_t *cf,
+    ngx_command_t *cmd, void *conf);
+static void ngx_stream_mieru_srv_conf_cleanup(void *data);
 static ngx_int_t ngx_stream_mieru_postconfiguration(ngx_conf_t *cf);
+static ngx_int_t ngx_stream_mieru_init_process(ngx_cycle_t *cycle);
+static void ngx_stream_mieru_exit_process(ngx_cycle_t *cycle);
 static ngx_int_t ngx_stream_mieru_content_handler(ngx_stream_session_t *s);
+static void ngx_stream_mieru_downstream_read(ngx_event_t *rev);
+static void ngx_stream_mieru_downstream_write(ngx_event_t *wev);
+static void ngx_stream_mieru_tick_handler(ngx_event_t *ev);
+static void ngx_stream_mieru_on_open_session(mieru_mux_t *m, uint32_t sid,
+    const mieru_socks_request_t *req, void *ctx);
+static void ngx_stream_mieru_on_session_data(mieru_mux_t *m, uint32_t sid,
+    const uint8_t *data, size_t len, void *ctx);
+static void ngx_stream_mieru_on_close_session(mieru_mux_t *m, uint32_t sid,
+    uint8_t status, void *ctx);
+static void ngx_stream_mieru_on_protocol_error(mieru_mux_t *m, void *ctx);
 
 static ngx_command_t ngx_stream_mieru_commands[] = {
+
     { ngx_string("mieru"),
       NGX_STREAM_SRV_CONF|NGX_CONF_FLAG,
       ngx_conf_set_flag_slot,
       NGX_STREAM_SRV_CONF_OFFSET,
       offsetof(ngx_stream_mieru_srv_conf_t, enable),
       NULL },
+
+    { ngx_string("mieru_user"),
+      NGX_STREAM_SRV_CONF|NGX_CONF_TAKE2,
+      ngx_stream_mieru_user,
+      NGX_STREAM_SRV_CONF_OFFSET,
+      0,
+      NULL },
+
+    { ngx_string("mieru_mtu"),
+      NGX_STREAM_SRV_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_size_slot,
+      NGX_STREAM_SRV_CONF_OFFSET,
+      offsetof(ngx_stream_mieru_srv_conf_t, mtu),
+      NULL },
+
+    { ngx_string("mieru_user_hint_mandatory"),
+      NGX_STREAM_SRV_CONF|NGX_CONF_FLAG,
+      ngx_conf_set_flag_slot,
+      NGX_STREAM_SRV_CONF_OFFSET,
+      offsetof(ngx_stream_mieru_srv_conf_t, user_hint_mandatory),
+      NULL },
+
+    { ngx_string("mieru_egress_deny"),
+      NGX_STREAM_SRV_CONF|NGX_CONF_TAKE2,
+      ngx_stream_mieru_egress_deny,
+      NGX_STREAM_SRV_CONF_OFFSET,
+      0,
+      NULL },
+
+    { ngx_string("mieru_egress_default"),
+      NGX_STREAM_SRV_CONF|NGX_CONF_TAKE1,
+      ngx_stream_mieru_egress_default,
+      NGX_STREAM_SRV_CONF_OFFSET,
+      0,
+      NULL },
+
     ngx_null_command
 };
 
 static ngx_stream_module_t ngx_stream_mieru_module_ctx = {
-    NULL, ngx_stream_mieru_postconfiguration,
-    NULL, NULL,
-    ngx_stream_mieru_create_srv_conf, ngx_stream_mieru_merge_srv_conf
+    NULL,                                  /* preconfiguration */
+    ngx_stream_mieru_postconfiguration,    /* postconfiguration */
+    NULL,                                  /* create_main_conf */
+    NULL,                                  /* init_main_conf */
+    ngx_stream_mieru_create_srv_conf,
+    ngx_stream_mieru_merge_srv_conf
 };
 
 ngx_module_t ngx_stream_mieru_module = {
-    NGX_MODULE_V1, &ngx_stream_mieru_module_ctx, ngx_stream_mieru_commands,
-    NGX_STREAM_MODULE, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+    NGX_MODULE_V1,
+    &ngx_stream_mieru_module_ctx,
+    ngx_stream_mieru_commands,
+    NGX_STREAM_MODULE,
+    NULL,                                  /* init_master */
+    NULL,                                  /* init_module */
+    ngx_stream_mieru_init_process,
+    NULL,                                  /* init_thread */
+    NULL,                                  /* exit_thread */
+    ngx_stream_mieru_exit_process,
+    NULL,                                  /* exit_master */
     NGX_MODULE_V1_PADDING
 };
+
+/* 服务端级防重放缓存：worker 级唯一实例（单 worker 强制）。
+ * 时钟域 CLOCK_MONOTONIC 秒（见文件头注释）。 */
+static mieru_replay_cache_t *ngx_stream_mieru_replay;
+
+/* ---------------- 指令解析 ---------------- */
 
 static void *
 ngx_stream_mieru_create_srv_conf(ngx_conf_t *cf)
 {
-    ngx_stream_mieru_srv_conf_t *conf = ngx_pcalloc(cf->pool, sizeof(*conf));
-    if (conf == NULL) return NULL;
+    ngx_stream_mieru_srv_conf_t *conf;
+
+    conf = ngx_pcalloc(cf->pool, sizeof(*conf));
+    if (conf == NULL) {
+        return NULL;
+    }
     conf->enable = NGX_CONF_UNSET;
+    conf->mtu = NGX_CONF_UNSET_SIZE;
+    conf->user_hint_mandatory = NGX_CONF_UNSET;
+    conf->egress_default = NGX_CONF_UNSET;
+    conf->users = NULL;
+    conf->egress_deny = NULL;
+    conf->user_table = NULL;
+    conf->egress = NULL;
     return conf;
+}
+
+/* mieru_user name=<user> password=<pass>（可多次；k=v 次序任意）。
+ * 口令以 pool 副本暂存，merge_srv_conf 即时哈希并清零明文。 */
+static char *
+ngx_stream_mieru_user(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_stream_mieru_srv_conf_t *mscf = conf;
+    ngx_str_t *value;
+    ngx_str_t name = ngx_null_string;
+    ngx_str_t password = ngx_null_string;
+    ngx_stream_mieru_user_pair_t *pair;
+    ngx_stream_mieru_user_pair_t *pairs;
+    ngx_uint_t i;
+
+    (void) cmd;
+
+    value = cf->args->elts;
+    for (i = 1; i < cf->args->nelts; i++) {
+        if (value[i].len > 5 &&
+            ngx_strncmp(value[i].data, "name=", 5) == 0)
+        {
+            name.len = value[i].len - 5;
+            name.data = value[i].data + 5;
+        } else if (value[i].len > 9 &&
+                   ngx_strncmp(value[i].data, "password=", 9) == 0)
+        {
+            password.len = value[i].len - 9;
+            password.data = value[i].data + 9;
+        } else {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "invalid parameter \"%V\" in mieru_user",
+                               &value[i]);
+            return NGX_CONF_ERROR;
+        }
+    }
+
+    if (name.len == 0) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "mieru_user requires non-empty name=");
+        return NGX_CONF_ERROR;
+    }
+    if (password.len == 0) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "mieru_user requires non-empty password=");
+        return NGX_CONF_ERROR;
+    }
+    if (name.len > MIERU_MAX_USERNAME_LEN) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "mieru_user name exceeds %d bytes",
+                           MIERU_MAX_USERNAME_LEN);
+        return NGX_CONF_ERROR;
+    }
+
+    if (mscf->users == NULL) {
+        mscf->users = ngx_array_create(cf->pool, 2,
+                                       sizeof(ngx_stream_mieru_user_pair_t));
+        if (mscf->users == NULL) {
+            return NGX_CONF_ERROR;
+        }
+    }
+
+    pairs = mscf->users->elts;
+    for (i = 0; i < mscf->users->nelts; i++) {
+        if (pairs[i].name.len == name.len &&
+            ngx_memcmp(pairs[i].name.data, name.data, name.len) == 0)
+        {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "duplicate mieru_user \"%V\"", &name);
+            return NGX_CONF_ERROR;
+        }
+    }
+
+    pair = ngx_array_push(mscf->users);
+    if (pair == NULL) {
+        return NGX_CONF_ERROR;
+    }
+    pair->name.data = ngx_pnalloc(cf->pool, name.len + 1);
+    pair->password.data = ngx_pnalloc(cf->pool, password.len + 1);
+    if (pair->name.data == NULL || pair->password.data == NULL) {
+        return NGX_CONF_ERROR;
+    }
+    pair->name.len = name.len;
+    ngx_memcpy(pair->name.data, name.data, name.len);
+    pair->name.data[name.len] = '\0';
+    pair->password.len = password.len;
+    ngx_memcpy(pair->password.data, password.data, password.len);
+    pair->password.data[password.len] = '\0';
+    return NGX_CONF_OK;
+}
+
+/* mieru_egress_deny cidr|domain <value>（多条；按配置顺序首命中生效）。 */
+static char *
+ngx_stream_mieru_egress_deny(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_stream_mieru_srv_conf_t *mscf = conf;
+    ngx_str_t *value;
+    ngx_stream_mieru_deny_t *deny;
+
+    (void) cmd;
+
+    value = cf->args->elts;
+
+    deny = ngx_array_push(mscf->egress_deny != NULL
+                              ? mscf->egress_deny
+                              : (mscf->egress_deny =
+                                     ngx_array_create(cf->pool, 2,
+                                         sizeof(ngx_stream_mieru_deny_t))));
+    if (deny == NULL) {
+        return NGX_CONF_ERROR;
+    }
+
+    if (value[1].len == 4 && ngx_strncmp(value[1].data, "cidr", 4) == 0) {
+        deny->kind = 1;
+    } else if (value[1].len == 6 &&
+               ngx_strncmp(value[1].data, "domain", 6) == 0)
+    {
+        deny->kind = 2;
+    } else {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "mieru_egress_deny: unknown kind \"%V\", "
+                           "expect \"cidr\" or \"domain\"", &value[1]);
+        return NGX_CONF_ERROR;
+    }
+
+    if (value[2].len == 0 || value[2].len > MIERU_DNS_NAME_MAX) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "mieru_egress_deny: invalid value length");
+        return NGX_CONF_ERROR;
+    }
+
+    deny->value.len = value[2].len;
+    deny->value.data = ngx_pnalloc(cf->pool, value[2].len + 1);
+    if (deny->value.data == NULL) {
+        return NGX_CONF_ERROR;
+    }
+    ngx_memcpy(deny->value.data, value[2].data, value[2].len);
+    deny->value.data[value[2].len] = '\0';
+    return NGX_CONF_OK;
+}
+
+static char *
+ngx_stream_mieru_egress_default(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_stream_mieru_srv_conf_t *mscf = conf;
+    ngx_str_t *value;
+
+    (void) cmd;
+
+    if (mscf->egress_default != NGX_CONF_UNSET) {
+        return "is duplicate";
+    }
+    value = cf->args->elts;
+    if (value[1].len == 5 && ngx_strncmp(value[1].data, "allow", 5) == 0) {
+        mscf->egress_default = 0;
+    } else if (value[1].len == 4 &&
+               ngx_strncmp(value[1].data, "deny", 4) == 0)
+    {
+        mscf->egress_default = 1;
+    } else {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "mieru_egress_default: invalid value \"%V\", "
+                           "expect \"allow\" or \"deny\"", &value[1]);
+        return NGX_CONF_ERROR;
+    }
+    return NGX_CONF_OK;
+}
+
+/* merge 期构建的用户表/出口策略随配置周期销毁（reload 无泄漏）。 */
+static void
+ngx_stream_mieru_srv_conf_cleanup(void *data)
+{
+    ngx_stream_mieru_srv_conf_t *mscf = data;
+
+    if (mscf->user_table != NULL) {
+        mieru_user_table_free(mscf->user_table);
+        mscf->user_table = NULL;
+    }
+    if (mscf->egress != NULL) {
+        mieru_egress_free(mscf->egress);
+        mscf->egress = NULL;
+    }
 }
 
 static char *
 ngx_stream_mieru_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
 {
-    ngx_stream_mieru_srv_conf_t *prev = parent, *conf = child;
+    ngx_stream_mieru_srv_conf_t *prev = parent;
+    ngx_stream_mieru_srv_conf_t *conf = child;
+    ngx_pool_cleanup_t *cln;
+    ngx_stream_mieru_user_pair_t *pairs;
+    ngx_stream_mieru_deny_t *denies;
+    ngx_uint_t i;
+
     ngx_conf_merge_value(conf->enable, prev->enable, 0);
+    ngx_conf_merge_size_value(conf->mtu, prev->mtu, 1400);
+    ngx_conf_merge_value(conf->user_hint_mandatory,
+                         prev->user_hint_mandatory, 0);
+    if (conf->egress_default == NGX_CONF_UNSET) {
+        conf->egress_default = prev->egress_default == NGX_CONF_UNSET
+                                   ? 0
+                                   : prev->egress_default;
+    }
+    if (conf->users == NULL) {
+        conf->users = prev->users;
+    }
+    if (conf->egress_deny == NULL) {
+        conf->egress_deny = prev->egress_deny;
+    }
+
+    if (conf->mtu == 0 || conf->mtu > 65535) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "mieru_mtu must be between 1 and 65535");
+        return NGX_CONF_ERROR;
+    }
+
+    if (conf->enable &&
+        (conf->users == NULL || conf->users->nelts == 0))
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "mieru is on but no mieru_user configured");
+        return NGX_CONF_ERROR;
+    }
+
+    /* 先注册配置周期 cleanup：user_table/egress 是 malloc 构件（非 pool），
+     * 必须在构建前注册，确保后续构建步骤中途失败时（如 egress 规则非法）
+     * 仍由 pool 销毁回收，reload 反复 init/destroy 无泄漏。 */
+    if (conf->enable) {
+        cln = ngx_pool_cleanup_add(cf->pool, 0);
+        if (cln == NULL) {
+            return NGX_CONF_ERROR;
+        }
+        cln->handler = ngx_stream_mieru_srv_conf_cleanup;
+        cln->data = conf;
+    }
+
+    /* 构建用户表：hashedPassword = SHA256(password || 0x00 || name)，
+     * 配置加载期完成；无论是否启用都立即清零明文口令副本。 */
+    if (conf->users != NULL) {
+        pairs = conf->users->elts;
+        if (conf->enable) {
+            mieru_user_table_t *table;
+
+            table = mieru_user_table_new(NULL, 0);
+            if (table == NULL) {
+                return NGX_CONF_ERROR;
+            }
+            for (i = 0; i < conf->users->nelts; i++) {
+                uint8_t hashed[MIERU_SHA256_LEN];
+
+                /* 指令解析期已写入 NUL 结尾的 pool 副本。 */
+                mieru_hash_password((const char *) pairs[i].name.data,
+                                    (const char *) pairs[i].password.data,
+                                    hashed);
+                if (mieru_user_table_add(table,
+                                         (const char *) pairs[i].name.data,
+                                         hashed) != 0)
+                {
+                    ngx_explicit_memzero(hashed, sizeof(hashed));
+                    mieru_user_table_free(table);
+                    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                       "mieru_user \"%V\" rejected by user "
+                                       "table", &pairs[i].name);
+                    return NGX_CONF_ERROR;
+                }
+                ngx_explicit_memzero(hashed, sizeof(hashed));
+            }
+            conf->user_table = table;
+        }
+        /* 清零明文口令（pool 内存无法单独释放，覆写即可）。 */
+        for (i = 0; i < conf->users->nelts; i++) {
+            if (pairs[i].password.data != NULL) {
+                ngx_explicit_memzero(pairs[i].password.data,
+                                     pairs[i].password.len + 1);
+                pairs[i].password.len = 0;
+            }
+        }
+    }
+
+    /* 构建出口策略。PROXY 规则 v1 不可表达（无相应指令），天然满足
+     * "配置解析拒绝 PROXY" 的裁定。 */
+    if (conf->enable) {
+        conf->egress = mieru_egress_new();
+        if (conf->egress == NULL) {
+            return NGX_CONF_ERROR;
+        }
+        if (mieru_egress_set_default(conf->egress,
+                                     conf->egress_default
+                                         ? MIERU_EGRESS_REJECT
+                                         : MIERU_EGRESS_DIRECT)
+            != MIERU_EGRESS_OK)
+        {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                               "mieru_egress_default rejected");
+            return NGX_CONF_ERROR;
+        }
+        if (conf->egress_deny != NULL) {
+            denies = conf->egress_deny->elts;
+            for (i = 0; i < conf->egress_deny->nelts; i++) {
+                const char *v = (const char *) denies[i].value.data;
+                int rc;
+
+                if (denies[i].kind == 1) {
+                    rc = mieru_egress_add_rule(conf->egress, &v, 1, NULL, 0,
+                                               MIERU_EGRESS_REJECT, NULL, 0);
+                } else {
+                    rc = mieru_egress_add_rule(conf->egress, NULL, 0, &v, 1,
+                                               MIERU_EGRESS_REJECT, NULL, 0);
+                }
+                if (rc != MIERU_EGRESS_OK) {
+                    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                       "mieru_egress_deny: invalid %s \"%V\"",
+                                       denies[i].kind == 1 ? "cidr" : "domain",
+                                       &denies[i].value);
+                    return NGX_CONF_ERROR;
+                }
+            }
+        }
+
+    }
+
     return NGX_CONF_OK;
 }
 
 static ngx_int_t
 ngx_stream_mieru_postconfiguration(ngx_conf_t *cf)
 {
-    ngx_stream_core_main_conf_t *cmcf =
-        ngx_stream_conf_get_module_main_conf(cf, ngx_stream_core_module);
-    ngx_stream_handler_pt *h =
-        ngx_array_push(&cmcf->phases[NGX_STREAM_PREREAD_PHASE].handlers);
-    if (h == NULL) return NGX_ERROR;
-    /* stream 的 CONTENT_PHASE 是单 handler（cscf->handler），非 handlers 数组；
-       注册到 PREREAD 阶段，DECLINED 后流量继续落到 content 阶段（proxy_pass） */
+    ngx_stream_core_main_conf_t *cmcf;
+    ngx_stream_handler_pt *h;
+
+    cmcf = ngx_stream_conf_get_module_main_conf(cf, ngx_stream_core_module);
+    h = ngx_array_push(&cmcf->phases[NGX_STREAM_PREREAD_PHASE].handlers);
+    if (h == NULL) {
+        return NGX_ERROR;
+    }
+    /* stream 的 CONTENT_PHASE 是单 handler（cscf->handler），mieru 需要
+     * 在 proxy_pass 之前按协议接管连接，故注册在 PREREAD 阶段；
+     * `mieru off` 时 DECLINED，流量继续落到后续阶段。 */
     *h = ngx_stream_mieru_content_handler;
     return NGX_OK;
+}
+
+/* ---------------- 进程生命周期 ---------------- */
+
+static ngx_int_t
+ngx_stream_mieru_init_process(ngx_cycle_t *cycle)
+{
+    ngx_core_conf_t *ccf;
+    uint64_t now_sec;
+
+    ccf = (ngx_core_conf_t *) ngx_get_conf(cycle->conf_ctx, ngx_core_module);
+    if (ccf->worker_processes != 1) {
+        ngx_log_error(NGX_LOG_EMERG, cycle->log, 0,
+                      "ngx_stream_mieru_module requires \"worker_processes 1\"");
+        return NGX_ERROR;
+    }
+
+    now_sec = ngx_stream_mieru_monotonic_ms() / 1000;
+    ngx_stream_mieru_replay =
+        mieru_replay_new(MIERU_REPLAY_SERVER_CAPACITY,
+                         MIERU_REPLAY_SERVER_EXPIRE_SEC, now_sec, 0);
+    if (ngx_stream_mieru_replay == NULL) {
+        ngx_log_error(NGX_LOG_EMERG, cycle->log, 0,
+                      "mieru replay cache init failed");
+        return NGX_ERROR;
+    }
+    return NGX_OK;
+}
+
+static void
+ngx_stream_mieru_exit_process(ngx_cycle_t *cycle)
+{
+    (void) cycle;
+    mieru_replay_free(ngx_stream_mieru_replay);
+    ngx_stream_mieru_replay = NULL;
+}
+
+/* ---------------- 运行时 ---------------- */
+
+uint64_t
+ngx_stream_mieru_monotonic_ms(void)
+{
+    static uint64_t last_ms;
+    struct timespec ts;
+    uint64_t ms;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_sec < 0) {
+        return last_ms;
+    }
+    ms = (uint64_t) ts.tv_sec * 1000 + (uint64_t) ts.tv_nsec / 1000000;
+    if (ms < last_ms) {
+        ms = last_ms;
+    } else {
+        last_ms = ms;
+    }
+    return ms;
+}
+
+/* 与 ngx_stream_preread_can_peek 同款条件：判断 preread 阶段落入
+ * c->buffer 的字节是 MSG_PEEK 来的（仍在 socket）还是被消费掉的。 */
+static ngx_uint_t
+ngx_stream_mieru_preread_can_peek(ngx_connection_t *c)
+{
+    /* c 仅在 NGX_STREAM_SSL 分支使用；stub 下该分支编译去除，显式引用
+     * 保持两边 -Werror 通过。 */
+    (void) c;
+
+#if (NGX_STREAM_SSL)
+    if (c->ssl) {
+        return 0;
+    }
+#endif
+
+    if ((ngx_event_flags & NGX_USE_CLEAR_EVENT) == 0) {
+        return 0;
+    }
+
+#if (NGX_HAVE_KQUEUE)
+    if (ngx_event_flags & NGX_USE_KQUEUE_EVENT) {
+        return 1;
+    }
+#endif
+
+#if (NGX_HAVE_EPOLLRDHUP)
+    if ((ngx_event_flags & NGX_USE_EPOLL_EVENT) && ngx_use_epoll_rdhup) {
+        return 1;
+    }
+#endif
+
+    return 0;
 }
 
 static ngx_int_t
 ngx_stream_mieru_content_handler(ngx_stream_session_t *s)
 {
-    ngx_stream_mieru_srv_conf_t *conf =
-        ngx_stream_get_module_srv_conf(s, ngx_stream_mieru_module);
-    if (!conf->enable || s->connection->type == SOCK_DGRAM) {
+    ngx_stream_mieru_srv_conf_t *mscf;
+    ngx_connection_t *c;
+    ngx_stream_mieru_conn_t *conn;
+    mieru_mux_handler_t handler;
+
+    mscf = ngx_stream_get_module_srv_conf(s, ngx_stream_mieru_module);
+    if (!mscf->enable || s->connection->type == SOCK_DGRAM) {
         return NGX_DECLINED;   /* v1 仅 TCP */
     }
-    /* 任务 12 接入真实数据面 */
-    return NGX_DECLINED;
+
+    c = s->connection;
+
+    if (ngx_stream_get_module_ctx(s, ngx_stream_mieru_module) != NULL) {
+        return NGX_DONE;   /* 防御：正常流程不会二次进入 */
+    }
+    if (ngx_stream_mieru_replay == NULL) {
+        /* init_process 失败或尚未运行：fail-closed */
+        return NGX_ERROR;
+    }
+
+    conn = calloc(1, sizeof(*conn));
+    if (conn == NULL) {
+        return NGX_ERROR;
+    }
+    conn->down_buf = malloc(NGX_STREAM_MIERU_DOWN_BUF_SIZE);
+    if (conn->down_buf == NULL) {
+        free(conn);
+        return NGX_ERROR;
+    }
+    conn->mux = mieru_mux_new(mscf->user_table, ngx_stream_mieru_replay,
+                              mscf->user_hint_mandatory, (uint16_t) mscf->mtu);
+    if (conn->mux == NULL) {
+        free(conn->down_buf);
+        free(conn);
+        return NGX_ERROR;
+    }
+    conn->s = s;
+    conn->c = c;
+    conn->conf = mscf;
+
+    ngx_memzero(&handler, sizeof(handler));
+    handler.on_open_session = ngx_stream_mieru_on_open_session;
+    handler.on_session_data = ngx_stream_mieru_on_session_data;
+    handler.on_close_session = ngx_stream_mieru_on_close_session;
+    handler.on_protocol_error = ngx_stream_mieru_on_protocol_error;
+    handler.ctx = conn;
+    (void) mieru_mux_set_handler(conn->mux, &handler);
+
+    ngx_stream_set_ctx(s, conn, ngx_stream_mieru_module);
+
+    c->log->action = "mieru data plane";
+    c->read->handler = ngx_stream_mieru_downstream_read;
+    c->write->handler = ngx_stream_mieru_downstream_write;
+
+    conn->tick.handler = ngx_stream_mieru_tick_handler;
+    conn->tick.data = conn;
+    conn->tick.log = c->log;
+    ngx_add_timer(&conn->tick, NGX_STREAM_MIERU_TICK_MS);
+
+    /* 其他 preread 模块先行时可能已有缓冲字节（见文件头注释）。 */
+    if (c->buffer != NULL && c->buffer->pos < c->buffer->last) {
+        if (ngx_stream_mieru_preread_can_peek(c)) {
+            c->buffer->last = c->buffer->pos;
+        } else {
+            int rc;
+
+            rc = mieru_mux_input(conn->mux, c->buffer->pos,
+                                 c->buffer->last - c->buffer->pos);
+            c->buffer->last = c->buffer->pos;
+            if (rc != MIERU_MUX_OK || mieru_mux_failed(conn->mux) ||
+                conn->closing)
+            {
+                conn->closing = 1;
+            } else if (ngx_stream_mieru_down_flush(conn) != NGX_OK) {
+                conn->closing = 1;
+            }
+        }
+    }
+
+    if (conn->closing) {
+        /* 不在 phase 检查器栈内 finalize（core 在 handler 返回后仍
+         * 触碰 c），延迟到事件层拆除。 */
+        ngx_post_event(c->read, &ngx_posted_events);
+    } else if (c->read->ready) {
+        ngx_post_event(c->read, &ngx_posted_events);
+    }
+
+    return NGX_DONE;
+}
+
+/* mux 回调。注意：回调运行在 mieru_mux_input/tick 的调度栈内，
+ * 禁止销毁 mux/会话；致命错误一律置 conn->closing，由回调返回后的
+ * 事件层代码统一 teardown。 */
+
+static void
+ngx_stream_mieru_on_open_session(mieru_mux_t *m, uint32_t sid,
+                                 const mieru_socks_request_t *req, void *ctx)
+{
+    ngx_stream_mieru_conn_t *conn = ctx;
+
+    (void) m;
+    if (conn->closing) {
+        return;
+    }
+    ngx_stream_mieru_egress_open(conn, sid, req);
+}
+
+static void
+ngx_stream_mieru_on_session_data(mieru_mux_t *m, uint32_t sid,
+                                 const uint8_t *data, size_t len, void *ctx)
+{
+    ngx_stream_mieru_conn_t *conn = ctx;
+
+    (void) m;
+    if (conn->closing) {
+        return;
+    }
+    ngx_stream_mieru_egress_session_data(conn, sid, data, len);
+}
+
+static void
+ngx_stream_mieru_on_close_session(mieru_mux_t *m, uint32_t sid,
+                                  uint8_t status, void *ctx)
+{
+    ngx_stream_mieru_conn_t *conn = ctx;
+
+    (void) m;
+    (void) status;
+    ngx_stream_mieru_egress_close_session(conn, sid);
+}
+
+static void
+ngx_stream_mieru_on_protocol_error(mieru_mux_t *m, void *ctx)
+{
+    ngx_stream_mieru_conn_t *conn = ctx;
+
+    (void) m;
+    /* 黑洞语义：静默拆除，不回任何字节。 */
+    conn->closing = 1;
+}
+
+/* 把 mux 待发送 wire 增量 drain 到下行缓冲并发送；AGAIN 保留残余。
+ * 仅在缓冲腾空后再 drain，天然限制驻留内存 <= 一个 down_buf。 */
+ngx_int_t
+ngx_stream_mieru_down_flush(ngx_stream_mieru_conn_t *conn)
+{
+    ngx_connection_t *c = conn->c;
+
+    for (;;) {
+        ssize_t n;
+
+        if (conn->down_sent == conn->down_len) {
+            size_t outlen;
+
+            conn->down_len = conn->down_sent = 0;
+            outlen = NGX_STREAM_MIERU_DOWN_BUF_SIZE;
+            if (mieru_mux_drain_output(conn->mux, conn->down_buf, &outlen)
+                    != MIERU_MUX_OK)
+            {
+                outlen = 0;
+            }
+            conn->down_len = outlen;
+            if (conn->down_len == 0) {
+                return NGX_OK;
+            }
+        }
+
+        n = c->send(c, conn->down_buf + conn->down_sent,
+                    conn->down_len - conn->down_sent);
+        if (n > 0) {
+            conn->down_sent += (size_t) n;
+            continue;
+        }
+        if (n == NGX_AGAIN) {
+            (void) ngx_handle_write_event(c->write, 0);
+            return NGX_OK;
+        }
+        return NGX_ERROR;
+    }
+}
+
+static void
+ngx_stream_mieru_downstream_read(ngx_event_t *rev)
+{
+    ngx_connection_t *c;
+    ngx_stream_session_t *s;
+    ngx_stream_mieru_conn_t *conn;
+    uint8_t buf[NGX_STREAM_MIERU_RECV_BUF_SIZE];
+
+    c = rev->data;
+    s = c->data;
+    conn = ngx_stream_get_module_ctx(s, ngx_stream_mieru_module);
+
+    if (conn == NULL || conn->finalized) {
+        return;
+    }
+    if (conn->closing || rev->timedout) {
+        ngx_stream_mieru_teardown(conn);
+        return;
+    }
+
+    for (;;) {
+        ssize_t n;
+        int rc;
+
+        /* 上行积压门控：暂停 recv，由 upstream 写恢复后泵回
+         * （TCP 背压回传客户端；代价是同连接会话队头阻塞，v1 接受）。 */
+        if (ngx_stream_mieru_egress_backpressured(conn)) {
+            conn->down_stalled = 1;
+            break;
+        }
+
+        n = c->recv(c, buf, sizeof(buf));
+        if (n == NGX_AGAIN) {
+            break;
+        }
+        if (n == 0 || n == NGX_ERROR) {
+            /* 下游 EOF/错误：关闭全部会话与 upstream，静默拆除。 */
+            conn->closing = 1;
+            break;
+        }
+
+        rc = mieru_mux_input(conn->mux, buf, (size_t) n);
+        if (rc != MIERU_MUX_OK || mieru_mux_failed(conn->mux) ||
+            conn->closing)
+        {
+            conn->closing = 1;
+            break;
+        }
+        if (ngx_stream_mieru_down_flush(conn) != NGX_OK) {
+            conn->closing = 1;
+            break;
+        }
+        if (!rev->ready) {
+            break;
+        }
+    }
+
+    if (conn->closing) {
+        ngx_stream_mieru_teardown(conn);
+        return;
+    }
+    (void) ngx_handle_read_event(rev, 0);
+}
+
+static void
+ngx_stream_mieru_downstream_write(ngx_event_t *wev)
+{
+    ngx_connection_t *c;
+    ngx_stream_session_t *s;
+    ngx_stream_mieru_conn_t *conn;
+
+    c = wev->data;
+    s = c->data;
+    conn = ngx_stream_get_module_ctx(s, ngx_stream_mieru_module);
+
+    if (conn == NULL || conn->finalized) {
+        return;
+    }
+    if (conn->closing || wev->timedout) {
+        ngx_stream_mieru_teardown(conn);
+        return;
+    }
+    if (ngx_stream_mieru_down_flush(conn) != NGX_OK) {
+        ngx_stream_mieru_teardown(conn);
+        return;
+    }
+    /* flush 有进展：泵送因 wire 高水位暂停的 upstream 读。 */
+    ngx_stream_mieru_egress_pump(conn);
+    (void) ngx_handle_write_event(wev, 0);
+}
+
+static void
+ngx_stream_mieru_tick_handler(ngx_event_t *ev)
+{
+    ngx_stream_mieru_conn_t *conn = ev->data;
+
+    if (conn->finalized) {
+        return;
+    }
+    if (!conn->closing) {
+        (void) mieru_mux_tick(conn->mux, ngx_stream_mieru_monotonic_ms());
+        if (mieru_mux_failed(conn->mux)) {
+            conn->closing = 1;
+        }
+    }
+    if (conn->closing) {
+        ngx_stream_mieru_teardown(conn);
+        return;
+    }
+    if (ngx_stream_mieru_down_flush(conn) != NGX_OK) {
+        ngx_stream_mieru_teardown(conn);
+        return;
+    }
+    ngx_add_timer(&conn->tick, NGX_STREAM_MIERU_TICK_MS);
+}
+
+void
+ngx_stream_mieru_teardown(ngx_stream_mieru_conn_t *conn)
+{
+    ngx_stream_session_t *s;
+
+    if (conn->finalized) {
+        return;
+    }
+    conn->finalized = 1;
+    conn->closing = 1;
+    s = conn->s;
+
+    if (conn->tick.timer_set) {
+        ngx_del_timer(&conn->tick);
+    }
+    ngx_stream_mieru_egress_close_all(conn);
+    mieru_mux_free(conn->mux);
+    conn->mux = NULL;
+    free(conn->down_buf);
+    conn->down_buf = NULL;
+    ngx_stream_set_ctx(s, NULL, ngx_stream_mieru_module);
+    free(conn);
+
+    /* 黑洞语义：不回任何字节；NGX_STREAM_OK 仅影响访问日志状态。 */
+    ngx_stream_finalize_session(s, NGX_STREAM_OK);
 }
