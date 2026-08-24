@@ -53,6 +53,9 @@ ngx_resolver_t *ngx_stub_resolver_new(void); /* NULL 传给 cscf 表示无 resol
 ngx_resolver_ctx_t *ngx_stub_resolve_pending(void); /* 第一个待决 ctx */
 /* 以单个 IPv4/IPv6 文本地址完成解析并触发 handler。 */
 void ngx_stub_resolve_ok(ngx_resolver_ctx_t *ctx, const char *ip_text);
+/* 以多个地址完成解析（多 A 记录）；ip_texts 为 n 个文本地址。 */
+void ngx_stub_resolve_ok_multi(ngx_resolver_ctx_t *ctx, const char **ip_texts,
+                              int n);
 void ngx_stub_resolve_fail(ngx_resolver_ctx_t *ctx, ngx_int_t state);
 
 /* posted events 与定时器 */
@@ -64,6 +67,17 @@ int ngx_stub_timer_active(ngx_event_t *ev);
 extern ngx_uint_t ngx_stub_finalize_rc;
 extern int ngx_stub_finalize_count;
 void ngx_stub_finalize_reset(void);
+
+/* 事件注册计数：供测试断言下游/upstream 事件被挂到事件后端。 */
+extern int ngx_stub_handle_read_count;
+extern int ngx_stub_handle_write_count;
+extern void *ngx_stub_last_handle_read;
+extern void *ngx_stub_last_handle_write;
+extern int ngx_stub_handle_read_fail;
+void ngx_stub_handle_reset(void);
+
+/* posted 队列查询：指定事件是否仍在队列中。 */
+int ngx_stub_posted_has(ngx_event_t *ev);
 
 /* 日志记录（断言配置错误消息用） */
 extern char ngx_stub_last_log[1024];

@@ -215,14 +215,26 @@ static char *conf_directive(conf_fxt_t *f, ngx_stream_mieru_srv_conf_t *conf,
         ngx_str_t args[3];
         ngx_uint_t nargs = arg2 != NULL ? 3 : 2;
         ngx_array_t arr;
+        const char *srcs[3];
+        ngx_uint_t k;
 
+        srcs[0] = name;
+        srcs[1] = arg1;
+        srcs[2] = arg2;
+        /* 真实 nginx 的 cf->args 在 cycle pool 分配（可写）；指令回调会覆写
+         * 口令字节（明文清除）。这里把参数复制到可写 pool 内存，避免向
+         * 只读字符串字面量写入触发段错误。 */
         args[0].data = (u_char *) name;
         args[0].len = strlen(name);
-        args[1].data = (u_char *) arg1;
-        args[1].len = strlen(arg1);
-        if (arg2 != NULL) {
-            args[2].data = (u_char *) arg2;
-            args[2].len = strlen(arg2);
+        for (k = 0; k < nargs; k++) {
+            size_t l = strlen(srcs[k]);
+            args[k].data = ngx_pnalloc(f->pool, l + 1);
+            if (args[k].data == NULL) {
+                return (char *) "test bug: pool alloc";
+            }
+            ngx_memcpy(args[k].data, srcs[k], l);
+            args[k].data[l] = '\0';
+            args[k].len = l;
         }
         memset(&arr, 0, sizeof(arr));
         arr.elts = args;
@@ -261,10 +273,9 @@ static void test_conf_users(void) {
     conf_fxt_t f;
     char *rc;
     ngx_stream_mieru_user_pair_t *pairs;
-    u_char *pw_data;
-    size_t pw_len;
+    uint8_t expect_hash[MIERU_SHA256_LEN];
     size_t i;
-    int wiped;
+    int hashed_ok;
 
     conf_fxt_init(&f);
     check_true("users: mieru on ok",
@@ -278,8 +289,18 @@ static void test_conf_users(void) {
                               "name=bob") == NGX_CONF_OK);
 
     pairs = f.conf->users->elts;
-    pw_data = pairs[0].password.data;
-    pw_len = pairs[0].password.len;
+    /* 指令回调立即哈希：pair->password 存 32 字节哈希，非明文。 */
+    check_int("users: password is hash len",
+              (long) pairs[0].password.len, MIERU_SHA256_LEN);
+    mieru_hash_password("alice", "s3cret", expect_hash);
+    hashed_ok = pairs[0].password.data != NULL &&
+        ngx_memcmp(pairs[0].password.data, expect_hash, MIERU_SHA256_LEN) == 0;
+    check_true("users: password hash matches", hashed_ok);
+    mieru_hash_password("bob", "hunter2", expect_hash);
+    hashed_ok = pairs[1].password.data != NULL &&
+        ngx_memcmp(pairs[1].password.data, expect_hash, MIERU_SHA256_LEN) == 0;
+    check_true("users: bob hash matches", hashed_ok);
+    (void) i;
 
     ngx_stub_log_clear();
     rc = conf_merge(&f);
@@ -287,16 +308,9 @@ static void test_conf_users(void) {
     check_true("users: table built", f.conf->user_table != NULL);
     check_int("users: table size", (long) f.conf->user_table->n, 2);
     check_true("users: egress built", f.conf->egress != NULL);
-    /* 明文口令已清零 */
-    wiped = 1;
-    for (i = 0; i < pw_len; i++) {
-        if (pw_data[i] != 0) {
-            wiped = 0;
-            break;
-        }
-    }
-    check_true("users: password wiped", wiped);
-    check_int("users: password len zeroed", (long) pairs[0].password.len, 0);
+    /* merge 不再清零 pair（其中只有哈希，非明文）。 */
+    check_int("users: password hash survives merge",
+              (long) pairs[0].password.len, MIERU_SHA256_LEN);
     conf_fxt_destroy(&f);
 }
 
@@ -496,28 +510,90 @@ static void test_conf_egress(void) {
 static void test_conf_disabled_wipes_password(void) {
     conf_fxt_t f;
     ngx_stream_mieru_user_pair_t *pairs;
-    u_char *pw_data;
-    size_t pw_len;
-    size_t i;
-    int wiped;
+    uint8_t expect_hash[MIERU_SHA256_LEN];
+    int hashed_ok;
 
     conf_fxt_init(&f);
     check_true("disabled: user ok",
                conf_directive(&f, f.conf, "mieru_user", "name=alice",
                               "password=s3cret") == NGX_CONF_OK);
     pairs = f.conf->users->elts;
-    pw_data = pairs[0].password.data;
-    pw_len = pairs[0].password.len;
+    /* 即便 mieru off，指令回调仍立即哈希并存哈希、清除明文。 */
+    check_int("disabled: password is hash len",
+              (long) pairs[0].password.len, MIERU_SHA256_LEN);
+    mieru_hash_password("alice", "s3cret", expect_hash);
+    hashed_ok = pairs[0].password.data != NULL &&
+        ngx_memcmp(pairs[0].password.data, expect_hash, MIERU_SHA256_LEN) == 0;
+    check_true("disabled: password hash matches", hashed_ok);
     check_true("disabled: merge ok", conf_merge(&f) == NGX_CONF_OK);
     check_true("disabled: no table", f.conf->user_table == NULL);
+    conf_fxt_destroy(&f);
+}
+
+/* 明文在指令回调中即清除：用可写缓冲构造 password= 参数，验证回调返回后
+ * 口令字节已全部清零（cf->pool 内的原始参数不再常驻明文）。 */
+static void test_conf_password_plaintext_wiped(void) {
+    conf_fxt_t f;
+    ngx_command_t *cmds, *cmd;
+    ngx_str_t args[3];
+    ngx_array_t arr;
+    char name_buf[32];
+    char *pw_buf;
+    size_t i;
+    int wiped;
+    ngx_stream_mieru_user_pair_t *pairs;
+
+    conf_fxt_init(&f);
+
+    cmds = ngx_stream_mieru_module.commands;
+    for (cmd = cmds; cmd->name.len != 0; cmd++) {
+        if (cmd->name.len == 10 &&
+            ngx_memcmp(cmd->name.data, "mieru_user", 10) == 0)
+        {
+            break;
+        }
+    }
+    check_true("wipe: directive found", cmd->name.len != 0);
+
+    /* 可写缓冲：复制 “name=alice” 与 “password=s3cret” 到堆/pool。 */
+    snprintf(name_buf, sizeof(name_buf), "name=alice");
+    pw_buf = malloc(32);
+    check_true("wipe: pw buf alloc", pw_buf != NULL);
+    snprintf(pw_buf, 32, "password=s3cret");
+
+    args[0].data = (u_char *) "mieru_user";
+    args[0].len = 10;
+    args[1].data = (u_char *) name_buf;
+    args[1].len = strlen(name_buf);
+    args[2].data = (u_char *) pw_buf;
+    args[2].len = strlen(pw_buf);
+    memset(&arr, 0, sizeof(arr));
+    arr.elts = args;
+    arr.nelts = 3;
+    arr.size = sizeof(ngx_str_t);
+    arr.nalloc = 3;
+    arr.pool = f.pool;
+    f.cf.args = &arr;
+    check_true("wipe: directive ok",
+               cmd->set(&f.cf, cmd, f.conf) == NGX_CONF_OK);
+
+    /* 原参数 “password=s3cret” 的口令部分（0x73 0x33 ...）应已清零。 */
     wiped = 1;
-    for (i = 0; i < pw_len; i++) {
-        if (pw_data[i] != 0) {
+    for (i = 9; i < strlen("password=s3cret"); i++) {
+        if (pw_buf[i] != 0) {
             wiped = 0;
             break;
         }
     }
-    check_true("disabled: password wiped anyway", wiped);
+    check_true("wipe: original plaintext zeroed", wiped);
+    /* “password=” 前缀仍保留（只清除口令字节）。 */
+    check_true("wipe: prefix intact",
+               ngx_memcmp(pw_buf, "password=", 9) == 0);
+
+    pairs = f.conf->users->elts;
+    check_int("wipe: pair hash len", (long) pairs[0].password.len,
+              MIERU_SHA256_LEN);
+    free(pw_buf);
     conf_fxt_destroy(&f);
 }
 
@@ -736,6 +812,47 @@ static void test_takeover_done_when_on(void) {
     check_int("takeover: eof rc OK", (long) ngx_stub_finalize_rc,
               NGX_STREAM_OK);
     check_true("takeover: downstream closed", f.down->closed);
+    dp_fxt_destroy(&f);
+}
+
+/* 接管时必须把下游读事件注册到事件后端：模拟普通 accepted socket
+ * ready=0、active=0（尚未收到客户端数据）的场景，验证接管后
+ * ngx_handle_read_event 被调用，连接不会只能被 tick 无限保活。 */
+static void test_takeover_event_registration(void) {
+    dp_fxt_t f;
+    ngx_stream_mieru_conn_t *conn;
+
+    ngx_stub_handle_reset();
+    dp_fxt_init(&f, 1);
+    check_int("evt-reg: on -> NGX_DONE", f.takeover_rc, NGX_DONE);
+    conn = dp_conn(&f);
+    check_true("evt-reg: ctx installed", conn != NULL);
+    /* 下游 socket 尚未 ready（无客户端数据到达）。 */
+    check_true("evt-reg: downstream not ready", !f.down->c.read->ready);
+    /* 接管路径应已调用 ngx_handle_read_event 注册读事件。 */
+    check_true("evt-reg: handle_read_event called",
+              ngx_stub_handle_read_count > 0);
+    check_true("evt-reg: registered downstream read",
+              ngx_stub_last_handle_read == f.down->c.read);
+    check_int("evt-reg: conn alive", ngx_stub_finalize_count, 0);
+
+    f.down->recv_eof = 1;
+    f.down->c.read->ready = 1;
+    f.down->c.read->handler(f.down->c.read);
+    check_int("evt-reg: eof finalize", ngx_stub_finalize_count, 1);
+    dp_fxt_destroy(&f);
+
+    /* 事件注册失败：置 closing 并延迟 teardown（不崩溃、不泄漏）。 */
+    ngx_stub_handle_reset();
+    ngx_stub_handle_read_fail = 1;
+    dp_fxt_init(&f, 1);
+    check_int("evt-reg-fail: takeover NGX_DONE", f.takeover_rc, NGX_DONE);
+    conn = dp_conn(&f);
+    check_true("evt-reg-fail: closing set", conn != NULL && conn->closing);
+    /* posted 事件驱动延迟 teardown。 */
+    ngx_stub_drain_posted();
+    check_int("evt-reg-fail: finalize on drain", ngx_stub_finalize_count, 1);
+    ngx_stub_handle_read_fail = 0;
     dp_fxt_destroy(&f);
 }
 
@@ -999,11 +1116,44 @@ static void test_dp_egress_reject(void) {
     check_int("reject: no connect", ngx_stub_connect_count, 0);
     check_true("reject: no resolve", ngx_stub_resolve_pending() == NULL);
     check_int("reject: conn alive", ngx_stub_finalize_count, 0);
+    /* open 响应（mux 级 ack）已冲刷到下游，非 socks5 reply。 */
+    check_true("reject: open response out", f.down->send_len > 0);
 
     /* 剩余线序：会话已死，数据段被丢弃，连接不受影响 */
     dp_feed(&f, goldvec_stream_vector.client_wire + seg_lens()[0],
             goldvec_stream_vector.client_wire_len - seg_lens()[0]);
     check_int("reject: still alive after rest", ngx_stub_finalize_count, 0);
+
+    /* 下游线内容检查（点 ①）：本模块下游输出仅来自 mieru_mux_drain_output
+     * （加密的 mux 帧），不序列化任何 socks5 reply 字节。socks5 CONNECT 失败
+     * 响应是明文 10 字节帧 05 REP 00 01 00 00 00 00 00 00（REP 非零表示失败）。
+     * 加密 mux 帧与这些明文模式碰撞的概率可忽略（1/2^80），故在下游输出中
+     * 搜不到任一 socks5 failure reply 模式即可证明未发出 socks5 reply；错误实现
+     * 即便额外发送也会被本断言拒绝。 */
+    {
+        /* 两种典型 socks5 failure reply（通用失败 0x01 / 连接拒绝 0x05），
+         * BND.ADDR/PORT 置零（失败响应的常见形态）。 */
+        static const uint8_t socks5_reply_general[10] = {
+            0x05, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+        static const uint8_t socks5_reply_refused[10] = {
+            0x05, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+        size_t total = f.down->send_len;
+        size_t i;
+        int found_socks5 = 0;
+
+        for (i = 0; i + 10 <= total; i++) {
+            if (ngx_memcmp(f.down->send_q + i, socks5_reply_general,
+                           10) == 0 ||
+                ngx_memcmp(f.down->send_q + i, socks5_reply_refused,
+                           10) == 0)
+            {
+                found_socks5 = 1;
+                break;
+            }
+        }
+        check_true("reject: no socks5 reply in downstream", !found_socks5);
+        check_true("reject: downstream is mux frames", total > 0);
+    }
 
     f.down->recv_eof = 1;
     f.down->c.read->ready = 1;
@@ -1084,6 +1234,50 @@ static void test_dp_connect_fail(void) {
     f.down->c.read->ready = 1;
     f.down->c.read->handler(f.down->c.read);
     check_int("async-fail: eof finalize", ngx_stub_finalize_count, 1);
+    dp_fxt_destroy(&f);
+}
+
+/* 两个候选地址：第一条异步失败（SO_ERROR）后切换第二条并成功。
+ * 验证旧连接已关闭、无残留 posted event（UAF/泄漏防护）。 */
+static void test_dp_connect_fail_multi_addr(void) {
+    dp_fxt_t f;
+    ngx_resolver_ctx_t *rctx;
+    ngx_stub_conn_t *up0, *up1;
+    const char *ips[2] = { "127.0.0.1", "127.0.0.2" };
+    size_t s0 = seg_lens()[0];
+
+    dp_fxt_init(&f, 1);
+    dp_feed(&f, goldvec_stream_vector.client_wire, s0);
+    rctx = ngx_stub_resolve_pending();
+    check_true("multi: resolve pending", rctx != NULL);
+    ngx_stub_resolve_ok_multi(rctx, ips, 2);
+    check_int("multi: first connect attempt", ngx_stub_connect_count, 1);
+    up0 = ngx_stub_connect_conns[0];
+    check_true("multi: first upstream created", up0 != NULL);
+
+    /* 第一条异步失败 */
+    ngx_stub_so_error = ECONNREFUSED;
+    dp_complete_connect(&f);
+    ngx_stub_so_error = 0;
+    check_true("multi: first upstream closed", up0->closed);
+    check_int("multi: second connect attempt", ngx_stub_connect_count, 2);
+    /* 旧连接的事件不得残留在 posted 队列（避免 UAF）。 */
+    check_true("multi: no posted old read",
+              !ngx_stub_posted_has(up0->c.read));
+    check_true("multi: no posted old write",
+              !ngx_stub_posted_has(up0->c.write));
+
+    /* 第二条成功 */
+    up1 = ngx_stub_last_upstream();
+    check_true("multi: second upstream created", up1 != NULL && !up1->closed);
+    dp_complete_connect(&f);
+    check_true("multi: second upstream still open", !up1->closed);
+    check_int("multi: conn alive", ngx_stub_finalize_count, 0);
+
+    f.down->recv_eof = 1;
+    f.down->c.read->ready = 1;
+    f.down->c.read->handler(f.down->c.read);
+    check_int("multi: eof finalize", ngx_stub_finalize_count, 1);
     dp_fxt_destroy(&f);
 }
 
@@ -1290,10 +1484,12 @@ int main(void) {
     test_conf_mtu();
     test_conf_egress();
     test_conf_disabled_wipes_password();
+    test_conf_password_plaintext_wiped();
     test_conf_reload_cycles();
     test_init_process();
     test_takeover_declined_when_off();
     test_takeover_done_when_on();
+    test_takeover_event_registration();
     test_takeover_preread_buffer();
     test_dp_happy_path();
     test_dp_close_before_dial();
@@ -1302,6 +1498,7 @@ int main(void) {
     test_dp_no_resolver();
     test_dp_resolve_fail();
     test_dp_connect_fail();
+    test_dp_connect_fail_multi_addr();
     test_dp_blackhole();
     test_dp_upstream_stall();
     test_dp_downstream_stall();

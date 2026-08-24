@@ -160,7 +160,9 @@ ngx_stream_mieru_create_srv_conf(ngx_conf_t *cf)
 }
 
 /* mieru_user name=<user> password=<pass>（可多次；k=v 次序任意）。
- * 口令以 pool 副本暂存，merge_srv_conf 即时哈希并清零明文。 */
+ * 口令在指令回调中立即哈希为 SHA256(password||0x00||name)，只把哈希存进
+ * 配置结构，并立即清除原参数 password 字节与本地哈希缓冲，避免明文常驻
+ * cf->pool 整个配置周期（满足“哈希后避免明文常驻”）。 */
 static char *
 ngx_stream_mieru_user(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
@@ -171,6 +173,7 @@ ngx_stream_mieru_user(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_stream_mieru_user_pair_t *pair;
     ngx_stream_mieru_user_pair_t *pairs;
     ngx_uint_t i;
+    uint8_t hashed[MIERU_SHA256_LEN];
 
     (void) cmd;
 
@@ -230,21 +233,33 @@ ngx_stream_mieru_user(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         }
     }
 
+    /* 立即哈希，避免明文进入配置结构。name/password 均以 NUL 结尾：
+     * 配置解析器保证每个参数 token 以 NUL 结尾，name=/password= 的后缀
+     * 同样以 NUL 结尾，可直接作为 C 字符串传给 mieru_hash_password。 */
+    mieru_hash_password((const char *) name.data,
+                        (const char *) password.data, hashed);
+    /* 哈希完成后立即清除原参数中的明文口令字节（cf->pool 内存
+     * "password=..." 的口令部分），避免明文常驻整个配置周期。 */
+    ngx_explicit_memzero(password.data, password.len);
+
     pair = ngx_array_push(mscf->users);
     if (pair == NULL) {
+        ngx_explicit_memzero(hashed, sizeof(hashed));
         return NGX_CONF_ERROR;
     }
     pair->name.data = ngx_pnalloc(cf->pool, name.len + 1);
-    pair->password.data = ngx_pnalloc(cf->pool, password.len + 1);
+    pair->password.data = ngx_pnalloc(cf->pool, MIERU_SHA256_LEN);
     if (pair->name.data == NULL || pair->password.data == NULL) {
+        ngx_explicit_memzero(hashed, sizeof(hashed));
         return NGX_CONF_ERROR;
     }
     pair->name.len = name.len;
     ngx_memcpy(pair->name.data, name.data, name.len);
     pair->name.data[name.len] = '\0';
-    pair->password.len = password.len;
-    ngx_memcpy(pair->password.data, password.data, password.len);
-    pair->password.data[password.len] = '\0';
+    /* pair->password 存哈希（32 字节），非明文；不再需要清零。 */
+    pair->password.len = MIERU_SHA256_LEN;
+    ngx_memcpy(pair->password.data, hashed, MIERU_SHA256_LEN);
+    ngx_explicit_memzero(hashed, sizeof(hashed));
     return NGX_CONF_OK;
 }
 
@@ -393,8 +408,8 @@ ngx_stream_mieru_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
         cln->data = conf;
     }
 
-    /* 构建用户表：hashedPassword = SHA256(password || 0x00 || name)，
-     * 配置加载期完成；无论是否启用都立即清零明文口令副本。 */
+    /* 构建用户表：哈希已在指令回调中计算并清除明文，此处只把预哈希
+     * 存入用户表。pair->password 即哈希（32 字节），非明文。 */
     if (conf->users != NULL) {
         pairs = conf->users->elts;
         if (conf->enable) {
@@ -405,35 +420,29 @@ ngx_stream_mieru_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
                 return NGX_CONF_ERROR;
             }
             for (i = 0; i < conf->users->nelts; i++) {
-                uint8_t hashed[MIERU_SHA256_LEN];
-
-                /* 指令解析期已写入 NUL 结尾的 pool 副本。 */
-                mieru_hash_password((const char *) pairs[i].name.data,
-                                    (const char *) pairs[i].password.data,
-                                    hashed);
+                if (pairs[i].password.data == NULL ||
+                    pairs[i].password.len != MIERU_SHA256_LEN)
+                {
+                    mieru_user_table_free(table);
+                    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                       "mieru_user \"%V\" missing hash",
+                                       &pairs[i].name);
+                    return NGX_CONF_ERROR;
+                }
                 if (mieru_user_table_add(table,
                                          (const char *) pairs[i].name.data,
-                                         hashed) != 0)
+                                         pairs[i].password.data) != 0)
                 {
-                    ngx_explicit_memzero(hashed, sizeof(hashed));
                     mieru_user_table_free(table);
                     ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                                        "mieru_user \"%V\" rejected by user "
                                        "table", &pairs[i].name);
                     return NGX_CONF_ERROR;
                 }
-                ngx_explicit_memzero(hashed, sizeof(hashed));
             }
             conf->user_table = table;
         }
-        /* 清零明文口令（pool 内存无法单独释放，覆写即可）。 */
-        for (i = 0; i < conf->users->nelts; i++) {
-            if (pairs[i].password.data != NULL) {
-                ngx_explicit_memzero(pairs[i].password.data,
-                                     pairs[i].password.len + 1);
-                pairs[i].password.len = 0;
-            }
-        }
+        /* 明文口令已在指令回调中清除，pair 中只剩哈希，无需再清零。 */
     }
 
     /* 构建出口策略。PROXY 规则 v1 不可表达（无相应指令），天然满足
@@ -671,12 +680,23 @@ ngx_stream_mieru_content_handler(ngx_stream_session_t *s)
         }
     }
 
+    /* 注册下游读事件到事件后端。普通 accepted socket 在 phase engine 首次
+     * 执行时通常尚未 ready/active，仅设置 handler 不会让客户端数据到达时
+     * 唤醒模块（非 deferred-accept 场景核心不会替本模块注册），必须显式
+     * 调用 ngx_handle_read_event 把 fd 加入 epoll/select。 */
     if (conn->closing) {
         /* 不在 phase 检查器栈内 finalize（core 在 handler 返回后仍
          * 触碰 c），延迟到事件层拆除。 */
         ngx_post_event(c->read, &ngx_posted_events);
-    } else if (c->read->ready) {
-        ngx_post_event(c->read, &ngx_posted_events);
+    } else {
+        if (c->read->ready) {
+            ngx_post_event(c->read, &ngx_posted_events);
+        }
+        if (ngx_handle_read_event(c->read, 0) != NGX_OK) {
+            /* 事件注册失败：无法接收后续客户端数据，置 closing 延迟拆除。 */
+            conn->closing = 1;
+            ngx_post_event(c->read, &ngx_posted_events);
+        }
     }
 
     return NGX_DONE;

@@ -452,20 +452,43 @@ ngx_stub_timer_active(ngx_event_t *ev)
     return 0;
 }
 
+/* 记录事件注册调用，供测试断言下游/upstream 事件被正确挂到事件后端。 */
+int ngx_stub_handle_read_count;
+int ngx_stub_handle_write_count;
+void *ngx_stub_last_handle_read;
+void *ngx_stub_last_handle_write;
+/* 非零时 ngx_handle_read_event 返回 NGX_ERROR，模拟事件注册失败。 */
+int ngx_stub_handle_read_fail;
+
 ngx_int_t
 ngx_handle_read_event(ngx_event_t *rev, ngx_uint_t flags)
 {
-    (void) rev;
     (void) flags;
+    ngx_stub_handle_read_count++;
+    ngx_stub_last_handle_read = rev;
+    if (ngx_stub_handle_read_fail) {
+        return NGX_ERROR;
+    }
     return NGX_OK;
 }
 
 ngx_int_t
 ngx_handle_write_event(ngx_event_t *wev, ngx_uint_t flags)
 {
-    (void) wev;
     (void) flags;
+    ngx_stub_handle_write_count++;
+    ngx_stub_last_handle_write = wev;
     return NGX_OK;
+}
+
+void
+ngx_stub_handle_reset(void)
+{
+    ngx_stub_handle_read_count = 0;
+    ngx_stub_handle_write_count = 0;
+    ngx_stub_last_handle_read = NULL;
+    ngx_stub_last_handle_write = NULL;
+    ngx_stub_handle_read_fail = 0;
 }
 
 void
@@ -490,6 +513,19 @@ ngx_stub_drain_posted(void)
             handler(ev);
         }
     }
+}
+
+int
+ngx_stub_posted_has(ngx_event_t *ev)
+{
+    int i;
+
+    for (i = 0; i < stub_nposted; i++) {
+        if (stub_posted[i] == ev) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 void
@@ -649,6 +685,19 @@ void
 ngx_close_connection(ngx_connection_t *c)
 {
     ngx_stub_conn_t *sc = (ngx_stub_conn_t *) c;
+    int i;
+
+    /* 对齐真实 nginx ngx_close_connection：从 posted 队列移除本连接的
+     * read/write 事件，避免关闭后残留事件被派发解引用已释放对象。 */
+    for (i = 0; i < stub_nposted; ) {
+        if (stub_posted[i] == c->read || stub_posted[i] == c->write) {
+            memmove(&stub_posted[i], &stub_posted[i + 1],
+                    (size_t) (stub_nposted - 1 - i) * sizeof(stub_posted[0]));
+            stub_nposted--;
+        } else {
+            i++;
+        }
+    }
 
     sc->closed = 1;
     c->destroyed = 1;
@@ -813,44 +862,72 @@ ngx_stub_resolve_pending(void)
     return stub_npending_resolve != 0 ? stub_pending_resolve[0] : NULL;
 }
 
+/* 以多个 IPv4/IPv6 文本地址完成解析并触发 handler。 */
 void
-ngx_stub_resolve_ok(ngx_resolver_ctx_t *ctx, const char *ip_text)
+ngx_stub_resolve_ok_multi(ngx_resolver_ctx_t *ctx, const char **ip_texts,
+                          int n)
 {
-    struct sockaddr_in sin;
-    struct sockaddr_in6 sin6;
-    struct sockaddr *sa = NULL;
-    socklen_t salen = 0;
+    int idx;
     ngx_resolver_handler_pt handler;
-    void *data;
 
-    ngx_memzero(&sin, sizeof(sin));
-    ngx_memzero(&sin6, sizeof(sin6));
-    if (inet_pton(AF_INET, ip_text, &sin.sin_addr) == 1) {
-        sin.sin_family = AF_INET;
-        sa = (struct sockaddr *) &sin;
-        salen = sizeof(sin);
-    } else if (inet_pton(AF_INET6, ip_text, &sin6.sin6_addr) == 1) {
-        sin6.sin6_family = AF_INET6;
-        sa = (struct sockaddr *) &sin6;
-        salen = sizeof(sin6);
-    }
-    if (sa == NULL) {
+    if (n <= 0) {
         ctx->state = NGX_ERROR;
         goto trigger;
     }
 
     ctx->state = NGX_OK;
-    ctx->naddrs = 1;
-    ctx->addrs = calloc(1, sizeof(ngx_resolver_addr_t));
-    ctx->addrs[0].sockaddr = malloc((size_t) salen);
-    ngx_memcpy(ctx->addrs[0].sockaddr, sa, (size_t) salen);
-    ctx->addrs[0].socklen = salen;
+    ctx->naddrs = 0;
+    ctx->addrs = calloc((size_t) n, sizeof(ngx_resolver_addr_t));
+    if (ctx->addrs == NULL) {
+        ctx->state = NGX_ERROR;
+        goto trigger;
+    }
+
+    for (idx = 0; idx < n; idx++) {
+        struct sockaddr_in sin;
+        struct sockaddr_in6 sin6;
+        struct sockaddr *sa = NULL;
+        socklen_t salen = 0;
+
+        ngx_memzero(&sin, sizeof(sin));
+        ngx_memzero(&sin6, sizeof(sin6));
+        if (inet_pton(AF_INET, ip_texts[idx], &sin.sin_addr) == 1) {
+            sin.sin_family = AF_INET;
+            sa = (struct sockaddr *) &sin;
+            salen = sizeof(sin);
+        } else if (inet_pton(AF_INET6, ip_texts[idx], &sin6.sin6_addr) == 1) {
+            sin6.sin6_family = AF_INET6;
+            sa = (struct sockaddr *) &sin6;
+            salen = sizeof(sin6);
+        }
+        if (sa == NULL) {
+            continue;
+        }
+        ctx->addrs[ctx->naddrs].sockaddr = malloc((size_t) salen);
+        ngx_memcpy(ctx->addrs[ctx->naddrs].sockaddr, sa, (size_t) salen);
+        ctx->addrs[ctx->naddrs].socklen = salen;
+        ctx->naddrs++;
+    }
+    if (ctx->naddrs == 0) {
+        ctx->state = NGX_ERROR;
+        free(ctx->addrs);
+        ctx->addrs = NULL;
+        goto trigger;
+    }
 
 trigger:
     handler = ctx->handler;
-    data = ctx->data;
-    (void) data;
+    (void) ctx->data;
     handler(ctx);
+}
+
+void
+ngx_stub_resolve_ok(ngx_resolver_ctx_t *ctx, const char *ip_text)
+{
+    const char *one[1];
+
+    one[0] = ip_text;
+    ngx_stub_resolve_ok_multi(ctx, one, 1);
 }
 
 void

@@ -38,8 +38,9 @@ extern ngx_module_t ngx_stream_mieru_module;
 typedef struct ngx_stream_mieru_conn_s ngx_stream_mieru_conn_t;
 typedef struct ngx_stream_mieru_usess_s ngx_stream_mieru_usess_t;
 
-/* server 配置。users/egress_deny 为 pool 分配的原始指令值；
- * user_table/egress 为 merge 期构建的 malloc 构件（cleanup 释放）。 */
+/* server 配置。users 为 pool 分配的原始指令值（name + 已哈希口令，
+ * 明文在指令回调中即清除）；user_table/egress 为 merge 期构建的 malloc
+ * 构件（cleanup 释放）。 */
 typedef struct {
     ngx_flag_t enable;
     size_t mtu;
@@ -51,6 +52,8 @@ typedef struct {
     mieru_egress_t *egress;
 } ngx_stream_mieru_srv_conf_t;
 
+/* mieru_user 指令的一个用户：name 为用户名，password 为口令的
+ * SHA256(password||0x00||name) 哈希（32 字节，明文在指令回调中清除）。 */
 typedef struct {
     ngx_str_t name;
     ngx_str_t password;

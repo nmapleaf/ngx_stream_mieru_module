@@ -304,6 +304,16 @@ ngx_stream_mieru_try_next_connect(ngx_stream_mieru_usess_t *usess)
     ngx_peer_connection_t *pc;
     ngx_int_t rc;
 
+    /* 先分离并关闭上一轮异步失败的连接：旧事件仍持有 c->data == usess，
+     * 若不关闭就 ngx_memzero(&pc) 会丢失指针形成 socket/connection 泄漏，
+     * 且旧事件再次投递时解引用已释放的 usess 形成 UAF。务必先断开
+     * c->data 再关闭连接，避免 close 路径回调误触 usess。 */
+    if (usess->pc.connection != NULL) {
+        usess->pc.connection->data = NULL;
+        ngx_close_connection(usess->pc.connection);
+        usess->pc.connection = NULL;
+    }
+
     while (usess->next_addr < usess->naddrs) {
         struct sockaddr *sa;
         socklen_t salen;
@@ -489,15 +499,21 @@ ngx_stream_mieru_egress_open(ngx_stream_mieru_conn_t *conn, uint32_t sid,
      * 全程（req 指向 mux 会话内部存储，解析期间会话可能关闭）。内嵌
      * NUL 原样保留，ngx_str_t 按长度界定。 */
     name_len = req->host_len;
-    usess->name.len = name_len + 7;
-    usess->name.data = malloc(usess->name.len + 1);
+    usess->name.data = malloc(name_len + 8);
     if (usess->name.data == NULL) {
         ngx_stream_mieru_usess_fail(usess);
         return;
     }
     ngx_memcpy(usess->name.data, req->host, name_len);
-    ngx_snprintf(usess->name.data + name_len, 8, ":%d", req->port);
-    usess->name.len = name_len + ngx_strlen(usess->name.data + name_len);
+    /* 真实 nginx 的 ngx_snprintf 返回结束指针但不保证写 NUL；随后
+     * ngx_strlen 会越过缓冲读未初始化内存。改用返回指针计算长度并显式
+     * NUL 结尾（容量 name_len+8 足以容纳 ":65535" + NUL）。 */
+    {
+        u_char *last = ngx_snprintf(usess->name.data + name_len, 8,
+                                     ":%d", req->port);
+        usess->name.len = (size_t) (last - usess->name.data);
+        *last = '\0';
+    }
 
     mieru_egress_decide(conn->conf->egress, req, (uint32_t) ngx_random(),
                         &dec);
@@ -633,11 +649,13 @@ ngx_stream_mieru_upstream_read(ngx_event_t *rev)
         int rc;
 
         /* wire 高水位：暂停读 upstream，把 TCP 背压回传给目标端；
-         * 下行 flush 完成后由 egress_pump 重新泵送。 */
+         * 下行 flush 完成后由 egress_pump 重新泵送。这里 break 到
+         * handler 末尾统一维护事件状态，避免 level-trigger/eventport
+         * 后端空转或事件丢失重挂。 */
         if (mieru_mux_pending_output_size(conn->mux) >=
             NGX_STREAM_MIERU_WIRE_HIGH_WATER)
         {
-            return;
+            break;
         }
 
         n = pc->recv(pc, buf, sizeof(buf));
@@ -679,9 +697,18 @@ ngx_stream_mieru_upstream_read(ngx_event_t *rev)
             ngx_stream_mieru_teardown(conn);
             return;
         }
-        if (conn->closing || !rev->ready) {
+        if (conn->closing) {
             return;
         }
+        if (!rev->ready) {
+            break;
+        }
+    }
+
+    /* 正常出口（AGAIN/高水位/!ready）统一重挂读事件，与下游 handler 一致。
+     * 注册失败按 upstream 故障 error close 会话。 */
+    if (ngx_handle_read_event(rev, 0) != NGX_OK) {
+        ngx_stream_mieru_usess_fail(usess);
     }
 }
 
@@ -705,4 +732,11 @@ ngx_stream_mieru_upstream_write(ngx_event_t *wev)
         return;
     }
     ngx_stream_mieru_egress_resume_downstream(usess->conn);
+
+    /* 与下游 handler 一致：正常出口重挂写事件。up_flush 内 AGAIN 路径
+     * 已重挂；这里覆盖 backlog 清空后的 level-trigger/eventport 语义，
+     * 避免 select/poll 持续报告可写形成空转、connect 的写事件残留。 */
+    if (ngx_handle_write_event(wev, 0) != NGX_OK) {
+        ngx_stream_mieru_usess_fail(usess);
+    }
 }
