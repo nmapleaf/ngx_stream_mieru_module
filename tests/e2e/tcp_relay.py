@@ -5,27 +5,36 @@ Listens on --listen, forwards every accepted connection to --target, and
 counts application payload bytes in each direction across all connections.
 
 Hardening (fix round 2):
-  * Bytes are counted only AFTER dst.sendall() succeeds, so a count always
-    means "actually forwarded to the peer", never merely "received from the
-    peer" (c2s > 0 proves the attempt reached the server port).
   * The upstream socket uses a 5s *connect* timeout and is then returned to
     blocking mode: a silent server must never be turned into a
     relay-generated EOF by the relay's own I/O timeout.
   * Every connection's per-direction ending is recorded and classified as
     eof / reset / timeout / oserror:<errno> / dial-failed:<errno>.
-  * On SIGTERM/SIGINT the relay first stops accepting (closes the
-    listener), then waits up to --drain-timeout seconds for both
-    forwarding threads of every connection to finish, and only then writes
-    the final counts. If any forwarding thread is still stuck at the
-    deadline, the relay writes "stop":"stuck" and exits 3: the caller must
-    FAIL the test instead of treating a truncated observation as a true
-    blackhole.
+
+Hardening (fix round 3):
+  * Received and forwarded bytes are recorded SEPARATELY ("<dir>_recv" vs
+    "<dir>"). Forwarding uses a send(memoryview) loop and every send()
+    return value is accumulated, so bytes handed to the peer before a
+    mid-stream failure are still counted — a failed sendall() can no longer
+    silently drop partially-sent bytes. s2c==0 now means "nothing was
+    forwarded", while s2c_recv==0 means "the server sent nothing at all";
+    blackhole assertions must use s2c_recv.
+  * Both handler threads (accept → connect → register) and pipe threads
+    are tracked. Shutdown is a barrier: stop accepting → wait for every
+    handler to finish registering its pipe threads → drain all pipe
+    threads. A connection accepted just before SIGTERM can no longer be
+    dropped while the relay reports a clean stop. Threads are always
+    start()ed BEFORE being registered, so the drain loop never join()s an
+    unstarted thread (RuntimeError).
+  * On SIGTERM/SIGINT the relay writes "stop":"clean" only if every
+    tracked thread finished within --drain-timeout; otherwise it writes
+    "stop":"stuck" and exits 3 (caller must FAIL the test).
 
 The counts file is written atomically at startup (zero counts, so readers
 can distinguish "relay not up" from "zero bytes") and again after drain.
 
 Exit 0 on clean drain; exit 2 on fatal setup errors (bind failure etc.);
-exit 3 when forwarding threads failed to drain in time.
+exit 3 when any tracked thread failed to drain in time.
 """
 import argparse
 import json
@@ -36,9 +45,12 @@ import sys
 import threading
 import time
 
-counts = {"c2s": 0, "s2c": 0, "conns": 0}
+# <dir>     —— 实际转发到对端的字节（send 逐次返回值累计，含部分发送）
+# <dir>_recv —— 从本端收到的字节（收到 ≠ 到达；黑洞断言用 s2c_recv）
+counts = {"c2s": 0, "s2c": 0, "c2s_recv": 0, "s2c_recv": 0, "conns": 0}
 events = []
-forward_threads = []
+handler_threads = []
+pipe_threads = []
 lock = threading.Lock()
 counts_file = None
 srv = None
@@ -70,9 +82,18 @@ def pipe(src, dst, key, conn_id):
             if not b:
                 record(conn_id, key, "eof")
                 break
-            dst.sendall(b)
             with lock:
-                counts[key] += len(b)  # 只计实际转发成功的字节
+                counts[key + "_recv"] += len(b)
+            # send(memoryview) 循环：按每次 send() 返回值累计，sendall
+            # 中途失败时已部分发送的字节不再漏计（修复轮 3 Major 1）。
+            mv = memoryview(b)
+            while mv:
+                n = dst.send(mv)
+                if n <= 0:
+                    raise BrokenPipeError("send() returned 0")
+                with lock:
+                    counts[key] += n
+                mv = mv[n:]
     except socket.timeout:
         record(conn_id, key, "timeout")
     except (ConnectionResetError, BrokenPipeError):
@@ -101,10 +122,11 @@ def handle(client_sock, target, conn_id):
                           daemon=True, name=f"pipe-{conn_id}-c2s")
     t2 = threading.Thread(target=pipe, args=(upstream, client_sock, "s2c", conn_id),
                           daemon=True, name=f"pipe-{conn_id}-s2c")
-    with lock:
-        forward_threads.extend((t1, t2))
+    # 先 start() 后注册：排空循环绝不会 join() 未启动的线程（RuntimeError）。
     t1.start()
     t2.start()
+    with lock:
+        pipe_threads.extend((t1, t2))
 
 
 def main():
@@ -113,8 +135,8 @@ def main():
     ap.add_argument("--listen", required=True, help="host:port")
     ap.add_argument("--target", required=True, help="host:port")
     ap.add_argument("--counts-file", required=True)
-    ap.add_argument("--drain-timeout", type=float, default=5.0,
-                    help="停止时等待转发线程排空的最长秒数")
+    ap.add_argument("--drain-timeout", type=float, default=7.0,
+                    help="停止时等待 handler/pipe 线程排空的最长秒数")
     args = ap.parse_args()
     counts_file = args.counts_file
     lh, lp = args.listen.rsplit(":", 1)
@@ -151,26 +173,45 @@ def main():
                 break
             raise
         conn_id += 1
-        threading.Thread(target=handle, args=(c, target, conn_id),
-                         daemon=True).start()
+        # handler 线程与 accept 循环同属主线程顺序执行：主循环退出时
+        # 所有已 start 的 handler 必然已注册，不存在"未被跟踪的连接"。
+        t = threading.Thread(target=handle, args=(c, target, conn_id),
+                             daemon=True, name=f"handle-{conn_id}")
+        t.start()
+        with lock:
+            handler_threads.append(t)
 
-    # 再等双向转发线程结束：排空不完整绝不落"干净"盘。循环重取列表，
-    # 覆盖停止瞬间刚注册的新线程。
+    # 同步屏障（修复轮 3 Major 2）：停 accept → 等全部 handler 完成
+    # connect 与 pipe 线程注册 → 再排空全部 pipe 线程。任何一环未在
+    # drain 期限内结束都落 "stuck" 且 exit 3，绝不落"干净"盘。
     deadline = time.monotonic() + args.drain_timeout
+
+    # 阶段 1：等 handler 完成注册（connect 最长 5s 有界）。
+    while time.monotonic() < deadline:
+        with lock:
+            pending = [t for t in handler_threads if t.is_alive()]
+        if not pending:
+            break
+        for t in pending:
+            t.join(max(0.0, deadline - time.monotonic()))
+
+    # 阶段 2：排空 pipe 线程。阶段 1 结束后不会有新注册，仍循环重取
+    # 列表防御停止瞬间的注册尾巴。
     seen = set()
     while time.monotonic() < deadline:
         with lock:
-            pending = [t for t in forward_threads if t.name not in seen]
+            pending = [t for t in pipe_threads if t.name not in seen]
         if not pending:
             break
         for t in pending:
             t.join(max(0.0, deadline - time.monotonic()))
             seen.add(t.name)
+
     with lock:
-        stuck = [t.name for t in forward_threads if t.is_alive()]
+        stuck = [t.name for t in handler_threads + pipe_threads if t.is_alive()]
     if stuck:
         write_counts("stuck")
-        print(f"forwarding threads did not drain in time: {stuck}",
+        print(f"relay threads did not drain in time: {stuck}",
               file=sys.stderr)
         return 3
     write_counts("clean")

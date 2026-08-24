@@ -14,7 +14,10 @@ Hardening (fix round 2):
     armed right after sendall — not a per-recv idle timeout. Each recv()
     gets only the remaining time, so a peer that dribbles one byte every
     few seconds can no longer keep the probe alive forever.
-  * --max-bytes caps the total payload the probe will consume.
+  * --max-bytes is a STRICT cap (fix round 3): non-positive values are
+    rejected, and each recv() is limited to min(65536, max_bytes - n), so
+    the probe can never receive more than --max-bytes payload bytes in
+    total (previously a fixed 65536-byte recv() could overshoot the cap).
   * The socket is closed via a context manager on every path.
   * run_e2e.sh additionally wraps the whole probe in an outer `timeout`
     backstop (rc=124 is reported as FAIL, never silently passed).
@@ -44,6 +47,10 @@ def main():
                     help="最大接收字节数，超过即停止读取")
     args = ap.parse_args()
 
+    if args.max_bytes <= 0:
+        print(f"--max-bytes 必须为正整数（got {args.max_bytes}）", file=sys.stderr)
+        return 2
+
     with open(args.send_file, "rb") as f:
         payload = f.read()
 
@@ -60,7 +67,8 @@ def main():
                     break
                 s.settimeout(remaining)
                 try:
-                    b = s.recv(65536)
+                    # 严格上限：单次 recv 不得超过剩余额度（修复轮 3 Minor 1）。
+                    b = s.recv(min(65536, args.max_bytes - n))
                 except socket.timeout:
                     outcome = "timeout"
                     break

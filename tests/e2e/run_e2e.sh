@@ -50,6 +50,32 @@
 #     识别；dirty 工作树始终重建、MIERU_EXPECT_REV 强校验模式直接拒绝；
 #     源码缺失时现存二进制必须精确匹配 MIERU_EXPECT_REV 否则明确报错。
 #
+# 加固说明（修复轮 3）：
+#   - tcp_relay.py（Major 1/2）：received 与 forwarded 分别计数，转发用
+#     send(memoryview) 循环按每次返回值累计（sendall 中途失败时部分发送
+#     不再漏计）；黑洞断言改为 s2c_recv==0（服务端未下发任何字节），
+#     reset/oserror 事件纳入断言输出。handler 与 pipe 两级线程全部跟踪，
+#     停止为"停 accept → 等 handler 完成注册 → 排空 pipe"同步屏障，
+#     未排空 exit=3；shell 侧加 12s 有界等待 + SIGKILL 兜底。
+#   - 进程身份（Major 3/4，控制器裁定）：客户端以 setsid 独立进程组
+#     spawn，$! 即 pgid，身份在启动时刻确立，不依赖端口/readiness
+#     （mieru start 以 exec.Command(self,"run") 直接 spawn daemon，无二次
+#     setsid，daemon 留在本组）；每次发信号（kill/RPC stop）前重新核对
+#     PID+/proc/exe+starttime 三元组；kill 经 pidfd_sig.py 用
+#     os.pidfd_open 钉住 struct pid 后核对-发信号，消除 check-to-kill
+#     窗口；cleanup 有界重试补记 + 进程组兜底（组内至少一名成员 exe 校验
+#     为本轮客户端才组级 SIGKILL）。
+#   - reload/quit worker 核对（Major 5）：以 error_log 中
+#     "start worker process <pid>" 为权威清单（按 reload 日志边界分代），
+#     pgrep 信号前后持续收集取并集作补充，最终逐一核对所有出现过的
+#     worker 的 "exited with code 0"；存活性核对用 /proc/exe 比对防 PID
+#     复用。
+#   - raw_probe.py（Minor 1）：--max-bytes 严格上限（单次 recv 不超过
+#     剩余额度），非正值拒绝。
+#   - 自检入库（Minor 2）：tests/e2e/selfcheck.sh + fixtures/，每轮开头
+#     自动运行（E2E_SKIP_SELFCHECK=1 跳过），也可 run_e2e.sh selfcheck
+#     单独执行。
+#
 # 运行期产物全部在 build/e2e/（gitignore）。脚本可重复执行。
 #
 # 环境变量（均有默认值）：
@@ -99,8 +125,10 @@ HTTP_PID=""
 RELAY_PID=""
 RELAY_COUNTS=""
 CLIENT_PIDS=""
+CLIENT_PGIDS=""               # spawn 时刻确立的进程组身份（Major 3①/4）
 declare -A CLIENT_IDENTITY   # pid -> "<starttime> <exe>" 身份三元组（Major 3）
 MIERU_BIN_PHYS=""            # readlink -f 后的客户端二进制（版本校验后设置）
+NGINX_BIN_PHYS=""
 NGINX_MASTER_PID=""
 
 log() { printf '[e2e %s] %s\n' "$(date +%H:%M:%S)" "$*"; }
@@ -187,8 +215,17 @@ render_client_conf() { # <out> <password> <server_port>
         "$SCRIPT_DIR/client_config.json.tpl" > "$1"
 }
 
+# 以 setsid 独立会话/进程组启动（Major 3①/4，修复轮 3）：$! 即 pgid，
+# 进程身份在 spawn 时刻确立，不依赖端口发现或 readiness。上游
+# pkg/cli/client.go clientStartFunc 以 exec.Command(self, "run") 直接
+# spawn daemon（无二次 setsid/fork 逃逸），daemon 留在本组；start 返回前
+# 会等待 daemon RPC 就绪（最长 10s），失败路径 daemon 可能仍存在但已入组。
 client_start() { # <config.json> <log>
-    MIERU_CONFIG_JSON_FILE=$1 "$MIERU_BIN" start >> "$2" 2>&1
+    MIERU_CONFIG_JSON_FILE=$1 setsid "$MIERU_BIN" start >> "$2" 2>&1 &
+    local spawn_pid=$! rc=0
+    CLIENT_PGIDS="$CLIENT_PGIDS $spawn_pid"
+    wait "$spawn_pid" || rc=$?
+    return $rc
 }
 
 # /proc/<pid>/stat 第 22 字段（starttime，jiffies）：comm 可含空格/括号，
@@ -208,44 +245,53 @@ pid_alive() { # <pid>
     [ "${stat%% *}" != "Z" ]
 }
 
-# 从本轮 SOCKS5/RPC 监听端口直接取 owner（Major 3）：只认 /proc exe 解析
-# 为本轮 MIERU_BIN 的进程，保存 PID+exe+starttime 三元组。与全机 pgrep
-# 前后差集不同，端口 owner 物理上就是本轮 daemon——同机同二进制的无关
-# 进程不会被误记。可在 readiness 失败路径反复调用（幂等）。
+# 从 spawn 时刻确立的进程组枚举成员（Major 3①/4，修复轮 3）：身份不依赖
+# 端口发现/readiness，daemon 启动后未绑定端口也能被记录（readiness 失败
+# 路径反复调用，幂等）。只认 /proc exe 解析为本轮 MIERU_BIN 的成员；同 PID
+# 已存在记录但 starttime 不同说明旧进程已死、PID 被复用，更新记录（pgid +
+# exe + starttime 三重限定，外部进程不可能落入本组）。
 record_client_pids() {
-    local p exe st
-    for p in $( { port_owner_pids "$PORT_SOCKS5"; port_owner_pids "$PORT_RPC"; } | sort -u ); do
-        exe=$(readlink "/proc/$p/exe" 2>/dev/null) || continue
-        case "$exe" in
-            "$MIERU_BIN"|"$MIERU_BIN_PHYS"|"$MIERU_BIN (deleted)"|"$MIERU_BIN_PHYS (deleted)") ;;
-            *) continue ;;
-        esac
-        st=$(proc_starttime "$p") || continue
-        case " $CLIENT_PIDS " in
-            *" $p "*) ;;
-            *) CLIENT_PIDS="$CLIENT_PIDS $p" ;;
-        esac
-        CLIENT_IDENTITY[$p]="$st $exe"
+    local pgid p exe st
+    for pgid in $CLIENT_PGIDS; do
+        for p in $(pgrep -g "$pgid" 2> /dev/null); do
+            exe=$(readlink "/proc/$p/exe" 2> /dev/null) || continue
+            case "$exe" in
+                "$MIERU_BIN"|"$MIERU_BIN_PHYS"|"$MIERU_BIN (deleted)"|"$MIERU_BIN_PHYS (deleted)") ;;
+                *) continue ;;
+            esac
+            st=$(proc_starttime "$p") || continue
+            case " $CLIENT_PIDS " in
+                *" $p "*) ;;
+                *) CLIENT_PIDS="$CLIENT_PIDS $p" ;;
+            esac
+            CLIENT_IDENTITY[$p]="$st $exe"
+        done
     done
 }
 
-# kill 前复核身份三元组（starttime+exe 与记录一致才杀，防 PID 复用误伤），
-# 杀后等待退出（最长 tmo 秒）；无身份记录的 PID 绝不杀。
+# 发信号前经 pidfd_sig.py 复核身份三元组并原子发信号（Major 3②③）：
+# pidfd 钉住 struct pid，核对与 kill 之间无 PID 复用窗口；无身份记录的
+# PID 绝不杀。杀后轮询等待退出（僵尸以 /proc state 判别）。
 kill_verified() { # <pid> <tmo_sec>
-    local p=$1 tmo=${2:-5} want st exe i
+    local p=$1 tmo=${2:-5} want st exe rc i
     want=${CLIENT_IDENTITY[$p]:-}
     if [ -z "$want" ]; then
         log "PID $p 无身份记录，跳过 kill"
         return 0
     fi
-    pid_alive "$p" || return 0
-    st=$(proc_starttime "$p") || return 0
-    exe=$(readlink "/proc/$p/exe" 2>/dev/null) || return 0
-    if [ "$st $exe" != "$want" ]; then
-        log "PID $p 身份已变化（记录=[$want] 当前=[$st $exe]，疑似 PID 复用），跳过 kill"
-        return 0
-    fi
-    kill "$p" 2>/dev/null || return 0
+    st=${want%% *}
+    exe=${want#* }
+    rc=0
+    python3 "$SCRIPT_DIR/pidfd_sig.py" --pid "$p" --starttime "$st" \
+        --exe "$exe" --sig TERM > /dev/null 2>&1 || rc=$?
+    case "$rc" in
+        0) ;;
+        4) return 0 ;;  # 进程已退出
+        3) log "PID $p 身份已变化（记录=[$want]，疑似 PID 复用），跳过 kill"
+           return 0 ;;
+        *) log "pidfd_sig 内部错误（pid=$p rc=$rc）"
+           return 1 ;;
+    esac
     for i in $(seq 1 $((tmo * 10))); do
         pid_alive "$p" || return 0
         sleep 0.1
@@ -253,9 +299,9 @@ kill_verified() { # <pid> <tmo_sec>
     return 1
 }
 
-# 启动客户端并立即从端口所有权记录本轮 daemon 身份（Major 3）：即便
-# readiness 失败，已产生的 daemon 也被记录，cleanup 能精确清理；
-# socks5/RPC 两个端口都做所有权硬校验（不符即 die）。
+# 启动客户端并立即从 spawn 时刻确立的进程组记录本轮 daemon 身份（Major
+# 3①/4）：即便 readiness 失败，已产生的 daemon 也被记录，cleanup 能精确
+# 清理；socks5/RPC 两个端口都做所有权硬校验（不符即 die）。
 client_start_checked() { # <config.json> <log> <名称>
     client_start "$1" "$2" || { record_client_pids; die "$3 启动失败（见 $2）"; }
     record_client_pids
@@ -275,19 +321,31 @@ client_start_checked() { # <config.json> <log> <名称>
 
 client_stop() { # <config.json> <log>
     [ -f "$1" ] || return 0
-    # RPC stop 只发给已验证属于本轮的 RPC 端口 owner（Major 3）：owner 不在
-    # 本轮客户端集合时跳过 RPC（可能触及外部 daemon），由 kill_verified 兜底。
-    local owners o ok_owner=0
+    # RPC stop 只发给通过完整三元组复核的本轮 owner（Major 3②）：membership
+    # 之外还要用 pidfd 钉住进程重新核对 starttime+exe；复核失败（疑似 PID
+    # 复用/外部 daemon）跳过 RPC，由 kill_verified 兜底。
+    local owners o verified=0 want st exe
     owners=$(port_owner_pids "$PORT_RPC")
     for o in $owners; do
         case " $CLIENT_PIDS " in
-            *" $o "*) ok_owner=1 ;;
+            *" $o "*) ;;
+            *) continue ;;
         esac
+        want=${CLIENT_IDENTITY[$o]:-}
+        [ -z "$want" ] && continue
+        st=${want%% *}
+        exe=${want#* }
+        if python3 "$SCRIPT_DIR/pidfd_sig.py" --pid "$o" --starttime "$st" \
+            --exe "$exe" --check-only > /dev/null 2>&1; then
+            verified=1
+        else
+            log "RPC owner $o 身份复核失败（疑似 PID 复用），不作为本轮 daemon 处理"
+        fi
     done
-    if [ "$ok_owner" -eq 1 ]; then
+    if [ "$verified" -eq 1 ]; then
         MIERU_CONFIG_JSON_FILE=$1 "$MIERU_BIN" stop >> "$2" 2>&1
     else
-        log "RPC 端口 $PORT_RPC owner（${owners:-无}）∉ 本轮客户端集合，跳过 RPC stop（$1）"
+        log "RPC 端口 $PORT_RPC owner（${owners:-无}）未通过身份复核，跳过 RPC stop（$1）"
     fi
 }
 
@@ -300,7 +358,7 @@ relay_start() { # <counts-file>
     rm -f "$RELAY_COUNTS"
     nohup python3 "$SCRIPT_DIR/tcp_relay.py" \
         --listen "127.0.0.1:$PORT_RELAY" --target "127.0.0.1:$PORT_MIERU" \
-        --counts-file "$RELAY_COUNTS" --drain-timeout 5 >> "$LOG_DIR/relay.log" 2>&1 &
+        --counts-file "$RELAY_COUNTS" --drain-timeout 7 >> "$LOG_DIR/relay.log" 2>&1 &
     RELAY_PID=$!
     wait_listen "$PORT_RELAY" 5 || die "计数 relay 未监听 $PORT_RELAY（见 $LOG_DIR/relay.log）"
     require_port_owned_by "计数relay" "$PORT_RELAY" "$RELAY_PID"
@@ -314,25 +372,53 @@ relay_start() { # <counts-file>
 
 relay_stop() {
     [ -z "$RELAY_PID" ] && return 0
-    kill "$RELAY_PID" 2>/dev/null   # SIGTERM → 停 accept → 排空转发线程 → 落盘
-    local rc=0
+    kill "$RELAY_PID" 2>/dev/null   # SIGTERM → 停 accept → 屏障排空 → 落盘
+    # 有界进程等待兜底（Major 2）：drain 期限 7s + 外层 12s；仍不退出则
+    # SIGKILL 并记 FAIL，绝不无界阻塞。pid_alive 僵尸安全（relay 是本脚本
+    # 子进程，退出后未被 wait 前为僵尸，kill -0 会误判存活）。
+    local i rc=0
+    for i in $(seq 1 120); do
+        pid_alive "$RELAY_PID" || break
+        sleep 0.1
+    done
+    if pid_alive "$RELAY_PID"; then
+        kill -KILL "$RELAY_PID" 2>/dev/null
+        bad "计数 relay 未在 12s 内退出，已 SIGKILL（观测无效）"
+    fi
     wait "$RELAY_PID" 2>/dev/null || rc=$?
     RELAY_PID=""
-    # rc=3：转发线程未在 drain 期限内结束——观测被截断，明确判 FAIL，
-    # 绝不把"服务端保持连接/延迟响应"当成真黑洞（Major 1）。
+    # rc=3：handler/pipe 线程未在 drain 期限内结束——观测被截断，明确判
+    # FAIL，绝不把"服务端保持连接/延迟响应"当成真黑洞（Major 1/2）。
     if [ "$rc" -eq 3 ]; then
-        bad "计数 relay 转发线程未正常排空（exit=3，观测被截断）"
-    elif [ "$rc" -ne 0 ]; then
+        bad "计数 relay 线程未正常排空（exit=3，观测被截断）"
+    elif [ "$rc" -ne 0 ] && [ "$rc" -ne 137 ]; then
+        # 137=SIGKILL 已在上面记过 FAIL
         bad "计数 relay 退出码异常（rc=$rc）"
     fi
     log "relay 计数与连接事件：$(cat "$RELAY_COUNTS" 2>/dev/null)"
     wait_port_free "$PORT_RELAY" 5 || die "relay 停止后端口 $PORT_RELAY 未释放"
 }
 
-relay_count() { # <c2s|s2c|conns>
+relay_count() { # <c2s|s2c|c2s_recv|s2c_recv|conns>
     # 只提取冒号后的数值：键名本身含数字（c2s/s2c），
     # 先 grep 再 grep -o '[0-9]+' 会把键名里的数字也抠出来。
     sed -n "s/.*\"$1\": \([0-9][0-9]*\).*/\1/p" "$RELAY_COUNTS"
+}
+
+# 非 eof 结束事件（reset/oserror/timeout/dial-failed）纳入断言输出（Major 1）。
+relay_flagged_events() {
+    python3 - "$RELAY_COUNTS" <<'PYEOF'
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        d = json.load(f)
+except Exception:
+    print("unavailable")
+    sys.exit(0)
+ev = [f"conn{e['conn']}/{e['dir']}:{e['event']}"
+      for e in d.get("events", []) if e.get("event") != "eof"]
+print("; ".join(ev) if ev else "none")
+PYEOF
 }
 
 cleanup() {
@@ -342,18 +428,45 @@ cleanup() {
     fi
     # 只终止本轮显式记录的进程；绝不全局 pkill 清场（Important 4）。
     # -s stop 仅在此处作为失败后的兜底清理（Important 3）。
-    # 先补记一次客户端身份：daemon 可能在 readiness 失败路径之后才绑定
-    # 端口（Major 3）；RPC stop 只发给已验证属于本轮的 owner。
-    record_client_pids
+    # 客户端身份在 spawn 时刻由进程组确立（Major 3①/4），不依赖端口；
+    # daemon 可能晚于 `mieru start` 返回才注册进组——有界重试补记（单次
+    # 快照拿不到 PID 的遗留窗口由此消除）；RPC stop 只发给通过三元组复核
+    # 的 owner。
+    local i p pgid m exe ok_member members
+    for i in $(seq 1 6); do
+        record_client_pids
+        sleep 0.5
+    done
     client_stop "$RUN_DIR/client1.json" "$LOG_DIR/client1.log" 2>/dev/null
     client_stop "$RUN_DIR/client2.json" "$LOG_DIR/client2.log" 2>/dev/null
     client_stop "$RUN_DIR/client_bad.json" "$LOG_DIR/client_bad.log" 2>/dev/null
     client_stop "$RUN_DIR/client1-old.json" "$LOG_DIR/client1-old.log" 2>/dev/null
     sleep 0.5
-    # kill 前复核 exe+starttime 三元组（防 PID 复用误伤），并等待退出。
-    local p
+    # kill 前经 pidfd 复核 exe+starttime 三元组（无 check-to-kill 窗口），
+    # 并等待退出。
     for p in $CLIENT_PIDS; do
         kill_verified "$p" 5 || log "cleanup：客户端 PID $p 5s 内未退出"
+    done
+    record_client_pids   # 兜底前最后补记一次
+    for p in $CLIENT_PIDS; do
+        kill_verified "$p" 2 || true
+    done
+    # 进程组兜底（Major 4）：组内仍有成员时，至少一名成员 exe 校验为本轮
+    # 客户端二进制才做组级 SIGKILL——组号复用不误伤外部进程。
+    for pgid in $CLIENT_PGIDS; do
+        members=$(pgrep -g "$pgid" 2>/dev/null || true)
+        [ -z "$members" ] && continue
+        ok_member=0
+        for m in $members; do
+            exe=$(readlink "/proc/$m/exe" 2>/dev/null) || continue
+            case "$exe" in
+                "$MIERU_BIN"|"$MIERU_BIN_PHYS"|"$MIERU_BIN (deleted)"|"$MIERU_BIN_PHYS (deleted)") ok_member=1 ;;
+            esac
+        done
+        if [ "$ok_member" -eq 1 ]; then
+            log "cleanup：进程组 $pgid 仍有残留成员（$(echo $members | tr '\n' ' ')），组级 SIGKILL 兜底"
+            kill -KILL -- "-$pgid" 2>/dev/null
+        fi
     done
     if [ -n "$RELAY_PID" ]; then
         kill "$RELAY_PID" 2>/dev/null
@@ -370,9 +483,19 @@ trap cleanup EXIT
 
 # ---------------- 准备 ----------------
 
-for cmd in curl python3 sha256sum ss go pgrep nohup make timeout readlink awk; do
+for cmd in curl python3 sha256sum ss go pgrep nohup make timeout readlink awk setsid; do
     command -v "$cmd" > /dev/null || die "缺少命令：$cmd"
 done
+
+# 自检子命令：run_e2e.sh selfcheck 只跑加固机制自检；完整运行每轮开头
+# 自动执行自检（修复轮 3 Minor 2，E2E_SKIP_SELFCHECK=1 可跳过）。
+if [ "${1:-}" = "selfcheck" ]; then
+    exec "$SCRIPT_DIR/selfcheck.sh"
+fi
+if [ "${E2E_SKIP_SELFCHECK:-0}" != "1" ]; then
+    "$SCRIPT_DIR/selfcheck.sh" || die "e2e 自检失败（tests/e2e/selfcheck.sh）"
+    log "自检通过"
+fi
 
 mkdir -p "$RUN_DIR/www" "$LOG_DIR" "$(dirname "$MIERU_BIN")"
 
@@ -460,6 +583,25 @@ MODULE_SHA256=$(sha256sum "$MODULE_SO" | cut -d' ' -f1)
 ok "模块就绪：$MODULE_SO"
 log "被测模块 sha256=$MODULE_SHA256"
 [ -x "$NGINX_BIN" ] || die "nginx 缺失：$NGINX_BIN（先 make module 生成安装树）"
+NGINX_BIN_PHYS=$(readlink -f "$NGINX_BIN")
+
+# pid_is_nginx（Major 5/3）：存活性核对防 PID 复用——/proc exe 必须解析为
+# 本轮 nginx 二进制（master 与 worker 同一二进制）。
+pid_is_nginx() { # <pid>
+    local exe
+    exe=$(readlink "/proc/$1/exe" 2>/dev/null) || return 1
+    [ "$exe" = "$NGINX_BIN_PHYS" ] || [ "$exe" = "$NGINX_BIN_PHYS (deleted)" ]
+}
+
+# log_workers（Major 5）：error_log 中 [from_line, to_line] 区间内诞生的
+# worker PID 清单（"start worker process <pid>" 为 worker 诞生的权威记录，
+# 短命 worker 也不会漏）；按 reload 日志边界分代。
+log_workers() { # <from_line> <to_line|空=EOF>
+    local range="${1},\$p"
+    [ -n "${2:-}" ] && range="$1,$2p"
+    sed -n "$range" "$RUN_DIR/nginx-error.log" 2>/dev/null \
+        | grep -oE 'start worker process [0-9]+' | awk '{print $NF}' | sort -u
+}
 
 # ---- 端口预检：不做全局清场，只报占用者并退出（Important 4） ----
 for p in "$PORT_MIERU" "$PORT_HTTP" "$PORT_SOCKS5" "$PORT_RPC" "$PORT_RELAY"; do
@@ -595,16 +737,20 @@ sleep 0.5
 relay_stop
 c2s=$(relay_count c2s)
 s2c=$(relay_count s2c)
+s2c_recv=$(relay_count s2c_recv)
 conns=$(relay_count conns)
+flagged=$(relay_flagged_events)
 if [ "${c2s:-0}" -gt 0 ]; then
     ok "错误密码：客户端尝试真实到达服务端（relay 实测 c2s=$c2s 字节 / $conns 连接）"
 else
     bad "错误密码：relay 未见任何客户端→服务端字节（c2s=0），黑洞结论不成立"
 fi
-if [ "${s2c:-1}" -eq 0 ]; then
-    ok "错误密码：服务端零应用载荷（relay 实测 s2c=0，真黑洞）"
+# 黑洞断言以 s2c_recv==0 为准（Major 1，修复轮 3）：服务端未下发任何字节，
+# 而非仅"没有完整 sendall 成功"（服务端数据可能已 recv 但转发失败漏计）。
+if [ "${s2c_recv:-1}" -eq 0 ]; then
+    ok "错误密码：服务端零应用载荷（relay 实测 s2c_recv=0 / forwarded s2c=$s2c，真黑洞；非eof事件: $flagged）"
 else
-    bad "错误密码：服务端竟下发 $s2c 字节应用载荷"
+    bad "错误密码：服务端竟下发 $s2c_recv 字节应用载荷（forwarded $s2c）；非eof事件: $flagged"
 fi
 http_lines_after=$(wc -l < "$LOG_DIR/http.log")
 if [ "$http_lines_after" = "$http_lines_before" ]; then
@@ -656,47 +802,94 @@ else
 fi
 
 # ---------------- 步骤 7：reload 换密码 ----------------
-# reload 前记录全部旧 worker PID（Major 4）：reload 期间新旧两代 worker
-# 并存，只记一个会漏核另一个的退出与退出码；退出码 1 仅 notice 级，
-# error/signal grep 捕获不到，必须逐 PID 核对 "exited with code 0"。
+# worker 权威清单（Major 5，修复轮 3）：不再依赖信号前一次 pgrep 快照——
+# 快照后旧 worker 退出并被重新 fork 的新 worker 不在集合内，退出状态会被
+# 漏核。改为三重保障：
+#   ① error_log 的 "start worker process <pid>" 是 worker 诞生的权威记录，
+#      以 reload 边界行号划分旧/新两代（短命 worker 也不会漏）；
+#   ② 信号前后持续 pgrep 收集取并集，覆盖日志尚未落盘的尾巴；
+#   ③ 存活性以 /proc/exe 比对（pid_is_nginx），防 PID 复用假存活。
+# 最终逐一核对所有出现过且应退出的 worker 的 "exited with code 0"。
 
+RELOAD_BOUNDARY=$(wc -l < "$RUN_DIR/nginx-error.log")
 OLD_WORKERS=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
 OLD_WORKERS=${OLD_WORKERS% }
 if [ -z "$OLD_WORKERS" ]; then
     bad "reload 前未找到 worker（master=$NGINX_MASTER_PID 无子进程）"
 else
-    log "reload 前记录 worker：$OLD_WORKERS"
+    log "reload 前记录 worker：$OLD_WORKERS（日志边界行 $RELOAD_BOUNDARY）"
 fi
 
 render_nginx_conf "$PASS2"
 nginx_ctl -s reload >> "$LOG_DIR/nginx-reload.log" 2>&1 || bad "nginx -s reload 发送失败"
 
+# 信号后持续收集并集 + 等旧代退出（exe 核对防 PID 复用假存活）。
+SEEN_WORKERS=" $OLD_WORKERS "
 old_gone=0
 for i in $(seq 1 50); do
+    for w in $(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null); do
+        case "$SEEN_WORKERS" in
+            *" $w "*) ;;
+            *) SEEN_WORKERS="$SEEN_WORKERS$w " ;;
+        esac
+    done
     gone=1
     for w in $OLD_WORKERS; do
-        if pid_alive "$w"; then gone=0; break; fi
+        if pid_is_nginx "$w"; then gone=0; break; fi
     done
     [ "$gone" -eq 1 ] && { old_gone=1; break; }
     sleep 0.2
 done
-if [ -n "$OLD_WORKERS" ]; then
-    if [ "$old_gone" -eq 1 ]; then
-        ok "reload：旧 worker（$OLD_WORKERS）全部退出"
-    else
-        bad "reload：旧 worker（$OLD_WORKERS）10s 内未全部退出"
-    fi
-    for w in $OLD_WORKERS; do
-        if grep -q "worker process $w exited with code 0" "$RUN_DIR/nginx-error.log"; then
-            ok "reload：旧 worker $w exited with code 0"
-        else
-            grep "worker process $w exited" "$RUN_DIR/nginx-error.log" | tail -1 \
-                | sed 's/^/[e2e]   日志实况: /'
-            bad "reload：旧 worker $w 未见 \"exited with code 0\""
-        fi
-    done
+sleep 0.5  # 等日志落盘/并集收尾
+for w in $(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null); do
+    case "$SEEN_WORKERS" in
+        *" $w "*) ;;
+        *) SEEN_WORKERS="$SEEN_WORKERS$w " ;;
+    esac
+done
+CUR_WORKERS=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
+
+# 权威退出清单 = 日志旧代（边界前诞生的全部 worker）∪ pgrep 并集，
+# 去掉 reload 后仍存活的当前代。
+EXPECT_EXITED=$( {
+    log_workers 1 "$RELOAD_BOUNDARY"
+    for w in $SEEN_WORKERS; do [ -n "$w" ] && echo "$w"; done
+} | sort -u )
+RELOAD_EXPECT=""
+for w in $EXPECT_EXITED; do
+    case " $CUR_WORKERS " in
+        *" $w "*) ;;
+        *) RELOAD_EXPECT="$RELOAD_EXPECT $w" ;;
+    esac
+done
+log "reload 应退出 worker 权威清单：${RELOAD_EXPECT:-无}（当前代：${CUR_WORKERS:-无}）"
+
+if [ "$old_gone" -eq 1 ]; then
+    ok "reload：旧 worker（$OLD_WORKERS）全部退出"
+else
+    bad "reload：旧 worker（$OLD_WORKERS）10s 内未全部退出"
 fi
-if ss -tlnH "sport = :$PORT_MIERU" | grep -q . && kill -0 "$NGINX_MASTER_PID" 2> /dev/null; then
+# 按权威清单再补等有界时间，然后逐一核对退出码。
+for i in $(seq 1 25); do
+    alldead=1
+    for w in $RELOAD_EXPECT; do
+        if pid_is_nginx "$w"; then alldead=0; break; fi
+    done
+    [ "$alldead" -eq 1 ] && break
+    sleep 0.2
+done
+for w in $RELOAD_EXPECT; do
+    if pid_is_nginx "$w"; then
+        bad "reload：worker $w（权威清单）补等 5s 后仍存活"
+    elif grep -q "worker process $w exited with code 0" "$RUN_DIR/nginx-error.log"; then
+        ok "reload：worker $w exited with code 0（权威清单）"
+    else
+        grep "worker process $w exited" "$RUN_DIR/nginx-error.log" | tail -1 \
+            | sed 's/^/[e2e]   日志实况: /'
+        bad "reload：worker $w 未见 \"exited with code 0\"（权威清单）"
+    fi
+done
+if ss -tlnH "sport = :$PORT_MIERU" | grep -q . && pid_is_nginx "$NGINX_MASTER_PID"; then
     ok "reload 后 master 存活且监听正常"
 else
     bad "reload 后 nginx 异常"
@@ -736,16 +929,18 @@ sleep 0.5
 relay_stop
 c2s=$(relay_count c2s)
 s2c=$(relay_count s2c)
+s2c_recv=$(relay_count s2c_recv)
 conns=$(relay_count conns)
+flagged=$(relay_flagged_events)
 if [ "${c2s:-0}" -gt 0 ]; then
     ok "旧密码：客户端尝试真实到达服务端（relay 实测 c2s=$c2s 字节 / $conns 连接）"
 else
     bad "旧密码：relay 未见任何客户端→服务端字节（c2s=0），黑洞结论不成立"
 fi
-if [ "${s2c:-1}" -eq 0 ]; then
-    ok "旧密码：服务端零应用载荷（relay 实测 s2c=0，真黑洞）"
+if [ "${s2c_recv:-1}" -eq 0 ]; then
+    ok "旧密码：服务端零应用载荷（relay 实测 s2c_recv=0 / forwarded s2c=$s2c，真黑洞；非eof事件: $flagged）"
 else
-    bad "旧密码：服务端竟下发 $s2c 字节应用载荷"
+    bad "旧密码：服务端竟下发 $s2c_recv 字节应用载荷（forwarded $s2c）；非eof事件: $flagged"
 fi
 http_lines_after=$(wc -l < "$LOG_DIR/http.log")
 if [ "$http_lines_after" = "$http_lines_before" ]; then
@@ -768,19 +963,21 @@ else
     ok "全流程后 nginx error_log 无异常"
 fi
 
-# ---------------- 步骤 9：干净停止（Important 3 / Major 4） ----------------
+# ---------------- 步骤 9：干净停止（Important 3 / Major 5） ----------------
 # quit 是唯一验收通道：发送失败立即记 FAIL，不再回退 -s stop（stop 只用于
-# trap 兜底）。停止前记录全部存活 worker（reload 后理论上只剩新一代单
-# worker，但绝不 head -1 只取一个），逐 PID 轮询退出并逐个核对 error_log
-# "exited with code 0"——退出码 1 仅 notice 级，error/signal grep 捕获不到，
-# 且可能被重生 worker 掩盖。
+# trap 兜底）。worker 权威清单（Major 5）= pgrep 并集 ∪ reload 边界后日志
+# 诞生的全部 worker（重生 worker 也在清单内），逐 PID 轮询退出（exe 核对
+# 防 PID 复用）并逐个核对 error_log "exited with code 0"——退出码 1 仅
+# notice 级，error/signal grep 捕获不到。
 
 QUIT_WORKERS=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
-QUIT_WORKERS=${QUIT_WORKERS% }
-if [ -z "$QUIT_WORKERS" ]; then
-    bad "未能记录 worker PID（master=$NGINX_MASTER_PID 无子进程）"
+GEN_AFTER_RELOAD=$(log_workers $((RELOAD_BOUNDARY + 1)) "")
+QUIT_ALL=$( { for w in $QUIT_WORKERS $GEN_AFTER_RELOAD; do echo "$w"; done } | sort -u | tr '\n' ' ')
+QUIT_ALL=${QUIT_ALL% }
+if [ -z "$QUIT_ALL" ]; then
+    bad "未能记录 worker PID（master=$NGINX_MASTER_PID 无子进程且日志无新代 worker）"
 else
-    log "停止前记录：master=$NGINX_MASTER_PID worker:$QUIT_WORKERS"
+    log "停止前记录：master=$NGINX_MASTER_PID worker 权威清单:$QUIT_ALL"
 fi
 
 rc=0
@@ -791,13 +988,21 @@ else
     ok "nginx -s quit 已受理"
 fi
 
+# 信号后持续收集并集（垂死 master 不应再 fork worker，但并集收集成本极低，
+# 宁多勿漏）+ 等 master/worker 退出（exe 核对防 PID 复用假存活）。
 master_gone=0
 workers_gone=1
 for i in $(seq 1 50); do
-    kill -0 "$NGINX_MASTER_PID" 2>/dev/null || master_gone=1
+    for w in $(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null); do
+        case " $QUIT_ALL " in
+            *" $w "*) ;;
+            *) QUIT_ALL="$QUIT_ALL $w" ;;
+        esac
+    done
+    pid_is_nginx "$NGINX_MASTER_PID" || master_gone=1
     workers_gone=1
-    for w in $QUIT_WORKERS; do
-        if pid_alive "$w"; then workers_gone=0; break; fi
+    for w in $QUIT_ALL; do
+        if pid_is_nginx "$w"; then workers_gone=0; break; fi
     done
     [ "$master_gone" -eq 1 ] && [ "$workers_gone" -eq 1 ] && break
     sleep 0.2
@@ -807,8 +1012,8 @@ if [ "$master_gone" -eq 1 ]; then
 else
     bad "nginx master 未在 10s 内退出"
 fi
-for w in $QUIT_WORKERS; do
-    if pid_alive "$w"; then
+for w in $QUIT_ALL; do
+    if pid_is_nginx "$w"; then
         bad "nginx worker（$w）未在 10s 内退出"
     else
         ok "nginx worker（$w）已退出"
@@ -819,13 +1024,13 @@ if grep -q "SIGQUIT" "$RUN_DIR/nginx-error.log"; then
 else
     bad "error_log 未见 SIGQUIT 记录"
 fi
-for w in $QUIT_WORKERS; do
+for w in $QUIT_ALL; do
     if grep -q "worker process $w exited with code 0" "$RUN_DIR/nginx-error.log"; then
-        ok "worker $w exited with code 0（日志核对）"
+        ok "worker $w exited with code 0（日志核对，权威清单）"
     else
         grep "worker process $w exited" "$RUN_DIR/nginx-error.log" | tail -1 \
             | sed 's/^/[e2e]   日志实况: /'
-        bad "error_log 未见 worker $w \"exited with code 0\""
+        bad "error_log 未见 worker $w \"exited with code 0\"（权威清单）"
     fi
 done
 
