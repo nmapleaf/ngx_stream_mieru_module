@@ -597,6 +597,134 @@ static void test_conf_password_plaintext_wiped(void) {
     conf_fxt_destroy(&f);
 }
 
+/* 修复轮 2 Major 1：所有失败路径都清除口令明文字节。
+ * 验证 password= 后跟非法 key、空 name、超长 name、重复用户等场景下，
+ * 口令字节在指令回调返回前已被清零（旧代码在这些路径直接 return
+ * NGX_CONF_ERROR，明文残留 cf->pool 直到 pool 销毁）。 */
+static void test_conf_password_wiped_on_failure(void)
+{
+    ngx_command_t *cmds, *cmd;
+    ngx_str_t args[3];
+    ngx_array_t arr;
+    char *pw_buf;
+    int wiped, i;
+    static const char pw_plain[] = "password=s3cret";
+    size_t pw_total = sizeof(pw_plain) - 1;
+
+    /* Find mieru_user command */
+    cmds = ngx_stream_mieru_module.commands;
+    for (cmd = cmds; cmd->name.len != 0; cmd++) {
+        if (cmd->name.len == 10 &&
+            ngx_memcmp(cmd->name.data, "mieru_user", 10) == 0)
+            break;
+    }
+
+    /* Case 1: password= followed by invalid key (foo=bar) */
+    {
+        conf_fxt_t f;
+        conf_fxt_init(&f);
+        pw_buf = malloc(32);
+        snprintf(pw_buf, 32, "password=s3cret");
+        args[0].data = (u_char *) "mieru_user"; args[0].len = 10;
+        args[1].data = (u_char *) pw_buf; args[1].len = strlen(pw_buf);
+        args[2].data = (u_char *) "foo=bar"; args[2].len = 7;
+        memset(&arr, 0, sizeof(arr));
+        arr.elts = args; arr.nelts = 3; arr.size = sizeof(ngx_str_t);
+        arr.nalloc = 3; arr.pool = f.pool;
+        f.cf.args = &arr;
+        check_true("wipe-fail: invalid key returns error",
+                   cmd->set(&f.cf, cmd, f.conf) == NGX_CONF_ERROR);
+        wiped = 1;
+        for (i = 9; i < (int) pw_total; i++) {
+            if (pw_buf[i] != 0) { wiped = 0; break; }
+        }
+        check_true("wipe-fail: password zeroed on invalid key", wiped);
+        free(pw_buf);
+        conf_fxt_destroy(&f);
+    }
+
+    /* Case 2: empty name (no name= provided, only password=) */
+    {
+        conf_fxt_t f;
+        conf_fxt_init(&f);
+        pw_buf = malloc(32);
+        snprintf(pw_buf, 32, "password=s3cret");
+        args[0].data = (u_char *) "mieru_user"; args[0].len = 10;
+        args[1].data = (u_char *) pw_buf; args[1].len = strlen(pw_buf);
+        memset(&arr, 0, sizeof(arr));
+        arr.elts = args; arr.nelts = 2; arr.size = sizeof(ngx_str_t);
+        arr.nalloc = 2; arr.pool = f.pool;
+        f.cf.args = &arr;
+        check_true("wipe-fail: empty name returns error",
+                   cmd->set(&f.cf, cmd, f.conf) == NGX_CONF_ERROR);
+        wiped = 1;
+        for (i = 9; i < (int) pw_total; i++) {
+            if (pw_buf[i] != 0) { wiped = 0; break; }
+        }
+        check_true("wipe-fail: password zeroed on empty name", wiped);
+        free(pw_buf);
+        conf_fxt_destroy(&f);
+    }
+
+    /* Case 3: too-long name (65 chars > MIERU_MAX_USERNAME_LEN=64) + password */
+    {
+        conf_fxt_t f;
+        char name_arg[80];
+        conf_fxt_init(&f);
+        memcpy(name_arg, "name=", 5);
+        memset(name_arg + 5, 'a', 65);
+        name_arg[70] = '\0';
+        pw_buf = malloc(32);
+        snprintf(pw_buf, 32, "password=s3cret");
+        args[0].data = (u_char *) "mieru_user"; args[0].len = 10;
+        args[1].data = (u_char *) name_arg; args[1].len = strlen(name_arg);
+        args[2].data = (u_char *) pw_buf; args[2].len = strlen(pw_buf);
+        memset(&arr, 0, sizeof(arr));
+        arr.elts = args; arr.nelts = 3; arr.size = sizeof(ngx_str_t);
+        arr.nalloc = 3; arr.pool = f.pool;
+        f.cf.args = &arr;
+        check_true("wipe-fail: long name returns error",
+                   cmd->set(&f.cf, cmd, f.conf) == NGX_CONF_ERROR);
+        wiped = 1;
+        for (i = 9; i < (int) pw_total; i++) {
+            if (pw_buf[i] != 0) { wiped = 0; break; }
+        }
+        check_true("wipe-fail: password zeroed on long name", wiped);
+        free(pw_buf);
+        conf_fxt_destroy(&f);
+    }
+
+    /* Case 4: duplicate user (first succeeds, second fails) */
+    {
+        conf_fxt_t f;
+        conf_fxt_init(&f);
+        /* First: successfully add alice with password=first */
+        check_true("wipe-fail: first alice ok",
+                   conf_directive(&f, f.conf, "mieru_user", "name=alice",
+                                  "password=first") == NGX_CONF_OK);
+        /* Second: duplicate alice with different password (writable buf) */
+        pw_buf = malloc(32);
+        snprintf(pw_buf, 32, "password=duppw");
+        args[0].data = (u_char *) "mieru_user"; args[0].len = 10;
+        args[1].data = (u_char *) "name=alice"; args[1].len = 10;
+        args[2].data = (u_char *) pw_buf; args[2].len = strlen(pw_buf);
+        memset(&arr, 0, sizeof(arr));
+        arr.elts = args; arr.nelts = 3; arr.size = sizeof(ngx_str_t);
+        arr.nalloc = 3; arr.pool = f.pool;
+        f.cf.args = &arr;
+        check_true("wipe-fail: dup alice returns error",
+                   cmd->set(&f.cf, cmd, f.conf) == NGX_CONF_ERROR);
+        /* "password=duppw" 的口令部分 (offset 9..15) 应已清零 */
+        wiped = 1;
+        for (i = 9; i < (int) strlen("password=duppw"); i++) {
+            if (pw_buf[i] != 0) { wiped = 0; break; }
+        }
+        check_true("wipe-fail: password zeroed on duplicate", wiped);
+        free(pw_buf);
+        conf_fxt_destroy(&f);
+    }
+}
+
 /* reload 循环：反复 init/destroy，LSan 验证无泄漏。 */
 static void test_conf_reload_cycles(void) {
     int i;
@@ -1129,23 +1257,27 @@ static void test_dp_egress_reject(void) {
      * 响应是明文 10 字节帧 05 REP 00 01 00 00 00 00 00 00（REP 非零表示失败）。
      * 加密 mux 帧与这些明文模式碰撞的概率可忽略（1/2^80），故在下游输出中
      * 搜不到任一 socks5 failure reply 模式即可证明未发出 socks5 reply；错误实现
-     * 即便额外发送也会被本断言拒绝。 */
+     * 即便额外发送也会被本断言拒绝。
+     *
+     * 修复轮 2：搜索所有非零 REP 的 SOCKS5 failure frame（05 [非0] 00 01
+     * 00 00 00 00 00 00），而非仅固定的 0x01/0x05 两种模式——实际策略拒绝码
+     * 是 MIERU_SOCKS5_REPLY_NOT_ALLOWED_BY_RULESET==2，命令拒绝是 7。 */
     {
-        /* 两种典型 socks5 failure reply（通用失败 0x01 / 连接拒绝 0x05），
-         * BND.ADDR/PORT 置零（失败响应的常见形态）。 */
-        static const uint8_t socks5_reply_general[10] = {
-            0x05, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-        static const uint8_t socks5_reply_refused[10] = {
-            0x05, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
         size_t total = f.down->send_len;
         size_t i;
         int found_socks5 = 0;
 
         for (i = 0; i + 10 <= total; i++) {
-            if (ngx_memcmp(f.down->send_q + i, socks5_reply_general,
-                           10) == 0 ||
-                ngx_memcmp(f.down->send_q + i, socks5_reply_refused,
-                           10) == 0)
+            if (f.down->send_q[i] == 0x05 &&       /* VER */
+                f.down->send_q[i + 1] != 0x00 &&   /* REP 非零 = failure */
+                f.down->send_q[i + 2] == 0x00 &&   /* RSV */
+                f.down->send_q[i + 3] == 0x01 &&   /* ATYP = IPv4 */
+                f.down->send_q[i + 4] == 0x00 &&   /* BND.ADDR 0.0.0.0 */
+                f.down->send_q[i + 5] == 0x00 &&
+                f.down->send_q[i + 6] == 0x00 &&
+                f.down->send_q[i + 7] == 0x00 &&
+                f.down->send_q[i + 8] == 0x00 &&   /* BND.PORT 0 */
+                f.down->send_q[i + 9] == 0x00)
             {
                 found_socks5 = 1;
                 break;
@@ -1255,13 +1387,23 @@ static void test_dp_connect_fail_multi_addr(void) {
     up0 = ngx_stub_connect_conns[0];
     check_true("multi: first upstream created", up0 != NULL);
 
-    /* 第一条异步失败 */
+    /* 第一条异步失败。先模拟 connect 期间注册的 read/write 事件进入
+     * posted 队列（真实 nginx 的 ngx_event_connect_peer 会设置事件并
+     * 由事件后端跟踪），使后续断言非空——验证 ngx_close_connection
+     * 确实从 posted 队列移除了旧连接的事件（UAF/泄漏防护）。 */
+    ngx_post_event(up0->c.read, &ngx_posted_events);
+    ngx_post_event(up0->c.write, &ngx_posted_events);
+    check_true("multi: old events posted",
+              ngx_stub_posted_has(up0->c.read) &&
+              ngx_stub_posted_has(up0->c.write));
+
     ngx_stub_so_error = ECONNREFUSED;
     dp_complete_connect(&f);
     ngx_stub_so_error = 0;
     check_true("multi: first upstream closed", up0->closed);
     check_int("multi: second connect attempt", ngx_stub_connect_count, 2);
-    /* 旧连接的事件不得残留在 posted 队列（避免 UAF）。 */
+    /* 旧连接的事件不得残留在 posted 队列（避免 UAF）。
+     * ngx_close_connection 从 posted 队列移除本连接的 read/write 事件。 */
     check_true("multi: no posted old read",
               !ngx_stub_posted_has(up0->c.read));
     check_true("multi: no posted old write",
@@ -1317,10 +1459,17 @@ static void test_dp_upstream_stall(void) {
     dp_complete_connect(&f);
     up = ngx_stub_last_upstream();
 
+    ngx_stub_handle_reset();
     up->send_stall = 1;
     dp_feed(&f, goldvec_stream_vector.client_wire + s0, s2 - s0);
     check_int("stall: nothing sent", (long) up->send_len, 0);
     check_int("stall: conn alive", ngx_stub_finalize_count, 0);
+    /* up_flush 在 send 返回 NGX_AGAIN 时调用了 ngx_handle_write_event 注册
+     * upstream 写事件（修复轮 2 Minor 3：断言调用与目标事件）。 */
+    check_true("stall: handle_write_event called",
+              ngx_stub_handle_write_count > 0);
+    check_true("stall: registered upstream write",
+              ngx_stub_last_handle_write == up->c.write);
 
     /* 恢复：写事件冲刷 */
     ngx_stub_conn_unstall_send(up);
@@ -1332,6 +1481,107 @@ static void test_dp_upstream_stall(void) {
     f.down->c.read->ready = 1;
     f.down->c.read->handler(f.down->c.read);
     check_int("stall: eof finalize", ngx_stub_finalize_count, 1);
+    dp_fxt_destroy(&f);
+}
+
+/* 修复轮 2 Major 2：up_flush() 的 NGX_AGAIN 分支传播事件注册失败。
+ * 当 ngx_handle_write_event 失败时，up_flush 返回 NGX_ERROR，
+ * 调用方执行 usess_fail 静默断开会话。 */
+static void test_dp_upstream_write_event_fail(void) {
+    dp_fxt_t f;
+    ngx_resolver_ctx_t *rctx;
+    ngx_stub_conn_t *up;
+    size_t s0 = seg_lens()[0];
+
+    dp_fxt_init(&f, 1);
+    dp_feed(&f, goldvec_stream_vector.client_wire, s0);
+    rctx = ngx_stub_resolve_pending();
+    ngx_stub_resolve_ok(rctx, "127.0.0.1");
+    dp_complete_connect(&f);
+    up = ngx_stub_last_upstream();
+
+    /* Stall upstream send + fail write event registration：
+     * egress_session_data → up_flush → send NGX_AGAIN →
+     * ngx_handle_write_event 失败 → up_flush 返回 NGX_ERROR →
+     * usess_fail → session error close → upstream 连接关闭。 */
+    up->send_stall = 1;
+    ngx_stub_handle_reset();
+    ngx_stub_handle_write_fail = 1;
+
+    dp_feed(&f, goldvec_stream_vector.client_wire + s0, seg_lens()[1]);
+    ngx_stub_drain_posted();
+
+    /* usess_fail 已执行：upstream 连接被 close_usess 关闭。 */
+    check_true("wevt-fail: upstream closed", up->closed);
+    check_int("wevt-fail: conn alive", ngx_stub_finalize_count, 0);
+
+    ngx_stub_handle_write_fail = 0;
+    f.down->recv_eof = 1;
+    f.down->c.read->ready = 1;
+    f.down->c.read->handler(f.down->c.read);
+    check_int("wevt-fail: eof finalize", ngx_stub_finalize_count, 1);
+    dp_fxt_destroy(&f);
+}
+
+/* 修复轮 2 Minor 3：高水位 / 低水位恢复测试。
+ * 构造 mux_pending_output_size >= HIGH_WATER 的 upstream-read 场景，
+ * 验证 handler 在高水位 break、重挂读事件；下游 flush 降至低水位后
+ * egress_pump 重新投递 upstream read event。 */
+static void test_dp_upstream_high_water(void) {
+    dp_fxt_t f;
+    ngx_resolver_ctx_t *rctx;
+    ngx_stub_conn_t *up;
+    size_t s0 = seg_lens()[0];
+    size_t big_len = 4 * 1024 * 1024;  /* 4MB：足够填满 3MB 高水位 */
+    uint8_t *big;
+
+    dp_fxt_init(&f, 1);
+    dp_feed(&f, goldvec_stream_vector.client_wire, s0);
+    rctx = ngx_stub_resolve_pending();
+    ngx_stub_resolve_ok(rctx, "127.0.0.1");
+    dp_complete_connect(&f);
+    up = ngx_stub_last_upstream();
+
+    /* 停滞下游发送，使 wire 缓冲无法排空，积累至高水位。 */
+    f.down->send_stall = 1;
+
+    big = malloc(big_len);
+    check_true("hwm: big alloc", big != NULL);
+    if (big == NULL) {
+        dp_fxt_destroy(&f);
+        return;
+    }
+    memset(big, 'X', big_len);
+    ngx_stub_conn_feed(up, big, big_len);
+    free(big);
+
+    ngx_stub_handle_reset();
+    up->c.read->ready = 1;
+    up->c.read->handler(up->c.read);
+    ngx_stub_drain_posted();
+
+    /* 高水位命中：handler break 并重挂读事件。 */
+    check_true("hwm: handle_read_event called",
+              ngx_stub_handle_read_count > 0);
+    check_true("hwm: registered upstream read",
+              ngx_stub_last_handle_read == up->c.read);
+    check_int("hwm: conn alive", ngx_stub_finalize_count, 0);
+    /* 未消费全部上游数据：高水位中断了读循环。 */
+    check_true("hwm: upstream data remaining", up->recv_len > 0);
+
+    /* 恢复：解除下游停滞，写事件冲刷 wire 缓冲降至低水位，
+     * egress_pump 重新投递 upstream read event。 */
+    ngx_stub_conn_unstall_send(f.down);
+    f.down->c.write->handler(f.down->c.write);
+    /* 不立即 drain：先断言 read event 已被 egress_pump 投递。 */
+    check_true("hwm: upstream read re-posted",
+              ngx_stub_posted_has(up->c.read));
+    ngx_stub_drain_posted();
+
+    f.down->recv_eof = 1;
+    f.down->c.read->ready = 1;
+    f.down->c.read->handler(f.down->c.read);
+    check_int("hwm: eof finalize", ngx_stub_finalize_count, 1);
     dp_fxt_destroy(&f);
 }
 
@@ -1450,7 +1700,55 @@ static void test_dp_domain_ip_literal(void) {
     dp_fxt_destroy(&f);
 }
 
-/* tick：定时器运行 mux_tick 并重武装 */
+/* 修复轮 2 Minor 4：ngx_snprintf 不自动补 NUL 场景下的 name.len / NUL 验证。
+ * 启用 stub 的 no-NUL 模式（模拟真实 nginx ngx_snprintf 不写 NUL），
+ * 验证生产代码用 last-name.data 计算 name.len 并显式写 NUL，
+ * 哨兵字节 0xFD 未被读取/改写。旧代码用 ngx_strlen 会读越界。 */
+static void test_dp_egress_name_formatter(void) {
+    dp_fxt_t f;
+    mieru_socks_request_t req;
+    ngx_stream_mieru_usess_t *usess;
+    size_t expect_len;
+
+    ngx_stub_snprintf_no_nul = 1;
+    dp_fxt_init(&f, 1);
+
+    memset(&req, 0, sizeof(req));
+    req.cmd = MIERU_SOCKS_CMD_CONNECT;
+    req.atyp = MIERU_ADDR_IPV4;
+    memcpy(req.host, "10.20.30.40", 11);
+    req.host_len = 11;
+    req.port = 65535;
+    ngx_stream_mieru_egress_open(dp_conn(&f), 42, &req);
+
+    /* egress_open 创建了 usess 并尝试直连。usess 的 name 由 ngx_snprintf 格式化。 */
+    usess = dp_conn(&f)->usess_head;
+    check_true("fmt: usess created", usess != NULL);
+    if (usess == NULL) {
+        ngx_stub_snprintf_no_nul = 0;
+        dp_fxt_destroy(&f);
+        return;
+    }
+
+    /* name.len = host_len + ":65535" = 11 + 6 = 17（指针算术，非 ngx_strlen） */
+    expect_len = 11 + 6;
+    check_int("fmt: name.len correct", (long) usess->name.len,
+              (long) expect_len);
+    /* 生产代码显式写了 NUL：name.data[name.len] == '\0' */
+    check_true("fmt: NUL terminator written",
+              usess->name.data[usess->name.len] == '\0');
+    /* 哨兵字节（0xFD）在 NUL 之后未被改写：证明无缓冲越界写。 */
+    check_true("fmt: sentinel intact after NUL",
+              (unsigned char) usess->name.data[usess->name.len + 1] == 0xFD);
+
+    ngx_stub_snprintf_no_nul = 0;
+    f.down->recv_eof = 1;
+    f.down->c.read->ready = 1;
+    f.down->c.read->handler(f.down->c.read);
+    dp_fxt_destroy(&f);
+}
+
+/* tick：定时器运行 mux_tick 并重武器 */
 static void test_dp_tick(void) {
     dp_fxt_t f;
     ngx_stream_mieru_conn_t *conn;
@@ -1485,6 +1783,7 @@ int main(void) {
     test_conf_egress();
     test_conf_disabled_wipes_password();
     test_conf_password_plaintext_wiped();
+    test_conf_password_wiped_on_failure();
     test_conf_reload_cycles();
     test_init_process();
     test_takeover_declined_when_off();
@@ -1501,9 +1800,12 @@ int main(void) {
     test_dp_connect_fail_multi_addr();
     test_dp_blackhole();
     test_dp_upstream_stall();
+    test_dp_upstream_write_event_fail();
+    test_dp_upstream_high_water();
     test_dp_downstream_stall();
     test_dp_static_ip_targets();
     test_dp_domain_ip_literal();
+    test_dp_egress_name_formatter();
     test_dp_tick();
 
     if (failures != 0) {

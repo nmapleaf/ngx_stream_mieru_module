@@ -107,6 +107,11 @@ ngx_vslprintf(u_char *buf, u_char *last, const char *fmt, va_list ap)
     return stub_vslprintf(buf, last, fmt, ap);
 }
 
+/* 非零时 ngx_snprintf 不自动补 NUL，并在格式化内容后的剩余缓冲填充
+ * 0xFD 哨兵——模拟真实 nginx ngx_snprintf 不写 NUL 的行为，使基于
+ * ngx_strlen 的旧代码读越界形成可检测失败。 */
+int ngx_stub_snprintf_no_nul;
+
 u_char *
 ngx_snprintf(u_char *buf, size_t max, const char *fmt, ...)
 {
@@ -116,7 +121,13 @@ ngx_snprintf(u_char *buf, size_t max, const char *fmt, ...)
     va_start(ap, fmt);
     end = stub_vslprintf(buf, buf + max, fmt, ap);
     va_end(ap);
-    if (end < buf + max) {
+    if (ngx_stub_snprintf_no_nul) {
+        /* 模拟真实 nginx：不写 NUL。填充剩余缓冲为 0xFD 哨兵，
+         * 使 ngx_strlen 旧代码读出格式化区域后不立即遇到 NUL。 */
+        if (end < buf + max) {
+            memset(end, 0xFD, (size_t) (buf + max - end));
+        }
+    } else if (end < buf + max) {
         *end = '\0';
     }
     return end;
@@ -459,6 +470,8 @@ void *ngx_stub_last_handle_read;
 void *ngx_stub_last_handle_write;
 /* 非零时 ngx_handle_read_event 返回 NGX_ERROR，模拟事件注册失败。 */
 int ngx_stub_handle_read_fail;
+/* 非零时 ngx_handle_write_event 返回 NGX_ERROR，模拟事件注册失败。 */
+int ngx_stub_handle_write_fail;
 
 ngx_int_t
 ngx_handle_read_event(ngx_event_t *rev, ngx_uint_t flags)
@@ -478,6 +491,9 @@ ngx_handle_write_event(ngx_event_t *wev, ngx_uint_t flags)
     (void) flags;
     ngx_stub_handle_write_count++;
     ngx_stub_last_handle_write = wev;
+    if (ngx_stub_handle_write_fail) {
+        return NGX_ERROR;
+    }
     return NGX_OK;
 }
 
@@ -489,6 +505,7 @@ ngx_stub_handle_reset(void)
     ngx_stub_last_handle_read = NULL;
     ngx_stub_last_handle_write = NULL;
     ngx_stub_handle_read_fail = 0;
+    ngx_stub_handle_write_fail = 0;
 }
 
 void

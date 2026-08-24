@@ -74,10 +74,14 @@ extern int ngx_stub_handle_write_count;
 extern void *ngx_stub_last_handle_read;
 extern void *ngx_stub_last_handle_write;
 extern int ngx_stub_handle_read_fail;
+extern int ngx_stub_handle_write_fail;
 void ngx_stub_handle_reset(void);
 
 /* posted 队列查询：指定事件是否仍在队列中。 */
 int ngx_stub_posted_has(ngx_event_t *ev);
+
+/* ngx_snprintf 不自动补 NUL 模式：模拟真实 nginx 行为。 */
+extern int ngx_stub_snprintf_no_nul;
 
 /* 日志记录（断言配置错误消息用） */
 extern char ngx_stub_last_log[1024];

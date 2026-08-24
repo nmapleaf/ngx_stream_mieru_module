@@ -162,7 +162,11 @@ ngx_stream_mieru_create_srv_conf(ngx_conf_t *cf)
 /* mieru_user name=<user> password=<pass>（可多次；k=v 次序任意）。
  * 口令在指令回调中立即哈希为 SHA256(password||0x00||name)，只把哈希存进
  * 配置结构，并立即清除原参数 password 字节与本地哈希缓冲，避免明文常驻
- * cf->pool 整个配置周期（满足“哈希后避免明文常驻”）。 */
+ * cf->pool 整个配置周期（满足“哈希后避免明文常驻”）。
+ *
+ * 统一清理出口：所有返回 NGX_CONF_ERROR 的路径都经 goto fail 清除已解析
+ * 的 password= 参数中的口令字节（cf->pool 内存），确保即便校验失败、
+ * 重复用户等场景下明文也不残留到 pool 销毁。 */
 static char *
 ngx_stream_mieru_user(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
@@ -193,32 +197,32 @@ ngx_stream_mieru_user(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                                "invalid parameter \"%V\" in mieru_user",
                                &value[i]);
-            return NGX_CONF_ERROR;
+            goto fail;
         }
     }
 
     if (name.len == 0) {
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                            "mieru_user requires non-empty name=");
-        return NGX_CONF_ERROR;
+        goto fail;
     }
     if (password.len == 0) {
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                            "mieru_user requires non-empty password=");
-        return NGX_CONF_ERROR;
+        goto fail;
     }
     if (name.len > MIERU_MAX_USERNAME_LEN) {
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                            "mieru_user name exceeds %d bytes",
                            MIERU_MAX_USERNAME_LEN);
-        return NGX_CONF_ERROR;
+        goto fail;
     }
 
     if (mscf->users == NULL) {
         mscf->users = ngx_array_create(cf->pool, 2,
                                        sizeof(ngx_stream_mieru_user_pair_t));
         if (mscf->users == NULL) {
-            return NGX_CONF_ERROR;
+            goto fail;
         }
     }
 
@@ -229,7 +233,7 @@ ngx_stream_mieru_user(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         {
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                                "duplicate mieru_user \"%V\"", &name);
-            return NGX_CONF_ERROR;
+            goto fail;
         }
     }
 
@@ -241,17 +245,18 @@ ngx_stream_mieru_user(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     /* 哈希完成后立即清除原参数中的明文口令字节（cf->pool 内存
      * "password=..." 的口令部分），避免明文常驻整个配置周期。 */
     ngx_explicit_memzero(password.data, password.len);
+    /* 标记已清零，fail 出口不会重复操作（重复清零虽无害，但显式标记
+     * 使意图更清晰）。 */
+    password.len = 0;
 
     pair = ngx_array_push(mscf->users);
     if (pair == NULL) {
-        ngx_explicit_memzero(hashed, sizeof(hashed));
-        return NGX_CONF_ERROR;
+        goto fail;
     }
     pair->name.data = ngx_pnalloc(cf->pool, name.len + 1);
     pair->password.data = ngx_pnalloc(cf->pool, MIERU_SHA256_LEN);
     if (pair->name.data == NULL || pair->password.data == NULL) {
-        ngx_explicit_memzero(hashed, sizeof(hashed));
-        return NGX_CONF_ERROR;
+        goto fail;
     }
     pair->name.len = name.len;
     ngx_memcpy(pair->name.data, name.data, name.len);
@@ -261,6 +266,17 @@ ngx_stream_mieru_user(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_memcpy(pair->password.data, hashed, MIERU_SHA256_LEN);
     ngx_explicit_memzero(hashed, sizeof(hashed));
     return NGX_CONF_OK;
+
+fail:
+    /* 统一清理出口：清除已解析的口令明文字节（cf->pool 内存中的 password=
+     * 参数口令部分）。password.len == 0 表示尚未解析到 password= 或已
+     * 在哈希后清零，此条件守护避免无意义操作。本地哈希缓冲无论是否
+     * 已计算都清零（未计算时清的是未初始化栈，无害）。 */
+    if (password.data != NULL && password.len > 0) {
+        ngx_explicit_memzero(password.data, password.len);
+    }
+    ngx_explicit_memzero(hashed, sizeof(hashed));
+    return NGX_CONF_ERROR;
 }
 
 /* mieru_egress_deny cidr|domain <value>（多条；按配置顺序首命中生效）。 */

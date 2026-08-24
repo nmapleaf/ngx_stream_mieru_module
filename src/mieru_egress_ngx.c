@@ -73,15 +73,32 @@ ngx_stream_mieru_close_usess(ngx_stream_mieru_usess_t *usess)
     free(usess);
 }
 
-/* error close：静默断开（无新增 wire 字节）。on_close_session 回调会
- * 重入执行 ngx_stream_mieru_close_usess 释放 usess —— 调用本函数后
- * 调用方不得再触碰 usess。 */
+/* error close：静默断开（无新增 wire 字节）。
+ *
+ * 拨号失败（REJECT/连接失败）时 session_upstream_result(sid,1) 首次
+ * 调用，session_fail 置状态 CLOSED 并经 notify_session → on_close_session
+ * 重入执行 close_usess 释放 usess——调用方不得再触碰 usess。
+ *
+ * 连接已建立后的上游故障（send/write event 失败等）时
+ * session_upstream_result 返回 DROPPED（upstream_result_received 已
+ * 置位），on_close_session 不会被触发。此时 usess 仍有效，需直接
+ * close_usess 关闭上游连接并释放。mux 会话保留 ESTABLISHED 状态
+ * 直到 teardown 回收（后续 on_session_data/on_close_session 查
+ * find_usess 返回 NULL 即安全返回）。 */
 static void
 ngx_stream_mieru_usess_fail(ngx_stream_mieru_usess_t *usess)
 {
     ngx_stream_mieru_conn_t *conn = usess->conn;
+    int rc;
 
-    (void) mieru_mux_session_upstream_result(conn->mux, usess->sid, 1);
+    rc = mieru_mux_session_upstream_result(conn->mux, usess->sid, 1);
+    if (rc == MIERU_MUX_OK) {
+        /* 拨号期失败：on_close_session 已重入释放 usess。 */
+        return;
+    }
+    /* 连接已建立后故障或 mux 自身失败：on_close_session 未触发，
+     * usess 仍有效。直接关闭释放。 */
+    ngx_stream_mieru_close_usess(usess);
 }
 
 void
@@ -160,7 +177,12 @@ ngx_stream_mieru_up_flush(ngx_stream_mieru_usess_t *usess)
             continue;
         }
         if (n == NGX_AGAIN) {
-            (void) ngx_handle_write_event(pc->write, 0);
+            /* 事件注册失败传播：若 ngx_handle_write_event 失败，upstream
+             * 有待发 backlog 却没有后续 write event 驱动，连接永久停滞。
+             * 返回 NGX_ERROR 使所有调用方执行 usess_fail 静默断开。 */
+            if (ngx_handle_write_event(pc->write, 0) != NGX_OK) {
+                return NGX_ERROR;
+            }
             return NGX_OK;
         }
         return NGX_ERROR;
