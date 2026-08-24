@@ -127,6 +127,7 @@ RELAY_COUNTS=""
 CLIENT_PIDS=""
 CLIENT_PGIDS=""               # spawn 时刻确立的进程组身份（Major 3①/4）
 declare -A CLIENT_IDENTITY   # pid -> "<starttime> <exe>" 身份三元组（Major 3）
+declare -A WORKER_ST       # nginx worker pid -> starttime（活体记录，防 PID 复用假存活，Major 4）
 MIERU_BIN_PHYS=""            # readlink -f 后的客户端二进制（版本校验后设置）
 NGINX_BIN_PHYS=""
 NGINX_MASTER_PID=""
@@ -451,22 +452,30 @@ cleanup() {
     for p in $CLIENT_PIDS; do
         kill_verified "$p" 2 || true
     done
-    # 进程组兜底（Major 4）：组内仍有成员时，至少一名成员 exe 校验为本轮
-    # 客户端二进制才做组级 SIGKILL——组号复用不误伤外部进程。
+    # 进程组兜底（Major 2，修复轮 4）：不用裸数值 PGID 发信号——组号
+    # 复用会误杀新组。有界循环枚举组成员，逐个补记三元组后以 pidfd
+    # 清理（借助 kill_verified / pidfd_sig.py），身份不符跳过。
     for pgid in $CLIENT_PGIDS; do
         members=$(pgrep -g "$pgid" 2>/dev/null || true)
         [ -z "$members" ] && continue
-        ok_member=0
         for m in $members; do
             exe=$(readlink "/proc/$m/exe" 2>/dev/null) || continue
             case "$exe" in
-                "$MIERU_BIN"|"$MIERU_BIN_PHYS"|"$MIERU_BIN (deleted)"|"$MIERU_BIN_PHYS (deleted)") ok_member=1 ;;
+                "$MIERU_BIN"|"$MIERU_BIN_PHYS"|"$MIERU_BIN (deleted)"|"$MIERU_BIN_PHYS (deleted)") ;;
+                *) continue ;;
             esac
+            # 身份未记录的组内成员补记三元组后逐个 pidfd 清理
+            if [ -z "${CLIENT_IDENTITY[$m]:-}" ]; then
+                st=$(proc_starttime "$m") || continue
+                CLIENT_IDENTITY[$m]="$st $exe"
+                case " $CLIENT_PIDS " in
+                    *" $m "*) ;;
+                    *) CLIENT_PIDS="$CLIENT_PIDS $m" ;;
+                esac
+                log "cleanup：组 $pgid 成员 $m 补记身份后 pidfd 清理"
+            fi
+            kill_verified "$m" 5 || log "cleanup：组 $pgid 成员 $m 5s 内未退出"
         done
-        if [ "$ok_member" -eq 1 ]; then
-            log "cleanup：进程组 $pgid 仍有残留成员（$(echo $members | tr '\n' ' ')），组级 SIGKILL 兜底"
-            kill -KILL -- "-$pgid" 2>/dev/null
-        fi
     done
     if [ -n "$RELAY_PID" ]; then
         kill "$RELAY_PID" 2>/dev/null
@@ -585,22 +594,65 @@ log "被测模块 sha256=$MODULE_SHA256"
 [ -x "$NGINX_BIN" ] || die "nginx 缺失：$NGINX_BIN（先 make module 生成安装树）"
 NGINX_BIN_PHYS=$(readlink -f "$NGINX_BIN")
 
-# pid_is_nginx（Major 5/3）：存活性核对防 PID 复用——/proc exe 必须解析为
-# 本轮 nginx 二进制（master 与 worker 同一二进制）。
+# pid_is_nginx（Major 4/5/3）：存活性核对防 PID 复用——/proc exe 必须解析为
+# 本轮 nginx 二进制（master 与 worker 同一二进制）；若该 worker 的
+# starttime 已记录（首次见到时钉住），复核未变，PID 复用后 starttime
+# 不同即判不存活（Major 4，修复轮 4）。
 pid_is_nginx() { # <pid>
-    local exe
+    local exe st
     exe=$(readlink "/proc/$1/exe" 2>/dev/null) || return 1
-    [ "$exe" = "$NGINX_BIN_PHYS" ] || [ "$exe" = "$NGINX_BIN_PHYS (deleted)" ]
+    { [ "$exe" = "$NGINX_BIN_PHYS" ] || [ "$exe" = "$NGINX_BIN_PHYS (deleted)" ]; } || return 1
+    st=${WORKER_ST[$1]:-}
+    if [ -n "$st" ]; then
+        [ "$(proc_starttime "$1")" = "$st" ] || return 1
+    fi
+    return 0
+}
+
+# record_worker_st（Major 4）：首次见到存活的 nginx worker 时钉住其
+# /proc starttime，后续 pid_is_nginx 复核未变即排除 PID 复用假存活。
+record_worker_st() { # <pid>
+    local st
+    [ -n "${WORKER_ST[$1]:-}" ] && return 0
+    pid_is_nginx "$1" || return 1
+    st=$(proc_starttime "$1") || return 1
+    WORKER_ST[$1]=$st
 }
 
 # log_workers（Major 5）：error_log 中 [from_line, to_line] 区间内诞生的
 # worker PID 清单（"start worker process <pid>" 为 worker 诞生的权威记录，
-# 短命 worker 也不会漏）；按 reload 日志边界分代。
+# 短命 worker 也不会漏）；按 reload 日志边界分代。注意：sort -u 按 PID
+# 去重会丢失 PID 复用实例——退出码逐实例核验请用 worker_audit.py。
 log_workers() { # <from_line> <to_line|空=EOF>
-    local range="${1},\$p"
+    local range="${1},$p"
     [ -n "${2:-}" ] && range="$1,$2p"
     sed -n "$range" "$RUN_DIR/nginx-error.log" 2>/dev/null \
         | grep -oE 'start worker process [0-9]+' | awk '{print $NF}' | sort -u
+}
+
+# log_inode_size（Major 4）：返回 "<inode> <bytes>"，用于日志边界绑定——
+# 边界后若 inode 变化（轮转）或字节偏移缩小（截断）直接判 FAIL。
+log_inode_size() {
+    stat -c "%i %s" "$RUN_DIR/nginx-error.log" 2>/dev/null
+}
+
+# check_log_integrity（Major 4）：验证日志自边界后未轮转/截断。
+# <name> <boundary_inode> <boundary_bytes>
+check_log_integrity() { # <name> <inode> <bytes>
+    local cur inode bytes
+    cur=$(log_inode_size)
+    inode=${cur%% *}
+    bytes=${cur##* }
+    if [ "$inode" != "$2" ]; then
+        bad "$1：error_log inode 变化（边界=$2 当前=$inode），日志轮转——权威清单失效"
+        return 1
+    fi
+    if [ "${bytes:-0}" -lt "$3" ]; then
+        bad "$1：error_log 字节偏移缩小（边界=$3 当前=$bytes），日志截断——权威清单失效"
+        return 1
+    fi
+    ok "$1：error_log 完整（inode=$inode bytes=$bytes >= 边界 $3）"
+    return 0
 }
 
 # ---- 端口预检：不做全局清场，只报占用者并退出（Important 4） ----
@@ -812,18 +864,25 @@ fi
 # 最终逐一核对所有出现过且应退出的 worker 的 "exited with code 0"。
 
 RELOAD_BOUNDARY=$(wc -l < "$RUN_DIR/nginx-error.log")
+# 日志边界绑定 inode + 字节偏移（Major 4）：边界后若 inode 变化（轮转）
+# 或字节偏移缩小（截断）直接判 FAIL——权威清单失效。
+RELOAD_LOG_META=$(log_inode_size)
+RELOAD_BOUNDARY_INODE=${RELOAD_LOG_META%% *}
+RELOAD_BOUNDARY_BYTES=${RELOAD_LOG_META##* }
 OLD_WORKERS=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
 OLD_WORKERS=${OLD_WORKERS% }
 if [ -z "$OLD_WORKERS" ]; then
     bad "reload 前未找到 worker（master=$NGINX_MASTER_PID 无子进程）"
 else
-    log "reload 前记录 worker：$OLD_WORKERS（日志边界行 $RELOAD_BOUNDARY）"
+    # 钉住旧 worker 的 starttime（Major 4）：后续 pid_is_nginx 复核防 PID 复用假存活。
+    for w in $OLD_WORKERS; do record_worker_st "$w" || true; done
+    log "reload 前记录 worker：$OLD_WORKERS（日志边界行 $RELOAD_BOUNDARY inode=$RELOAD_BOUNDARY_INODE bytes=$RELOAD_BOUNDARY_BYTES）"
 fi
 
 render_nginx_conf "$PASS2"
 nginx_ctl -s reload >> "$LOG_DIR/nginx-reload.log" 2>&1 || bad "nginx -s reload 发送失败"
 
-# 信号后持续收集并集 + 等旧代退出（exe 核对防 PID 复用假存活）。
+# 信号后持续收集并集 + 等旧代退出（exe + starttime 核对防 PID 复用假存活）。
 SEEN_WORKERS=" $OLD_WORKERS "
 old_gone=0
 for i in $(seq 1 50); do
@@ -832,6 +891,7 @@ for i in $(seq 1 50); do
             *" $w "*) ;;
             *) SEEN_WORKERS="$SEEN_WORKERS$w " ;;
         esac
+        record_worker_st "$w" || true  # 新见到的 worker 也钉住 starttime
     done
     gone=1
     for w in $OLD_WORKERS; do
@@ -846,49 +906,51 @@ for w in $(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null); do
         *" $w "*) ;;
         *) SEEN_WORKERS="$SEEN_WORKERS$w " ;;
     esac
+    record_worker_st "$w" || true
 done
 CUR_WORKERS=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
-
-# 权威退出清单 = 日志旧代（边界前诞生的全部 worker）∪ pgrep 并集，
-# 去掉 reload 后仍存活的当前代。
-EXPECT_EXITED=$( {
-    log_workers 1 "$RELOAD_BOUNDARY"
-    for w in $SEEN_WORKERS; do [ -n "$w" ] && echo "$w"; done
-} | sort -u )
-RELOAD_EXPECT=""
-for w in $EXPECT_EXITED; do
-    case " $CUR_WORKERS " in
-        *" $w "*) ;;
-        *) RELOAD_EXPECT="$RELOAD_EXPECT $w" ;;
-    esac
-done
-log "reload 应退出 worker 权威清单：${RELOAD_EXPECT:-无}（当前代：${CUR_WORKERS:-无}）"
 
 if [ "$old_gone" -eq 1 ]; then
     ok "reload：旧 worker（$OLD_WORKERS）全部退出"
 else
     bad "reload：旧 worker（$OLD_WORKERS）10s 内未全部退出"
 fi
-# 按权威清单再补等有界时间，然后逐一核对退出码。
+# 按权威清单再补等有界时间，确保旧代全退出后再审计日志。
 for i in $(seq 1 25); do
     alldead=1
-    for w in $RELOAD_EXPECT; do
+    for w in $OLD_WORKERS; do
         if pid_is_nginx "$w"; then alldead=0; break; fi
     done
     [ "$alldead" -eq 1 ] && break
     sleep 0.2
 done
-for w in $RELOAD_EXPECT; do
-    if pid_is_nginx "$w"; then
-        bad "reload：worker $w（权威清单）补等 5s 后仍存活"
-    elif grep -q "worker process $w exited with code 0" "$RUN_DIR/nginx-error.log"; then
-        ok "reload：worker $w exited with code 0（权威清单）"
-    else
-        grep "worker process $w exited" "$RUN_DIR/nginx-error.log" | tail -1 \
-            | sed 's/^/[e2e]   日志实况: /'
-        bad "reload：worker $w 未见 \"exited with code 0\"（权威清单）"
-    fi
+
+# 日志完整性（Major 4）：边界后未轮转/截断，否则权威清单失效。
+check_log_integrity "reload日志完整性" "$RELOAD_BOUNDARY_INODE" "$RELOAD_BOUNDARY_BYTES" || true
+
+# 退出码逐实例核验（Major 4，修复轮 4）：按"诞生日志行号+PID"保留实例，
+# 关联各自退出记录——sort -u 按 PID 去重会丢失 PID 复用实例（worker A
+# 退出后 PID 被新 worker B 复用，grep 只命中 A 的 code 0，B 的坏码被隐藏）。
+# 旧代 worker（pgrep 发现的）作为 --alive 断言"已不存活"（starttime 复核
+# 防 PID 复用假存活），并 --must-include 确保日志有对应诞生记录。
+reload_alive_args=""
+reload_include_args=""
+for w in $OLD_WORKERS; do
+    st=${WORKER_ST[$w]:-}
+    [ -n "$st" ] && reload_alive_args="$reload_alive_args --alive $w:$st"
+    reload_include_args="$reload_include_args --must-include $w"
 done
+log "reload 旧代 worker 审计（born-in 1:$RELOAD_BOUNDARY，逐实例退出码）"
+reload_audit=$(python3 "$SCRIPT_DIR/worker_audit.py" --log "$RUN_DIR/nginx-error.log"     --born-in "1:$RELOAD_BOUNDARY" --require-exit     $reload_alive_args $reload_include_args 2>&1) || true
+printf '%s\n' "$reload_audit" | sed 's/^/[e2e]   worker_audit: /'
+reload_audit_summary=$(printf '%s' "$reload_audit" | grep -oE 'summary PASS=[0-9]+ FAIL=[0-9]+')
+reload_fail=$(printf '%s' "$reload_audit_summary" | grep -oE 'FAIL=[0-9]+' | cut -d= -f2)
+if [ "${reload_fail:-1}" -eq 0 ]; then
+    ok "reload：旧代 worker 逐实例退出码核验通过（$reload_audit_summary）"
+else
+    bad "reload：旧代 worker 逐实例退出码核验失败（$reload_audit_summary）"
+fi
+
 if ss -tlnH "sport = :$PORT_MIERU" | grep -q . && pid_is_nginx "$NGINX_MASTER_PID"; then
     ok "reload 后 master 存活且监听正常"
 else
@@ -971,8 +1033,13 @@ fi
 # notice 级，error/signal grep 捕获不到。
 
 QUIT_WORKERS=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
-GEN_AFTER_RELOAD=$(log_workers $((RELOAD_BOUNDARY + 1)) "")
-QUIT_ALL=$( { for w in $QUIT_WORKERS $GEN_AFTER_RELOAD; do echo "$w"; done } | sort -u | tr '\n' ' ')
+# 钉住退出前存活 worker 的 starttime（Major 4）：后续 pid_is_nginx 复核防
+# PID 复用假存活。
+for w in $QUIT_WORKERS; do record_worker_st "$w" || true; done
+# SIGQUIT 前读一次新代清单（快照）；master 退出、日志落稳后会再次解析至
+# 最终 EOF 与清单取并集（Major 4：快照后短命 worker 漏核）。
+GEN_AFTER_RELOAD_SNAP=$(log_workers $((RELOAD_BOUNDARY + 1)) "")
+QUIT_ALL=$( { for w in $QUIT_WORKERS $GEN_AFTER_RELOAD_SNAP; do echo "$w"; done } | sort -u | tr '\n' ' ')
 QUIT_ALL=${QUIT_ALL% }
 if [ -z "$QUIT_ALL" ]; then
     bad "未能记录 worker PID（master=$NGINX_MASTER_PID 无子进程且日志无新代 worker）"
@@ -989,7 +1056,7 @@ else
 fi
 
 # 信号后持续收集并集（垂死 master 不应再 fork worker，但并集收集成本极低，
-# 宁多勿漏）+ 等 master/worker 退出（exe 核对防 PID 复用假存活）。
+# 宁多勿漏）+ 等 master/worker 退出（exe + starttime 核对防 PID 复用假存活）。
 master_gone=0
 workers_gone=1
 for i in $(seq 1 50); do
@@ -998,6 +1065,7 @@ for i in $(seq 1 50); do
             *" $w "*) ;;
             *) QUIT_ALL="$QUIT_ALL $w" ;;
         esac
+        record_worker_st "$w" || true
     done
     pid_is_nginx "$NGINX_MASTER_PID" || master_gone=1
     workers_gone=1
@@ -1007,6 +1075,18 @@ for i in $(seq 1 50); do
     [ "$master_gone" -eq 1 ] && [ "$workers_gone" -eq 1 ] && break
     sleep 0.2
 done
+
+# master 退出、日志落稳后再次解析至最终 EOF 与清单取并集（Major 4）：
+# SIGQUIT 前的快照可能漏掉快照后诞生的短命 worker。补等日志落盘后重读。
+sleep 0.5
+GEN_AFTER_RELOAD_FINAL=$(log_workers $((RELOAD_BOUNDARY + 1)) "")
+for w in $GEN_AFTER_RELOAD_FINAL; do
+    case " $QUIT_ALL " in
+        *" $w "*) ;;
+        *) QUIT_ALL="$QUIT_ALL $w" ;;
+    esac
+done
+
 if [ "$master_gone" -eq 1 ]; then
     ok "nginx master 已退出"
 else
@@ -1024,15 +1104,34 @@ if grep -q "SIGQUIT" "$RUN_DIR/nginx-error.log"; then
 else
     bad "error_log 未见 SIGQUIT 记录"
 fi
+
+# 日志完整性（Major 4）：边界后未轮转/截断。
+check_log_integrity "quit日志完整性" "$RELOAD_BOUNDARY_INODE" "$RELOAD_BOUNDARY_BYTES" || true
+
+# 退出码逐实例核验（Major 4，修复轮 4）：按"诞生日志行号+PID"保留实例，
+# 关联各自退出记录——sort -u 按 PID 去重丢失 PID 复用实例。审计新代
+# [boundary+1, EOF] 全部诞生实例，每例须 exit code 0；QUIT_ALL 中的 pgrep
+# 发现 worker 作为 --must-include 确保日志有对应诞生记录；已钉住 starttime
+# 的 worker 作为 --alive 断言"已不存活"。
+quit_alive_args=""
+quit_include_args=""
 for w in $QUIT_ALL; do
-    if grep -q "worker process $w exited with code 0" "$RUN_DIR/nginx-error.log"; then
-        ok "worker $w exited with code 0（日志核对，权威清单）"
-    else
-        grep "worker process $w exited" "$RUN_DIR/nginx-error.log" | tail -1 \
-            | sed 's/^/[e2e]   日志实况: /'
-        bad "error_log 未见 worker $w \"exited with code 0\"（权威清单）"
-    fi
+    st=${WORKER_ST[$w]:-}
+    [ -n "$st" ] && quit_alive_args="$quit_alive_args --alive $w:$st"
+    quit_include_args="$quit_include_args --must-include $w"
 done
+log "quit 新代 worker 审计（born-in $((RELOAD_BOUNDARY + 1)):EOF，逐实例退出码）"
+quit_audit=$(python3 "$SCRIPT_DIR/worker_audit.py" --log "$RUN_DIR/nginx-error.log" \
+    --born-in "$((RELOAD_BOUNDARY + 1)):" --require-exit \
+    $quit_alive_args $quit_include_args 2>&1) || true
+printf '%s\n' "$quit_audit" | sed 's/^/[e2e]   worker_audit: /'
+quit_audit_summary=$(printf '%s' "$quit_audit" | grep -oE 'summary PASS=[0-9]+ FAIL=[0-9]+')
+quit_fail=$(printf '%s' "$quit_audit_summary" | grep -oE 'FAIL=[0-9]+' | cut -d= -f2)
+if [ "${quit_fail:-1}" -eq 0 ]; then
+    ok "quit：worker 逐实例退出码核验通过（$quit_audit_summary）"
+else
+    bad "quit：worker 逐实例退出码核验失败（$quit_audit_summary）"
+fi
 
 # 客户端进程残留检查：只核对本轮记录且身份已验证的 PID（Important 4 /
 # Major 3）；僵尸不算存活。

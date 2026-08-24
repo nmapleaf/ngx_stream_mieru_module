@@ -174,3 +174,48 @@ RUN3: PASS=51 FAIL=0 rc=0   错误密码 c2s=223 s2c_recv=0；旧密码 c2s=241 
 
 - 断言总数保持 51（项内口径升级：s2c_recv 断言、权威清单核对），每轮 relay 事件与 stop 状态入日志；cleanup 中 RPC owner 已退出时跳过 RPC stop 的日志按预期出现。
 - 退出后五个端口全部释放、无本轮残留进程；`bash -n` / `py_compile` 通过。
+
+---
+
+# 修复轮 4：原子发信号 / 有界期限 / 实例级 worker 审计 / 红面用例（Major 1-4 / Minor 1-2）
+
+## 修复清单
+
+- **Major 1（pidfd 持有 ≠ 原子发信号）**：`pidfd_sig.py` 持有 pidfd 后仍用 `os.kill(pid, signum)` 经数值 PID 发信号——持有 pidfd 只阻止 struct pid 释放（PID 不可被新进程复用），但 `os.kill` 走的是 PID 查找路径，不是 fd 路径，"原子发信号"不成立。改为经 `pidfd_send_signal(fd, signum, NULL, 0)`（x86_64 syscall 424，Python 3.11 无 `os.pidfd_send_signal` 包装时 ctypes 直发；有包装优先用之）。ESRCH→rc=4（gone），其他错误→rc=2；**禁止回退数值 PID os.kill**。新增 `--trace` 向 stderr 输出信号方法（测试断言 pidfd 路径被调用）、`--pre-signal-sleep` 在核对后发信号前睡眠（测试核对后目标退出的 ESRCH 路径）。
+- **Major 2（cleanup 组级裸 PGID 信号）**：`run_e2e.sh` cleanup 的进程组兜底只检查某成员 exe 后 `kill -KILL -- "-$pgid"`——绕过三元组核验，组号复用误杀新组。改为有界循环枚举组成员，逐个补记三元组后以 `kill_verified`（pidfd_sig.py）清理，身份不符跳过；**不再使用裸数值 PGID 发信号**。
+- **Major 3（自检红路径无外层期限）**：`selfcheck.sh` 的 raw_probe 调用、relay `wait`、cleanup `wait` 均无外层期限——旧版 dribble 行为或 relay 屏障回归死锁会永久阻塞自检而非 FAIL。改为：raw_probe 调用包裹 `timeout`（rc=124 判 FAIL）；relay 停止等待改用 `relay_bounded_wait`（有界 `pid_alive` 轮询 + 超时 SIGKILL + 记 FAIL）；cleanup `wait` 同样有界（`bounded_wait`）。
+- **Major 4（worker 核对不全）**：`run_e2e.sh` 的 GEN_AFTER_RELOAD 只在 SIGQUIT 前读一次（快照后短命 worker 漏核）；`sort -u` 按 PID 去重丢失 PID 复用实例；`pid_is_nginx` 只比 exe；行号边界未检测日志截断/轮转。四重修复：
+  - **①master 退出后再次解析至最终 EOF**：quit 段在 master 退出、日志落稳后重新 `log_workers $((RELOAD_BOUNDARY+1)) ""` 读至 EOF，与 SIGQUIT 前快照取并集——快照后诞生的短命 worker 不再漏核。
+  - **②按"诞生日志行号+PID"保留实例**：新增 `tests/e2e/worker_audit.py`——按 `(birth_line, pid)` 逐实例关联其退出记录（birth_line 之后的第一个匹配 `exited with code N`），`sort -u` 按 PID 去重合并 PID 复用实例的缺陷被消除（实例 A 退出 code 0、PID 复用实例 B 退出 code 1，旧 grep 只命中 A 的 code 0 假绿；审计逐实例判定 B 为 exited-1 FAIL）。退出记录从 birth_line 解析至 EOF（旧代 worker 的 exit 行在 reload 边界之后）。
+  - **③活体额外记 starttime**：新增 `record_worker_st` + `WORKER_ST` 关联数组——首次见到存活 worker 时钉住 `/proc/stat` starttime，`pid_is_nginx` 复核 exe + starttime（PID 复用后 starttime 不同即判不存活）；reload/quit 段每次 pgrep 发现 worker 时调用 `record_worker_st`。
+  - **④边界绑定 inode/字节偏移**：新增 `log_inode_size` + `check_log_integrity`——reload 边界时记录 inode + 字节偏移，后续核对 inode 不变且字节偏移不缩小；轮转（inode 变化）或截断（偏移缩小）直接判 FAIL（权威清单失效）。
+- **Minor 1（红面用例）**：
+  - **部分发送后失败**：新增 selfcheck 第 7 节——直接驱动 `tcp_relay.pipe()`，造一个先返回 3 字节再抛 `BrokenPipeError` 的假 socket，断言 `forwarded=3`（部分发送计入）、`recv=10`（全计）、事件=reset。**红面证据**：同样的假 socket 在旧 sendall 计数口径下 `forwarded=0`（`sendall` 抛错前计数从未执行，10 字节全部漏计）——旧代码假绿、新代码正确区分 recv/forwarded。
+  - **pidfd 路径验证**：信号发送测试加 `--trace`，断言 trace 输出含 `pidfd_send_signal`（实测 `method=syscall(434)+pidfd_send_signal:syscall(424)`），排除回退数值 PID `os.kill`。新增第 6 节：核对通过后、发信号前目标退出（`--pre-signal-sleep 0.8` + 目标 SIGKILL），`pidfd_send_signal` 返回 ESRCH → rc=4（gone）。
+- **Minor 2（pipe 线程注册时序）**：`tcp_relay.py` `handle` 中两个 pipe 线程统一在 `t2.start()` 后才注册——t2 启动失败时 t1 永远不入列，handler 结束后屏障可能错误写 `stop=clean`。改为**每个线程成功 `start()` 后立即单独注册**；启动异常捕获后记录 `setup-error` 事件并关闭对应 socket（t2 失败时 t1 已注册在列，屏障会等 t1 结束）。
+
+生产代码（src/）零改动：三轮被测模块 sha256 与修复轮 1/2/3 完全相同（`1578702e…bf67`），`make test` 全绿。
+
+## 针对性微验证（修复机制本身）
+
+- **pidfd_send_signal 原子性**：`pidfd_sig.py --trace --sig TERM` 输出 `method=syscall(434)+pidfd_send_signal:syscall(424)`——信号经 fd 发送而非数值 PID。核对后目标退出路径：`--pre-signal-sleep 0.8`，目标在核对通过后、发信号前被 SIGKILL，`pidfd_send_signal` 返回 ESRCH → rc=4/gone（pidfd 钉住的原 struct pid 已不存在）。
+- **部分发送红面**：旧 sendall 口径 `c2s=0 c2s_recv=10`（forwarded 漏计）；新 send 循环口径 `c2s=3 c2s_recv=10`（部分发送 3 字节计入 forwarded）。自检断言后者通过，前者会被判 FAIL。
+- **worker_audit 实例隔离**：合成日志 `start 100 / 100 exited code 0 / start 100 / 100 exited code 1`，审计输出实例 1 `exited-0` PASS、实例 2 `exited-1` FAIL（旧 `sort -u` + grep 只命中第一个 code 0 假绿）。
+- **日志完整性**：reload 边界 inode=7751584 bytes=1328，reload 后 inode 不变 bytes=2069（增长，未截断/轮转）→ 通过。
+
+## 重跑验证（连续 3 次，每轮含自检 15 项 + e2e 53 项）
+
+```
+RUN1: 自检 PASS=15 FAIL=0；e2e PASS=53 FAIL=0 rc=0
+      reload 旧代 worker 审计：pid=1963764 birth=7 exit=26 code=0 exited-0（PASS=2 FAIL=0）
+      quit 新代 worker 审计：pid=1964341 birth=21 exit=35 code=0 exited-0（PASS=2 FAIL=0）
+      reload日志完整性：inode=7751584 bytes=2069>=1328 OK；quit日志完整性：bytes=2720>=1328 OK
+      错误密码 c2s=220 s2c_recv=0；旧密码 c2s=256 s2c_recv=0；module sha256=1578702e…bf67
+RUN2: 自检 PASS=15 FAIL=0；e2e PASS=53 FAIL=0 rc=0
+      reload 旧代 birth=7 exit=26 code=0；quit 新代 birth=21 exit=35 code=0；日志完整性均 OK
+RUN3: 自检 PASS=15 FAIL=0；e2e PASS=53 FAIL=0 rc=0
+      reload 旧代 birth=7 exit=26 code=0；quit 新代 birth=21 exit=35 code=0；日志完整性均 OK
+```
+
+- 断言数由 51 增至 53（新增：日志完整性 ×2、worker 逐实例退出码核验 ×2；reload/quit 旧的逐 PID grep 核对被 worker_audit 替代）。自检由 12 项增至 15 项（新增：pidfd_send_signal 方法追踪、核对后目标退出返回 gone、部分发送红面）。
+- 退出后五个端口全部释放、无本轮残留进程；`bash -n` / `py_compile` 通过；`make test` 全绿。

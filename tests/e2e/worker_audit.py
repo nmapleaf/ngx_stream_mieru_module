@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Worker birth/exit instance auditor for e2e (fix round 4, Major 4).
+
+nginx error_log records worker births ("start worker process <pid>") and
+exits ("worker process <pid> exited with code <N>"). A PID can be reused:
+worker A (pid P) born at line L1 exits at L2, then worker B (pid P) born at
+L3 exits at L4. Deduping by PID (sort -u) merges the two instances and a
+grep for "exited with code 0" matches the first, hiding a bad exit code on
+the second instance. This auditor keeps each birth as a DISTINCT instance
+keyed by (birth_line, pid) and correlates it with the NEXT matching exit
+record after its birth line, so every instance is independently verified.
+
+It also cross-checks "still alive" assertions: a (pid, starttime) pair is
+asserted NOT to be currently alive (proc starttime match defeats PID-reuse
+false-alive), and "must-include" pids (pgrep-sighted workers) warn if no
+birth record is found in the audited range.
+
+usage:
+  worker_audit.py --log FILE [--born-in FROM[:TO]] [--require-exit] \\
+                  [--alive PID:STARTTIME ...] [--must-include PID ...]
+
+  --born-in FROM[:TO]   audit births in log line range [FROM, TO];
+                        TO omitted or empty = through EOF
+  --require-exit        every audited birth must have a matching exit with
+                        code 0 (missing exit or non-zero code → FAIL)
+  --alive PID:STARTTIME assert this (pid, starttime) pair is NOT currently
+                        alive per /proc (starttime match defeats PID reuse)
+  --must-include PID    warn (FAIL) if no birth record found for this PID
+                        in the audited range (pgrep-sighted worker missing
+                        from the log)
+
+Prints per-instance lines (one per audited birth):
+  pid=<P> birth=<L> exit=<L|-> code=<N|-> status=<exited-0|exited-N|missing-exit|still-alive|no-birth>
+plus must-include warnings and a summary: PASS=<n> FAIL=<n>
+Exit 0 if no FAIL, else 1.
+"""
+import argparse
+import os
+import re
+import sys
+
+BIRTH_RE = re.compile(r"start worker process (\d+)")
+EXIT_RE = re.compile(r"worker process (\d+) exited with code (\d+)")
+
+
+def proc_starttime(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            stat = f.read()
+    except (OSError, ValueError):
+        return None
+    try:
+        rest = stat[stat.rindex(")") + 2:].split()
+        return rest[19]
+    except (IndexError, ValueError):
+        return None
+
+
+def parse_log(log_path, from_line, to_line):
+    """Return (births, exits) where births=[(line, pid)...] and
+    exits=[(line, pid, code)...]. births are restricted to [from_line,
+    to_line]; exits are parsed from from_line through EOF so that a birth
+    near the end of the range can still find its exit record written
+    later (e.g. an old-gen worker whose 'exited' line lands after the
+    reload boundary)."""
+    births = []
+    exits = []
+    with open(log_path, encoding="utf-8", errors="replace") as f:
+        for i, line in enumerate(f, 1):
+            if i < from_line:
+                continue
+            m = BIRTH_RE.search(line)
+            if m:
+                if to_line is None or i <= to_line:
+                    births.append((i, int(m.group(1))))
+                continue
+            m = EXIT_RE.search(line)
+            if m:
+                exits.append((i, int(m.group(1)), int(m.group(2))))
+    return births, exits
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--log", required=True)
+    ap.add_argument("--born-in", default="1:",
+                    help="FROM[:TO] line range (TO empty = EOF)")
+    ap.add_argument("--require-exit", action="store_true")
+    ap.add_argument("--alive", action="append", default=[],
+                    help="PID:STARTTIME — assert not currently alive")
+    ap.add_argument("--must-include", action="append", default=[],
+                    help="PID — warn if no birth in range")
+    args = ap.parse_args()
+
+    spec = args.born_in.split(":", 1)
+    from_line = int(spec[0]) if spec[0] else 1
+    to_line = int(spec[1]) if len(spec) > 1 and spec[1] else None
+
+    births, exits = parse_log(args.log, from_line, to_line)
+
+    # exits_by_pid: pid -> list of (line, code), sorted by line
+    exits_by_pid = {}
+    for line, pid, code in exits:
+        exits_by_pid.setdefault(pid, []).append((line, code))
+
+    pass_n = 0
+    fail_n = 0
+    seen_pids = set()
+
+    for birth_line, pid in births:
+        seen_pids.add(pid)
+        # 找 birth_line 之后的第一个匹配退出记录（按行号顺序）
+        candidates = exits_by_pid.get(pid, [])
+        exit_line = None
+        exit_code = None
+        for el, ec in candidates:
+            if el > birth_line:
+                exit_line = el
+                exit_code = ec
+                break
+        if exit_line is None:
+            status = "missing-exit"
+        elif exit_code == 0:
+            status = "exited-0"
+        else:
+            status = f"exited-{exit_code}"
+        ok = (not args.require_exit) or status == "exited-0"
+        if ok:
+            pass_n += 1
+        else:
+            fail_n += 1
+        print(f"pid={pid} birth={birth_line} exit={exit_line or '-'} "
+              f"code={exit_code if exit_code is not None else '-'} status={status}")
+
+    # must-include: pgrep 发现但日志范围内无诞生的 worker
+    for pid_s in args.must_include:
+        pid = int(pid_s)
+        if pid in seen_pids:
+            continue
+        fail_n += 1
+        print(f"pid={pid} birth=- exit=- code=- status=no-birth "
+              f"(pgrep 发现但日志范围 [{from_line},{to_line or 'EOF'}] 无诞生记录)")
+
+    # alive 断言：(pid, starttime) 当前不应存活
+    for pair in args.alive:
+        try:
+            pid_s, st = pair.split(":", 1)
+            pid = int(pid_s)
+        except ValueError:
+            print(f"bad --alive pair: {pair}", file=sys.stderr)
+            fail_n += 1
+            continue
+        cur = proc_starttime(pid)
+        if cur is not None and cur == st:
+            fail_n += 1
+            print(f"pid={pid} status=still-alive (starttime={st} 仍存活)")
+        else:
+            pass_n += 1
+            print(f"pid={pid} status=not-alive (starttime={st} 已退出/不存在)")
+
+    print(f"summary PASS={pass_n} FAIL={fail_n}")
+    return 0 if fail_n == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

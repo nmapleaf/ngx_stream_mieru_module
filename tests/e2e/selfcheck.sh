@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
-# 自检（修复轮 3，Minor 2）：tcp_relay.py / raw_probe.py / pidfd_sig.py
-# 加固机制的最小可复现夹具与执行命令入库。
+# 自检（修复轮 3 Minor 2 / 修复轮 4 Major 3+Minor 1）：tcp_relay.py
+# / raw_probe.py / pidfd_sig.py 加固机制的最小可复现夹具与执行命令入库。
+#
+# 修复轮 4 增量（Major 3 外层期限 / Minor 1 红面用例）：
+#   - raw_probe 调用加外层 timeout 兜底（回归挂死不再吊死自检）。
+#   - relay 停止等待改为有界轮询 + SIGKILL 兜底（屏障回归死锁
+#     不再永久阻塞自检）；cleanup wait 同样有界。
+#   - pidfd 信号发送加 --trace 验证确实调用 pidfd_send_signal（非
+#     数值 PID os.kill）；新增核对后目标退出返回 gone 的红面用例。
+#   - 新增部分发送后失败的红面用例（假 socket 先返回 3 字节
+#     再抛错，验证 forwarded 计入部分发送、recv 全计）。
 #
 # 覆盖：
 #   1. dribble   —— 每 1.5s 发 1 字节的服务端无法吊死 raw_probe 的绝对
@@ -12,7 +21,9 @@
 #   4. clean     —— 正常 echo 对端下 relay 排空成功，exit=0、
 #                  "stop":"clean"，recv/forwarded 双向计数对称。
 #   5. pidfd_sig —— 身份核对（starttime+exe）通过/复用拒绝/信号发送/
-#                  已退出识别。
+#                  已退出识别；--trace 验证 pidfd_send_signal 路径；核对后退出
+#                  返回 gone。
+#   6. partial-send —— 部分发送后失败，forwarded 计入部分发送、recv 全计。
 #
 # run_e2e.sh 每轮开头自动调用本脚本（E2E_SKIP_SELFCHECK=1 可跳过），
 # 也可独立执行：tests/e2e/selfcheck.sh
@@ -34,13 +45,57 @@ die() { printf '[selfcheck] FATAL %s\n' "$1" >&2; exit 2; }
 
 command -v python3 > /dev/null || die "缺少命令：python3"
 
+# 进程存在且非僵尸（僵尸 kill -0 仍成功，会误判为存活）。
+pid_alive() { # <pid>
+    local stat
+    stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    stat=${stat##*) }
+    [ "${stat%% *}" != "Z" ]
+}
+
+# 有界等待子进程退出（Major 3，修复轮 4）：超时 SIGKILL，绝不无界阻塞。
+# 返回子进程退出码。
+bounded_wait() { # <pid> <timeout_sec>
+    local p=$1 tmo=$2 i rc=0
+    for i in $(seq 1 $((tmo * 10))); do
+        pid_alive "$p" || break
+        sleep 0.1
+    done
+    if pid_alive "$p"; then
+        kill -KILL "$p" 2>/dev/null
+        wait "$p" 2>/dev/null
+        return 137
+    fi
+    wait "$p" 2>/dev/null || rc=$?
+    return $rc
+}
+
+# 有界等待 relay 退出（Major 3，修复轮 4）：relay 屏障若回归死锁，绝不让
+# 自检永久阻塞。超时 SIGKILL 记 FAIL。返回 relay 退出码。
+relay_bounded_wait() { # <pid> <timeout_sec> <name>
+    local p=$1 tmo=$2 name=$3 rc=0
+    for i in $(seq 1 $((tmo * 10))); do
+        pid_alive "$p" || break
+        sleep 0.1
+    done
+    if pid_alive "$p"; then
+        kill -KILL "$p" 2>/dev/null
+        wait "$p" 2>/dev/null
+        bad "$name：relay $p 未在 ${tmo}s 内退出，已 SIGKILL（屏障回归死锁）"
+        return 137
+    fi
+    wait "$p" 2>/dev/null || rc=$?
+    return $rc
+}
+
 cleanup() {
-    local p
+    local p rc
     for p in $PIDS; do
         kill "$p" 2> /dev/null
     done
+    # 有界等待（Major 3）：cleanup 中 wait 同样有界，超时 SIGKILL。
     for p in $PIDS; do
-        wait "$p" 2> /dev/null
+        bounded_wait "$p" 8 2>/dev/null || true
     done
 }
 trap cleanup EXIT
@@ -79,12 +134,22 @@ wait_ready "$SC_DIR/dribble.ready" || die "dribble fixture 未就绪"
 
 printf 'garbage' > "$SC_DIR/send.bin"
 t0=$(now_ms)
-out=$(python3 "$SCRIPT_DIR/raw_probe.py" --host 127.0.0.1 --port "$P_DRIBBLE" \
-    --send-file "$SC_DIR/send.bin" --read-timeout 4) || die "dribble 探测失败 rc=$?"
+# 外层 timeout 兜底（Major 3）：raw_probe 内部已有绝对期限，但若回归
+# 死锁则自检永久阻塞而非 FAIL——外层 timeout 兜底，rc=124 判 FAIL。
+rc=0
+out=$(timeout 15 python3 "$SCRIPT_DIR/raw_probe.py" --host 127.0.0.1 --port "$P_DRIBBLE" \
+    --send-file "$SC_DIR/send.bin" --read-timeout 4) || rc=$?
+if [ "$rc" -eq 124 ]; then
+    bad "dribble：探测整体挂起超 15s（外层兜底触发）"
+    outcome=""; nbytes=0
+elif [ "$rc" -ne 0 ]; then
+    die "dribble 探测失败 rc=$rc"
+else
+    outcome=$(printf '%s' "$out" | grep -oE 'outcome=[a-z]+' | cut -d= -f2)
+    nbytes=$(printf '%s' "$out" | grep -oE 'bytes=[0-9]+' | cut -d= -f2)
+fi
 t1=$(now_ms)
 elapsed_ms=$((t1 - t0))
-outcome=$(printf '%s' "$out" | grep -oE 'outcome=[a-z]+' | cut -d= -f2)
-nbytes=$(printf '%s' "$out" | grep -oE 'bytes=[0-9]+' | cut -d= -f2)
 if [ "$outcome" = "timeout" ] && [ "$nbytes" -ge 1 ]; then
     ok "dribble：绝对期限生效（outcome=timeout bytes=$nbytes elapsed=${elapsed_ms}ms）"
 else
@@ -105,10 +170,18 @@ python3 "$SCRIPT_DIR/fixtures/blast_server.py" --port "$P_BLAST" \
 PIDS="$PIDS $!"
 wait_ready "$SC_DIR/blast.ready" || die "blast fixture 未就绪"
 
-out=$(python3 "$SCRIPT_DIR/raw_probe.py" --host 127.0.0.1 --port "$P_BLAST" \
-    --send-file "$SC_DIR/send.bin" --read-timeout 5 --max-bytes 1000) || die "maxbytes 探测失败 rc=$?"
-outcome=$(printf '%s' "$out" | grep -oE 'outcome=[a-z]+' | cut -d= -f2)
-nbytes=$(printf '%s' "$out" | grep -oE 'bytes=[0-9]+' | cut -d= -f2)
+rc=0
+out=$(timeout 15 python3 "$SCRIPT_DIR/raw_probe.py" --host 127.0.0.1 --port "$P_BLAST" \
+    --send-file "$SC_DIR/send.bin" --read-timeout 5 --max-bytes 1000) || rc=$?
+if [ "$rc" -eq 124 ]; then
+    bad "maxbytes：探测整体挂起超 15s（外层兜底触发）"
+    outcome=""; nbytes=0
+elif [ "$rc" -ne 0 ]; then
+    die "maxbytes 探测失败 rc=$rc"
+else
+    outcome=$(printf '%s' "$out" | grep -oE 'outcome=[a-z]+' | cut -d= -f2)
+    nbytes=$(printf '%s' "$out" | grep -oE 'bytes=[0-9]+' | cut -d= -f2)
+fi
 if [ "$outcome" = "maxbytes" ] && [ "$nbytes" = "1000" ]; then
     ok "maxbytes：严格上限（bytes 恰好=1000，未超收）"
 else
@@ -116,8 +189,9 @@ else
 fi
 
 rc=0
-python3 "$SCRIPT_DIR/raw_probe.py" --host 127.0.0.1 --port "$P_BLAST" \
+timeout 10 python3 "$SCRIPT_DIR/raw_probe.py" --host 127.0.0.1 --port "$P_BLAST" \
     --send-file "$SC_DIR/send.bin" --max-bytes 0 > /dev/null 2>&1 || rc=$?
+[ "$rc" -eq 124 ] && rc=2  # timeout 也判为拒绝路径
 if [ "$rc" -eq 2 ]; then
     ok "maxbytes：非正值被拒绝（rc=2）"
 else
@@ -156,7 +230,7 @@ sleep 1  # 等 relay accept/connect/注册完成
 
 kill -TERM "$RELAY_SC" 2> /dev/null
 rc=0
-wait "$RELAY_SC" 2> /dev/null || rc=$?
+relay_bounded_wait "$RELAY_SC" 15 "stuck" || rc=$?
 if [ "$rc" -eq 3 ] && [ "$(json_stop_state "$SC_DIR/stuck-counts.json")" = "stuck" ]; then
     ok "stuck：relay 排空失败 exit=3 且 stop=stuck（观测截断不被当干净停止）"
 else
@@ -200,7 +274,7 @@ sleep 1  # 等 pipe 线程自然结束
 
 kill -TERM "$RELAY_SC" 2> /dev/null
 rc=0
-wait "$RELAY_SC" 2> /dev/null || rc=$?
+relay_bounded_wait "$RELAY_SC" 15 "clean" || rc=$?
 CC="$SC_DIR/clean-counts.json"
 if [ "$rc" -eq 0 ] && [ "$(json_stop_state "$CC")" = "clean" ] \
     && [ "$(json_get "$CC" c2s)" = "5" ] && [ "$(json_get "$CC" s2c)" = "5" ] \
@@ -245,13 +319,20 @@ else
     bad "pidfd_sig：exe 不符期望 rc=3 且进程存活，实得 rc=$rc"
 fi
 
-python3 "$SCRIPT_DIR/pidfd_sig.py" --pid "$VICTIM" --starttime "$VST" \
-    --exe "$VEXE" --sig TERM > /dev/null 2>&1 && rc=0 || rc=$?
+# 信号发送 + 方法追踪（Minor 1，修复轮 4）：验证确实调用 pidfd_send_signal
+# 而非回退数值 PID os.kill。
+trace_out=$(python3 "$SCRIPT_DIR/pidfd_sig.py" --pid "$VICTIM" --starttime "$VST" \
+    --exe "$VEXE" --sig TERM --trace 2>&1 >/dev/null) && rc=0 || rc=$?
 sleep 0.3
 if [ "$rc" -eq 0 ] && ! kill -0 "$VICTIM" 2> /dev/null; then
     ok "pidfd_sig：核对身份后信号送达（进程已终止）"
 else
     bad "pidfd_sig：信号发送后期望进程退出，rc=$rc"
+fi
+if printf '%s' "$trace_out" | grep -q 'pidfd_send_signal'; then
+    ok "pidfd_sig：信号经 pidfd_send_signal 发送（$trace_out，非数值 PID os.kill）"
+else
+    bad "pidfd_sig：信号方法未含 pidfd_send_signal（trace=$trace_out）"
 fi
 
 rc=0
@@ -261,6 +342,91 @@ if [ "$rc" -eq 4 ]; then
     ok "pidfd_sig：已退出进程识别为 gone（rc=4）"
 else
     bad "pidfd_sig：已退出进程期望 rc=4，实得 rc=$rc"
+fi
+
+# ---------------- 6. pidfd 核对后目标退出返回 gone（Minor 1，修复轮 4） ----
+# 核对通过后、发信号前目标退出——pidfd 仍钉住原 struct pid，信号无处送达
+# 即 ESRCH，明确报 gone（rc=4）。用 --pre-signal-sleep 制造窗口：目标自
+# 行退出（0.3s），核对后睡眠 0.8s 再发信号，此时目标已死。
+
+sleep 1000 &
+VICTIM2=$!
+PIDS="$PIDS $VICTIM2"
+VSTAT2=$(cat "/proc/$VICTIM2/stat")
+VST2=$(echo "${VSTAT2##*) }" | awk '{print $20}')
+VEXE2=$(readlink "/proc/$VICTIM2/exe")
+# 先验证 check-only 通过（目标存活）
+rc=0
+python3 "$SCRIPT_DIR/pidfd_sig.py" --pid "$VICTIM2" --starttime "$VST2" \
+    --exe "$VEXE2" --check-only > /dev/null 2>&1 || rc=$?
+if [ "$rc" -ne 0 ]; then
+    bad "pidfd_sig gone 路径：check-only 应通过（目标存活），rc=$rc"
+fi
+# 目标自行退出（后台 sleep 不响应信号，直接 kill）
+kill -KILL "$VICTIM2" 2>/dev/null
+wait "$VICTIM2" 2>/dev/null
+# 核对后、发信号前目标已退出——pidfd_send_signal 返回 ESRCH → gone
+rc=0
+out2=$(python3 "$SCRIPT_DIR/pidfd_sig.py" --pid "$VICTIM2" --starttime "$VST2" \
+    --exe "$VEXE2" --sig TERM --pre-signal-sleep 0.8 2>/dev/null) || rc=$?
+if [ "$rc" -eq 4 ] && [ "$out2" = "gone" ]; then
+    ok "pidfd_sig：核对后目标退出，pidfd_send_signal 返回 ESRCH → gone（rc=4）"
+else
+    bad "pidfd_sig gone 路径：期望 rc=4/gone，实得 rc=$rc out=$out2"
+fi
+
+# ---------------- 7. 部分发送后失败：forwarded 计数不漏（Minor 1，修复轮 4） ----
+# 旧 sendall 计数口径下“部分 send 后失败”的已发字节会被漏计（recv 全计但
+# forwarded 归零），黑洞断言假绿。红面用例：直接驱动 tcp_relay.pipe()，
+# 造一个先返回 3 字节再抛 BrokenPipeError 的假 socket，验证 forwarded
+# 计入部分发送（c2s=3），recv 全计（c2s_recv=10），事件为 reset。
+
+partial_out=$(python3 - "$SCRIPT_DIR" <<'PYEOF'
+import sys, importlib.util, threading
+spec = importlib.util.spec_from_file_location("tcp_relay", f"{sys.argv[1]}/tcp_relay.py")
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+m.counts = {"c2s": 0, "s2c": 0, "c2s_recv": 0, "s2c_recv": 0, "conns": 0}
+m.events = []
+m.lock = threading.Lock()
+
+class FakeSrc:
+    def __init__(self, payload):
+        self._data = payload
+        self._done = False
+    def recv(self, n):
+        if not self._done:
+            self._done = True
+            return self._data
+        return b""  # EOF → pipe 记 eof 后退出循环
+
+class FakeDst:
+    def __init__(self):
+        self.calls = 0
+    def send(self, mv):
+        self.calls += 1
+        if self.calls == 1:
+            return 3  # 部分发送：只成功 3 字节
+        raise BrokenPipeError("simulated partial-send failure")
+    def shutdown(self, how):
+        pass
+
+src = FakeSrc(b"x" * 10)
+dst = FakeDst()
+m.pipe(src, dst, "c2s", 1)
+print(f"c2s={m.counts['c2s']} c2s_recv={m.counts['c2s_recv']} "
+      f"events={[e['event'] for e in m.events]}")
+PYEOF
+)
+
+p_c2s=$(printf '%s' "$partial_out" | grep -oE 'c2s=[0-9]+' | head -1 | cut -d= -f2)
+p_recv=$(printf '%s' "$partial_out" | grep -oE 'c2s_recv=[0-9]+' | head -1 | cut -d= -f2)
+p_events=$(printf '%s' "$partial_out" | grep -oE "events=.*" | head -1)
+if [ "${p_c2s:-0}" = "3" ] && [ "${p_recv:-0}" = "10" ] \
+    && printf '%s' "$p_events" | grep -q 'reset'; then
+    ok "partial-send：部分发送后失败，forwarded=3 recv=10 事件=reset（不漏计）"
+else
+    bad "partial-send：期望 c2s=3/c2s_recv=10/reset，实得 $partial_out"
 fi
 
 # ---------------- 汇总 ----------------

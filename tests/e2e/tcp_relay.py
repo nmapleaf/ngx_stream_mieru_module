@@ -26,9 +26,16 @@ Hardening (fix round 3):
     dropped while the relay reports a clean stop. Threads are always
     start()ed BEFORE being registered, so the drain loop never join()s an
     unstarted thread (RuntimeError).
-  * On SIGTERM/SIGINT the relay writes "stop":"clean" only if every
+    * On SIGTERM/SIGINT the relay writes "stop":"clean" only if every
     tracked thread finished within --drain-timeout; otherwise it writes
     "stop":"stuck" and exits 3 (caller must FAIL the test).
+
+Hardening (fix round 4):
+  * Each pipe thread is registered IMMEDIATELY after its start() succeeds
+    (not after both start). If t2.start() fails, t1 is already tracked, so
+    the drain barrier waits for t1 instead of wrongly reporting a clean
+    stop. A start() failure records a "setup-error" event and closes both
+    sockets so the running peer thread exits promptly.
 
 The counts file is written atomically at startup (zero counts, so readers
 can distinguish "relay not up" from "zero bytes") and again after drain.
@@ -122,11 +129,33 @@ def handle(client_sock, target, conn_id):
                           daemon=True, name=f"pipe-{conn_id}-c2s")
     t2 = threading.Thread(target=pipe, args=(upstream, client_sock, "s2c", conn_id),
                           daemon=True, name=f"pipe-{conn_id}-s2c")
-    # 先 start() 后注册：排空循环绝不会 join() 未启动的线程（RuntimeError）。
-    t1.start()
-    t2.start()
-    with lock:
-        pipe_threads.extend((t1, t2))
+    # 每个线程成功 start() 后立即单独注册（修复轮 4 Minor 2）：
+    # t2.start() 失败时 t1 已入列，屏障不会漏等 t1；启动失败标记连接
+    # setup-error 并关闭 socket，绝不落 "clean" 盘。
+    try:
+        t1.start()
+        with lock:
+            pipe_threads.append(t1)
+    except (OSError, RuntimeError) as e:
+        record(conn_id, "c2s",
+               f"thread-start-failed:{getattr(e, 'errno', type(e).__name__)}")
+        record(conn_id, "c2s", "setup-error")
+        for s in (upstream, client_sock):
+            try: s.close()
+            except OSError: pass
+        return
+    try:
+        t2.start()
+        with lock:
+            pipe_threads.append(t2)
+    except (OSError, RuntimeError) as e:
+        record(conn_id, "s2c",
+               f"thread-start-failed:{getattr(e, 'errno', type(e).__name__)}")
+        record(conn_id, "s2c", "setup-error")
+        # t1 已在运行并已注册——关闭 socket 令其自行退出，屏障会等它结束。
+        for s in (upstream, client_sock):
+            try: s.close()
+            except OSError: pass
 
 
 def main():
