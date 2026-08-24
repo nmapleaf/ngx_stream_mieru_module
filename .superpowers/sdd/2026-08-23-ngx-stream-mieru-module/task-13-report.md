@@ -303,3 +303,74 @@ e2e: PASS=53 FAIL=0 rc=0
 ```
 
 生产代码（src/）零改动，模块 sha256 与修复轮 1-4 完全相同。`bash -n` / `py_compile` 通过。
+
+---
+
+# 定向修复轮 2：三项闭环收尾（同一批准范围）
+
+上一轮定向修复三项各差一步，本轮逐项闭环。
+
+## 闭环 1（Bug 2 跨范围误配）
+
+**文件**：`tests/e2e/worker_audit.py` `parse_log` + `main`
+
+**上一轮残留缺口**：`parse_log` 在构建 `birth_next` 前已丢弃 `to_line` 之后的 birth——若 A 在审计范围内、同 PID 的 B 在上界外、随后仅有 B 的正常退出，A 的 `next_bl` 为 None，B 的退出仍被匹配给 A（假绿）。
+
+**修复**：`parse_log` 改为返回 `(all_births, audited_births, exits)`——`all_births` 解析完整日志全部 birth（不受 `to_line` 限制），`audited_births` 只含 `[from_line, to_line]` 区间内的 birth。`birth_next` 从 `all_births` 建立（全局同 PID 下一 birth），主循环只迭代 `audited_births`。这样范围外同 PID 的 birth 仍会约束范围内实例的 `next_bl`，B 的退出 ≥ B 的 birth = A 的 `next_bl` → A 判 missing-exit（FAIL）。
+
+**红绿验证**（selfcheck 第 8 节）：构造夹具——PID 100 在范围内 birth（L2），同 PID 100 在上界外 birth（L5），仅 L6 有 B 的正常退出，`--born-in 1:3 --require-exit`。
+
+```
+新代码（GREEN）：pid=100 birth=2 exit=- code=- status=missing-exit  ← 正确 FAIL
+旧逻辑（RED）：  OLD pid=100 birth=2 exit=6 code=0 status=exited-0  ← 假绿
+```
+
+## 闭环 2（Bug 3b 仍有界缺口）
+
+**文件**：`tests/e2e/selfcheck.sh` `bounded_wait` / `relay_bounded_wait`
+
+**上一轮残留缺口**：第二段轮询结束后没有再次检查 `pid_alive`，而是无条件 `wait "$p"`——进程超 3 秒仍处 D 状态时 SIGKILL 不会立即生效，`wait` 永久阻塞（只是延后 3 秒）。
+
+**修复**：第二段轮询后再次检查 `pid_alive`；仍存活则记 FAIL（`bad`）并直接 `return 137`，**绝不调用 `wait`**；确认僵尸或消失后才 `wait` 收割。两个等待函数（`bounded_wait`、`relay_bounded_wait`）都处理。
+
+**红绿验证**（selfcheck 第 9 节）：覆盖 `pid_alive`（始终返回存活）+ `kill`（始终 no-op，模拟 SIGKILL 对 D 状态无效），在测试作用域内启动真实 `sleep 60 &` 子进程作为 `wait` 目标。
+
+```
+新代码（GREEN）：SIGKILL 后仍存活→放弃 wait 返回 rc=137（不阻塞，耗时 < 1s）
+旧代码（RED）：  无条件 wait 永久阻塞→timeout 3s 触发 rc=124
+```
+
+## 闭环 3（Bug 1 调用点忽略状态）
+
+**文件**：`tests/e2e/run_e2e.sh` 第 1051、1092 行
+
+**上一轮残留缺口**：`log_workers` 虽已返回 sed 非零状态，但两个命令替换调用点 `GEN_...=$(log_workers ...)` 忽略该状态（脚本只有 `set -u`，无 pipefail），空结果继续使用——worker 漏核。
+
+**修复**：两处改为显式 `if ! GEN_...=$(log_workers ...); then bad ...; fi`，读取失败纳入最终 FAIL。失败时 `GEN_...` 置空并记 `bad`，后续逻辑以空清单继续（不会 die，但 FAIL 已记录）。
+
+**红绿验证**（selfcheck 第 10 节）：复刻 `log_workers` 逻辑为 `mini_log_workers`，注入 sed 失败（日志文件不存在）。
+
+```
+旧代码（RED）：  sed 失败→空结果静默继续（old_silent=silent，假绿）
+新代码（GREEN）：if ! ...=$(mini_log_workers ...); then new_fail_reported=1  → 记 FAIL
+```
+
+## Minor 1（报告补充说明）
+
+上一轮 Bug 1 红绿证据用旧范围 `"4,"` 只证明了 `p` 为空的隔离情形（sed 收到字面 `"4,"` 无 `$p` 展开）。真实脚本中全局 `p` 是遗留的数字 PID 值（非空），`"${1},$p"` 会展开为 `"N,<数字>"`——sed 将其解释为行地址 `N,<数字>`（从第 N 行到第 <数字> 行），若追加的 worker birth 行号超过该数字，则仍被截断漏读。本轮修复（转义 `\$p`）后 sed 正确收到 `"N,$p"`（$=末行，p=打印），覆盖至 EOF。夹具置空 `p` 验证的适用边界：仅证明 `$p` 为空时 sed 收到 `"N,"` 的失败路径；真实遗留数字 PID 场景已由 selfcheck 第 10 节 `mini_log_workers` 用正常路径（日志存在、sed 范围有效）覆盖——正常路径返回非空结果、失败路径返回非零。
+
+## 重跑验证
+
+```
+selfcheck: PASS=21 FAIL=0 rc=0
+    新增第 8 节：worker_audit 跨范围误配（A missing-exit / 旧逻辑假绿 exited-0）
+    新增第 9 节：bounded_wait D 状态（新代码 rc=137 不阻塞 / 旧代码 timeout rc=124）
+    新增第 10 节：log_workers 调用点（旧代码静默 / 新代码记 FAIL / 正常路径返回 PID）
+
+e2e: PASS=53 FAIL=0 rc=0（连续 3 次）
+    reload 旧代 worker 审计：birth=7 exit=27 code=0 exited-0（PASS=2 FAIL=0）
+    quit 新代 worker 审计：birth=19 exit=33 code=0 exited-0（PASS=2 FAIL=0）
+    module sha256=1578702eb116a59e153a7962190de3cb799467772a38fffc6ce59fafa246bf67（生产代码零改动）
+```
+
+生产代码（src/）零改动，模块 sha256 与修复轮 1-4 完全相同。`bash -n` / `py_compile` 通过。

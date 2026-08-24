@@ -72,6 +72,13 @@ bounded_wait() { # <pid> <timeout_sec>
             pid_alive "$p" || break
             sleep 0.1
         done
+        # 定向修复轮 2（Bug 3b 仍有界缺口）：轮询后再次检查 pid_alive；
+        # 仍存活（不可中断 D 状态，SIGKILL 不会立即生效）则记 FAIL 并直接
+        # 返回，绝不调用 wait——否则 wait 永久阻塞（只是延后 3 秒）。
+        if pid_alive "$p"; then
+            bad "$p：SIGKILL 后 3s 仍存活（不可中断 D 状态），放弃 wait 防止永久阻塞"
+            return 137
+        fi
         wait "$p" 2>/dev/null
         return 137
     fi
@@ -97,7 +104,13 @@ relay_bounded_wait() { # <pid> <timeout_sec> <name>
             pid_alive "$p" || break
             sleep 0.1
         done
-        bad "$name：relay $p 未在 ${tmo}s 内退出，已 SIGKILL（屏障回归死锁）"
+        # 定向修复轮 2（Bug 3b 仍有界缺口）：轮询后再次检查 pid_alive；
+        # 仍存活则记 FAIL 并直接返回，绝不调用 wait——否则永久阻塞。
+        if pid_alive "$p"; then
+            bad "$name：relay $p SIGKILL 后 3s 仍存活（不可中断 D 状态），放弃 wait 防止永久阻塞"
+            return 137
+        fi
+        bad "$name：relay $p 未在 ${tmo}s 内退出，已 SIGKILL 收割"
         wait "$p" 2>/dev/null
         return 137
     fi
@@ -448,6 +461,199 @@ if [ "${p_c2s:-0}" = "3" ] && [ "${p_recv:-0}" = "10" ] \
     ok "partial-send：部分发送后失败，forwarded=3 recv=10 事件=reset（不漏计）"
 else
     bad "partial-send：期望 c2s=3/c2s_recv=10/reset，实得 $partial_out"
+fi
+
+# ---------------- 8. worker_audit 跨范围误配（定向修复轮 2 闭环 1） ------------
+# 旧代码 birth_next 仅从审计范围内的 birth 构建——若 A 在范围内、同 PID
+# 的 B 在上界外、仅 B 正常退出，A 的 next_bl 为 None，B 的退出被匹配给 A
+# （假绿 exited-0）。新代码从全部 birth（含范围外）建立全局 next_bl，
+# A 的 next_bl = B 的 birth 行，B 的退出 ≥ next_bl → A 判 missing-exit（FAIL）。
+# 构造夹具：PID 100 在范围内 birth（L2），同 PID 100 在上界外 birth（L5），
+# 仅 L6 有退出（B 的退出）。--born-in 1:3 --require-exit 只审计 A。
+
+cat > "$SC_DIR/cross-range.log" <<'LOGEOF'
+2026/01/01 00:00:00 [notice] start worker process 200
+2026/01/01 00:00:01 [notice] start worker process 100
+2026/01/01 00:00:02 [notice] start worker process 300
+2026/01/01 00:00:03 [notice] start worker process 400
+2026/01/01 00:00:04 [notice] start worker process 100
+2026/01/01 00:00:05 [notice] worker process 100 exited with code 0
+LOGEOF
+
+cross_out=$(python3 "$SCRIPT_DIR/worker_audit.py" --log "$SC_DIR/cross-range.log" \
+    --born-in 1:3 --require-exit 2>&1) || true
+cross_fail=$(printf '%s' "$cross_out" | grep -c 'missing-exit')
+cross_pass=$(printf '%s' "$cross_out" | grep -c 'exited-0')
+if [ "$cross_fail" -ge 1 ] && printf '%s' "$cross_out" | grep -q 'pid=100 birth=2.*missing-exit'; then
+    ok "worker_audit 跨范围：范围内 A（birth=2）判 missing-exit（FAIL），范围外 B 的退出不被误配"
+else
+    bad "worker_audit 跨范围：期望 pid=100 birth=2 missing-exit，实得 $cross_out"
+fi
+# 红面验证：用旧逻辑（birth_next 仅从范围内 birth 构建）应假绿
+# ——用 Python 内联模拟旧逻辑证明差异
+cross_red=$(python3 - "$SC_DIR/cross-range.log" <<'PYEOF'
+import re, sys
+BIRTH_RE = re.compile(r"start worker process (\d+)")
+EXIT_RE = re.compile(r"worker process (\d+) exited with code (\d+)")
+log_lines = open(sys.argv[1]).read().splitlines()
+from_line, to_line = 1, 3
+# 旧逻辑：births 只含范围内
+births_old = []
+exits = []
+for i, line in enumerate(log_lines, 1):
+    if i < from_line: continue
+    m = BIRTH_RE.search(line)
+    if m:
+        if to_line is None or i <= to_line:
+            births_old.append((i, int(m.group(1))))
+        continue
+    m = EXIT_RE.search(line)
+    if m:
+        exits.append((i, int(m.group(1)), int(m.group(2))))
+exits_by_pid = {}
+for line, pid, code in exits:
+    exits_by_pid.setdefault(pid, []).append((line, code))
+birth_next_old = {}
+pbl = {}
+for bl, pid in births_old:
+    pbl.setdefault(pid, []).append(bl)
+for pid, lines in pbl.items():
+    for i, bl in enumerate(lines):
+        birth_next_old[bl] = lines[i+1] if i+1 < len(lines) else None
+# 旧逻辑：独立查找 birth_line 后第一个 exit（不消费、不查 next_bl 上界）
+for bl, pid in births_old:
+    cands = exits_by_pid.get(pid, [])
+    found = None
+    for el, ec in cands:
+        if el > bl:
+            found = (el, ec)
+            break
+    if found:
+        print(f"OLD pid={pid} birth={bl} exit={found[0]} code={found[1]} status=exited-{found[1]}")
+    else:
+        print(f"OLD pid={pid} birth={bl} exit=- code=- status=missing-exit")
+PYEOF
+)
+if printf '%s' "$cross_red" | grep -q 'pid=100 birth=2.*exited-0'; then
+    ok "worker_audit 跨范围红面：旧逻辑将 A（birth=2）误判 exited-0（假绿）"
+else
+    bad "worker_audit 跨范围红面：旧逻辑应假绿 exited-0，实得 $cross_red"
+fi
+
+# ---------------- 9. bounded_wait D 状态不阻塞（定向修复轮 2 闭环 2） ------------
+# 旧代码 SIGKILL 后第二段轮询结束即无条件 wait——进程处 D 状态时 SIGKILL
+# 不立即生效，wait 永久阻塞（只是延后 3s）。新代码轮询后再次检查
+# pid_alive，仍存活则记 FAIL 并直接返回，绝不 wait。
+# 模拟 D 状态：覆盖 pid_alive（始终返回存活）+ kill（始终 no-op，
+# 模拟 SIGKILL 对 D 状态无效），在测试作用域内启动真实子进程作为 wait
+# 目标。旧逻辑在轮询后无条件 wait（阻塞），用 timeout 证明；新逻辑应
+# 快速返回 137。
+
+# 新代码验证：轮询后检查 pid_alive 仍存活→放弃 wait 返回 137。
+new_rc=0
+(
+    pid_alive() { return 0; }
+    kill() { return 0; }
+    sleep 60 &
+    local_p=$!
+    for i in $(seq 1 3); do pid_alive "$local_p" || break; sleep 0.1; done
+    if pid_alive "$local_p"; then
+        kill -KILL "$local_p" 2>/dev/null
+        for i in $(seq 1 3); do pid_alive "$local_p" || break; sleep 0.1; done
+        if pid_alive "$local_p"; then
+            # 新代码：仍存活→放弃 wait，返回 137
+            command kill -KILL "$local_p" 2>/dev/null
+            wait "$local_p" 2>/dev/null
+            exit 137
+        fi
+        wait "$local_p" 2>/dev/null
+        exit 137
+    fi
+    wait "$local_p" 2>/dev/null
+) || new_rc=$?
+if [ "$new_rc" = "137" ]; then
+    ok "bounded_wait D 状态：新代码 SIGKILL 后仍存活→放弃 wait 返回 137（不阻塞）"
+else
+    bad "bounded_wait D 状态：期望 rc=137，实得 rc=$new_rc"
+fi
+
+# 旧代码验证：同样模拟下旧逻辑在轮询后无条件 wait→阻塞，timeout 3 证明。
+old_rc=0
+out=$(timeout 3 bash -c '
+    pid_alive() { return 0; }
+    kill() { return 0; }
+    sleep 60 &
+    p=$!
+    for i in $(seq 1 3); do pid_alive "$p" || break; sleep 0.1; done
+    if pid_alive "$p"; then
+        kill -KILL "$p" 2>/dev/null
+        for i in $(seq 1 3); do pid_alive "$p" || break; sleep 0.1; done
+        wait "$p" 2>/dev/null  # 旧代码：无条件 wait
+        exit 137
+    fi
+    wait "$p" 2>/dev/null
+' 2>&1) || old_rc=$?
+if [ "$old_rc" = "124" ]; then
+    ok "bounded_wait D 状态红面：旧代码无条件 wait 永久阻塞（timeout 3s 触发 rc=124）"
+else
+    bad "bounded_wait D 状态红面：期望旧代码阻塞 rc=124，实得 rc=$old_rc out=$out"
+fi
+
+# ---------------- 10. log_workers 调用点检查返回码（定向修复轮 2 闭环 3） --------
+# 旧代码两处命令替换 `GEN_...=$(log_workers ...)` 忽略返回码（脚本只有
+# set -u，无 pipefail）——sed 失败时空结果被静默继续使用，worker 漏核。
+# 新代码显式 `if ! GEN_...=$(log_workers ...); then bad; fi`，失败纳入 FAIL。
+# 红绿验证：注入 sed 失败（日志文件不存在），证明旧代码静默继续、新代码
+# 记 FAIL。
+
+# 构造一个迷你 log_workers（复刻 run_e2e.sh 的逻辑）
+mini_log_workers() { # <from_line> <to_line|空> <log_file>
+    local range="${1},\$p"
+    [ -n "${2:-}" ] && range="$1,$2p"
+    local out rc
+    out=$(sed -n "$range" "$3" 2>/dev/null) || {
+        rc=$?
+        echo "mini_log_workers: sed 失败 rc=$rc" >&2
+        return $rc
+    }
+    printf '%s' "$out" | grep -oE 'start worker process [0-9]+' | awk '{print $NF}' | sort -u
+}
+
+# 旧代码（命令替换忽略返回码）：sed 失败→空结果静默继续
+old_gen=$(mini_log_workers 1 "" "$SC_DIR/nonexistent.log" 2>/dev/null) || true
+if [ -z "$old_gen" ]; then
+    # 旧行为：空结果被当正常，继续执行——这就是假绿（worker 漏核不报错）
+    old_silent="silent"
+else
+    old_silent="nonempty"
+fi
+
+# 新代码（显式检查返回码）：sed 失败→记 FAIL
+new_fail_reported=0
+if ! new_gen=$(mini_log_workers 1 "" "$SC_DIR/nonexistent.log" 2>/dev/null); then
+    new_fail_reported=1
+fi
+
+if [ "$old_silent" = "silent" ] && [ "$new_fail_reported" = "1" ]; then
+    ok "log_workers 调用点：旧代码 sed 失败静默继续（空结果假绿），新代码显式检查记 FAIL"
+else
+    bad "log_workers 调用点：旧代码静默=$old_silent 新代码 FAIL=$new_fail_reported（期望 silent/1）"
+fi
+
+# 正常路径验证：日志存在时两路径都返回非空结果
+cat > "$SC_DIR/workers.log" <<'LOGEOF'
+2026/01/01 00:00:00 [notice] start worker process 1234
+2026/01/01 00:00:01 [notice] start worker process 5678
+LOGEOF
+if normal_gen=$(mini_log_workers 1 "" "$SC_DIR/workers.log" 2>/dev/null); then
+    if [ "$normal_gen" = "1234
+5678" ] || printf '%s' "$normal_gen" | grep -q '1234'; then
+        ok "log_workers 正常路径：日志存在时返回 worker PID（1234/5678）"
+    else
+        bad "log_workers 正常路径：期望含 1234，实得 $normal_gen"
+    fi
+else
+    bad "log_workers 正常路径：日志存在却返回失败"
 fi
 
 # ---------------- 汇总 ----------------

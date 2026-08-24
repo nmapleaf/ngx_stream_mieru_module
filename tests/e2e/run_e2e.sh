@@ -1048,7 +1048,13 @@ QUIT_WORKERS=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
 for w in $QUIT_WORKERS; do record_worker_st "$w" || true; done
 # SIGQUIT 前读一次新代清单（快照）；master 退出、日志落稳后会再次解析至
 # 最终 EOF 与清单取并集（Major 4：快照后短命 worker 漏核）。
-GEN_AFTER_RELOAD_SNAP=$(log_workers $((RELOAD_BOUNDARY + 1)) "")
+# 定向修复轮 2（Bug 1 调用点忽略状态）：log_workers 返回 sed 非零状态时
+# 命令替换会静默吞掉返回码（脚本只有 set -u，无 pipefail），空结果被
+# 继续使用——worker 漏核。修复：显式检查返回码，失败即记 FAIL。
+if ! GEN_AFTER_RELOAD_SNAP=$(log_workers $((RELOAD_BOUNDARY + 1)) ""); then
+    bad "SIGQUIT 前 log_workers 读取失败（sed/日志错误），worker 清单可能不完整"
+    GEN_AFTER_RELOAD_SNAP=""
+fi
 QUIT_ALL=$( { for w in $QUIT_WORKERS $GEN_AFTER_RELOAD_SNAP; do echo "$w"; done } | sort -u | tr '\n' ' ')
 QUIT_ALL=${QUIT_ALL% }
 if [ -z "$QUIT_ALL" ]; then
@@ -1088,8 +1094,12 @@ done
 
 # master 退出、日志落稳后再次解析至最终 EOF 与清单取并集（Major 4）：
 # SIGQUIT 前的快照可能漏掉快照后诞生的短命 worker。补等日志落盘后重读。
+# 定向修复轮 2（Bug 1 调用点忽略状态）：显式检查返回码，失败即记 FAIL。
 sleep 0.5
-GEN_AFTER_RELOAD_FINAL=$(log_workers $((RELOAD_BOUNDARY + 1)) "")
+if ! GEN_AFTER_RELOAD_FINAL=$(log_workers $((RELOAD_BOUNDARY + 1)) ""); then
+    bad "master 退出后 log_workers 重读 EOF 失败（sed/日志错误），短命 worker 可能漏核"
+    GEN_AFTER_RELOAD_FINAL=""
+fi
 for w in $GEN_AFTER_RELOAD_FINAL; do
     case " $QUIT_ALL " in
         *" $w "*) ;;

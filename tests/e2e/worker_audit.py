@@ -65,13 +65,26 @@ def proc_starttime(pid):
 
 
 def parse_log(log_path, from_line, to_line):
-    """Return (births, exits) where births=[(line, pid)...] and
-    exits=[(line, pid, code)...]. births are restricted to [from_line,
-    to_line]; exits are parsed from from_line through EOF so that a birth
-    near the end of the range can still find its exit record written
-    later (e.g. an old-gen worker whose 'exited' line lands after the
-    reload boundary)."""
-    births = []
+    """Return (all_births, audited_births, exits) where:
+    - all_births: every birth from from_line through EOF (for global
+      same-PID next-birth computation — a birth *outside* the audit
+      range still bounds the next-birth of an in-range birth of the
+      same PID, preventing cross-range false-green);
+    - audited_births: births within [from_line, to_line] (the instances
+      we actually audit/output);
+    - exits: exit records from from_line through EOF so that a birth
+      near the end of the range can still find its exit record written
+      later (e.g. an old-gen worker whose 'exited' line lands after the
+      reload boundary).
+
+    定向修复轮 2（Bug 2 跨范围误配）：旧代码在构建 birth_next 前已丢弃
+    to_line 之后的 birth——若 A 在审计范围内、同 PID 的 B 在上界外、随后
+    仅有 B 的正常退出，A 的 next_bl 为 None，B 的退出被匹配给 A（假绿）。
+    修复：解析完整日志全部 birth 建立全局同 PID 下一 birth，再单独筛选
+    需输出/审计的 birth。
+    """
+    all_births = []
+    audited_births = []
     exits = []
     with open(log_path, encoding="utf-8", errors="replace") as f:
         for i, line in enumerate(f, 1):
@@ -79,13 +92,15 @@ def parse_log(log_path, from_line, to_line):
                 continue
             m = BIRTH_RE.search(line)
             if m:
+                pid = int(m.group(1))
+                all_births.append((i, pid))
                 if to_line is None or i <= to_line:
-                    births.append((i, int(m.group(1))))
+                    audited_births.append((i, pid))
                 continue
             m = EXIT_RE.search(line)
             if m:
                 exits.append((i, int(m.group(1)), int(m.group(2))))
-    return births, exits
+    return all_births, audited_births, exits
 
 
 def main():
@@ -104,7 +119,7 @@ def main():
     from_line = int(spec[0]) if spec[0] else 1
     to_line = int(spec[1]) if len(spec) > 1 and spec[1] else None
 
-    births, exits = parse_log(args.log, from_line, to_line)
+    all_births, births, exits = parse_log(args.log, from_line, to_line)
 
     # exits_by_pid: pid -> list of (line, code), sorted by line
     exits_by_pid = {}
@@ -118,10 +133,12 @@ def main():
     # 修复：每个 PID 维护退出消费指针；逐实例查找第一个未消费且在
     # (birth_line, next_birth_line) 区间内的退出记录，找到即消费（指针
     # 前移），不再对后续实例可见。无匹配则判 missing-exit。
-    # 预计算每个 birth 的下一次同 PID birth 行号
+    # 定向修复轮 2（跨范围误配）：birth_next 必须从 *全部* birth（含
+    # 范围外的）建立，否则范围外的同 PID birth 不会出现在 birth_next
+    # 中，范围内实例的 next_bl 为 None，范围外的退出被匹配给范围内实例。
     birth_next = {}  # birth_line -> next_birth_line or None
     pid_birth_lines = {}
-    for bl, pid in births:
+    for bl, pid in all_births:
         pid_birth_lines.setdefault(pid, []).append(bl)
     for pid, lines in pid_birth_lines.items():
         for i, bl in enumerate(lines):
