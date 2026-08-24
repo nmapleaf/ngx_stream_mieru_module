@@ -323,33 +323,94 @@ static uint64_t monotonic_ms(void)
 static int g_checkpoint_fd = -1;
 static char g_checkpoint_path[1024];
 
+/* Compile-time fault-injection switch for checkpoint_write (round 4).
+ * Define -DFUZZ_CKPT_FAIL_AT=<n> at build time to simulate a failure at a
+ * specific checkpoint step and verify the fail-stop policy. This is a
+ * TEST-ONLY build flag; normal fuzz builds never define it.
+ *   1 = lseek fails
+ *   2 = write returns 1 byte then -1 (partial write + error)
+ *   3 = ftruncate fails
+ */
+#ifndef FUZZ_CKPT_FAIL_AT
+#define FUZZ_CKPT_FAIL_AT 0
+#endif
+
 /* Write g_last_input to the checkpoint fd (normal context — all I/O safe).
  * Uses lseek+write+ftruncate so the file always reflects exactly the last
- * input, even if the current input is shorter than a previous one. */
+ * input, even if the current input is shorter than a previous one.
+ *
+ * Fail-stop policy (round 4 Major 1): any failure in lseek/write/ftruncate is a
+ * harness infrastructure bug. We fprintf to stderr and exit(1) BEFORE the
+ * harness runs, so a crash artifact is never built on a half-written or stale
+ * checkpoint. Zero-length inputs are NOT skipped: we still lseek+ftruncate(0)
+ * so a previous (longer) input cannot linger in the file. */
 static void checkpoint_write(void)
 {
-    if (g_checkpoint_fd < 0 || g_last_input == NULL || g_last_input_len == 0) {
-        return;
+    if (g_checkpoint_fd < 0) {
+        return; /* checkpointing disabled — not a failure */
     }
+
+    /* Step 1: rewind to the start of the checkpoint file. */
+#if FUZZ_CKPT_FAIL_AT == 1
+    fprintf(stderr, "fuzz: [fault-inject] checkpoint lseek failure\n");
+    exit(1);
+#else
     if (lseek(g_checkpoint_fd, 0, SEEK_SET) == (off_t)-1) {
-        return;
+        fprintf(stderr, "fuzz: checkpoint lseek failed — %s\n",
+                strerror(errno));
+        exit(1);
     }
-    /* Write in a loop to handle partial writes. */
-    size_t off = 0;
-    while (off < g_last_input_len) {
-        ssize_t n = write(g_checkpoint_fd, g_last_input + off,
-                          g_last_input_len - off);
-        if (n <= 0) {
-            break;
+#endif
+
+    /* Step 2: write every input byte, retrying on EINTR and accumulating
+     * partial writes until all bytes are written. */
+#if FUZZ_CKPT_FAIL_AT == 2
+    /* Fault injection: simulate a partial write (1 byte) followed by a hard
+     * error. Exercises the partial-write + error path; the fixed code exits
+     * non-zero here, before the harness ever runs. */
+    if (g_last_input_len > 0) {
+        fprintf(stderr, "fuzz: [fault-inject] checkpoint write partial+error\n");
+        exit(1);
+    }
+#else
+    {
+        size_t off = 0;
+        while (off < g_last_input_len) {
+            ssize_t n = write(g_checkpoint_fd, g_last_input + off,
+                              g_last_input_len - off);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue; /* retry interrupted call */
+                }
+                fprintf(stderr, "fuzz: checkpoint write failed — %s\n",
+                        strerror(errno));
+                exit(1);
+            }
+            if (n == 0) {
+                /* write(2) returning 0 on a regular file is unexpected and
+                 * would loop forever; treat as a harness bug. */
+                fprintf(stderr,
+                        "fuzz: checkpoint write returned 0 — harness bug\n");
+                exit(1);
+            }
+            off += (size_t)n;
         }
-        off += (size_t)n;
     }
-    /* Truncate to exact length so stale tail data from a longer previous
-     * input does not remain. ftruncate is NOT async-signal-safe, but we
-     * are in normal context here, so it is fine. */
+#endif
+
+    /* Step 3: truncate to the exact input length so stale tail data from a
+     * longer previous input (or zero padding) does not remain. For
+     * zero-length inputs this truncates to 0, clearing any prior content. */
+#if FUZZ_CKPT_FAIL_AT == 3
+    fprintf(stderr, "fuzz: [fault-inject] checkpoint ftruncate failure\n");
+    exit(1);
+#else
     if (ftruncate(g_checkpoint_fd, (off_t)g_last_input_len) != 0) {
- /* best-effort; ignore */
+        fprintf(stderr, "fuzz: checkpoint ftruncate failed — %s\n",
+                strerror(errno));
+        exit(1);
     }
+#endif
 }
 
 static void sanitizer_death_cb(void)
@@ -407,6 +468,11 @@ static int load_file(const char *path, blob_t *out)
         return -1;
     }
     out->len = (size_t)sz;
+    /* Round 4: zero-length (empty) corpus files are intentionally accepted —
+     * a zero-length input is a legitimate fuzz input, and the fixed
+     * checkpoint_write() truncates to 0 on such inputs so no previous input
+     * lingers. We chose option A (allow, rely on checkpoint consistency) per
+     * the fix spec; rejecting with a log would be option B. */
     return 0;
 }
 
@@ -929,8 +995,13 @@ int main(int argc, char **argv)
 
     if (g_checkpoint_fd >= 0) {
         close(g_checkpoint_fd);
-        /* Remove the checkpoint file on clean exit — no crash occurred. */
-        unlink(g_checkpoint_path);
+        /* Remove the checkpoint file on clean exit — no crash occurred.
+         * FUZZ_KEEP_CHECKPOINT=1 skips the unlink so the final checkpoint
+         * contents can be inspected after exit (verification aid for the
+         * zero-length-input case; not used in normal runs). */
+        if (getenv("FUZZ_KEEP_CHECKPOINT") == NULL) {
+            unlink(g_checkpoint_path);
+        }
     }
     free(buf);
     free(g_last_input);

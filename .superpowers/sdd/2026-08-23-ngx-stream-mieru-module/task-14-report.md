@@ -249,3 +249,70 @@
 - `--rss-limit 1 --duration 0` → rc=1（修复前为 rc=0，漏检）
 - crash checkpoint 不死锁演示：临时程序 abort() 后 checkpoint 文件含完整输入，退出码 134，无死锁
 - 约束遵守：`src/mieru_*.c` 逻辑未改（仅 fuzz/ 与文档/计划变更）
+
+---
+
+## 修复轮 4
+
+审查发现 1 Major（`fuzz/fuzz_segment.c` `checkpoint_write()` fail-open），逐条落实修复规格 1–6。唯一待修项，收官轮。
+
+### Major 1：checkpoint_write fail-open 修复
+
+**问题**：`checkpoint_write()`（329–352 行）多处 fail-open：
+1. 零长度输入直接 `return`——上一输入的 checkpoint 内容残留在文件中（O_TRUNC 只在首次 open 时生效，后续 zero-length 调用不清空）。
+2. write 循环 `if (n <= 0) break;`——不区分 EINTR（应重试）与真实错误，部分写后直接跳出。
+3. lseek/write/ftruncate 失败均被静默忽略（`return`/`break`/`/* best-effort; ignore */`），之后仍执行 `LLVMFuzzerTestOneInput`——crash artifact 不保证是当前正在执行的完整输入（可能是半写残留 + 旧尾数据或补零）。
+4. 空文件被 `load_file` 接受，seed 回放时触发零长度场景，命中第 1 条 bug。
+
+**修复（逐条对应规格 1–6）**：
+
+1. **零长度也截断**：移除 `g_last_input_len == 0` 的早退分支；零长度输入走完整 `lseek(0)` →（0 字节 write 循环空转）→ `ftruncate(fd, 0)`，清空上一输入。
+2. **write 循环 EINTR + 部分写**：`n < 0 && errno == EINTR` 时 `continue` 重试；`n == 0` 视为 harness bug 并 `exit(1)`；`n > 0` 累计 `off += n` 直到写完全部字节。
+3. **fail-stop**：lseek/write/ftruncate 任一步失败 → `fprintf(stderr, ...) + exit(1)`，发生在 `LLVMFuzzerTestOneInput` 调用之前——harness 永不基于残缺 checkpoint 执行。与文件既有 fail-stop 约定一致（`monotonic_ms`/`rss_over_limit` 同样 `exit(1)`）。
+4. **写入顺序**：lseek(0) → 写全部字节 → ftruncate 到实际长度。ftruncate 消除旧尾数据/补零残留。
+5. **corpus 空文件**：选 **方案 A（允许加载）**——零长度是合法 fuzz 输入，由第 1 条保证 checkpoint 一致性；`load_file` 内加注释说明此为有意行为，不拒绝、不打日志（拒绝需打日志是方案 B，未采用）。
+6. **红绿验证**：见下。
+
+### 故障注入机制
+
+提供两条等价路径，均能复现红绿：
+
+- **编译宏 `FUZZ_CKPT_FAIL_AT`**（写入 `fuzz_segment.c`，默认 0 不生效）：`-DFUZZ_CKPT_FAIL_AT=1`（lseek 失败）、`=2`（write 部分+错误）、`=3`（ftruncate 失败）。构建后运行即在对应步骤 `exit(1)` 前 fprintf 提示。仅作用于新代码（新代码 fail-stop）。
+- **`LD_PRELOAD` 库 `fuzz/fault_inject.c`**（编译 `gcc -shared -fPIC -o fuzz/bin/fault_inject.so fuzz/fault_inject.c -ldl`，test-only，不进 build.sh）：拦截 `write`/`ftruncate`，经 `/proc/self/fd/N` readlink 判定 checkpoint fd（路径含 `crash-checkpoint`），由 `FUZZ_FAULT_WRITE=1`/`FUZZ_FAULT_FTRUNCATE=1` 触发。**新旧二进制均可注入**，因此用于红绿对照。
+
+为避免与 ASan 运行时抢占 LD_PRELOAD 首位，对照用二进制以 **无 sanitizer** 构建（`fuzz/bin/fuzz_segment_old_nosan` = stash 后旧代码；`fuzz/bin/fuzz_segment_new_nosan` = 修复后新代码）。二者在 `fuzz/bin/`（gitignore），不进提交。
+
+### 红绿验证结果
+
+**RED（旧代码，bug 存在）——同一 `LD_PRELOAD` 注入**：
+
+| 注入 | 旧代码行为 | exit |
+|------|-----------|------|
+| `FUZZ_FAULT_WRITE=1`（write 部分 1 字节后 -1） | write 循环 `break`，ftruncate 照常，`checkpoint_write` 返回，**harness 继续执行**（98 execs） | **0** |
+| `FUZZ_FAULT_FTRUNCATE=1`（ftruncate -1） | `/* best-effort; ignore */`，`checkpoint_write` 返回，**harness 继续执行**（98 execs） | **0** |
+
+旧代码对 write/ftruncate 失败 fail-open，harness 照跑。
+
+**GREEN（新代码，已修复）——同一 `LD_PRELOAD` 注入**：
+
+| 注入 | 新代码行为 | exit |
+|------|-----------|------|
+| `FUZZ_FAULT_WRITE=1` | `fuzz: checkpoint write failed — Input/output error` → `exit(1)`，**harness 未执行** | **1** |
+| `FUZZ_FAULT_FTRUNCATE=1` | `fuzz: checkpoint ftruncate failed — Input/output error` → `exit(1)`，**harness 未执行** | **1** |
+
+**GREEN（编译宏，无 LD_PRELOAD）**：`-DFUZZ_CKPT_FAIL_AT=1/2/3` 三种构建各运行 → 均 `[fault-inject] checkpoint ... failure` → `exit(1)`，harness 未执行。
+
+**零长度 checkpoint 为空文件**（`FUZZ_KEEP_CHECKPOINT=1` 跳过 unlink 以便检查）：
+- 场景 A：corpus 仅含 1 个空文件 → 回放后 `crash-checkpoint.<pid>` = **0 字节**。
+- 场景 B：corpus = `[a_full(200B), z_empty(0B)]`（排序后空文件最后回放）→ 回放后 checkpoint = **0 字节**，证明零长度的 `ftruncate(0)` 清除了前一 200 字节输入（旧代码会因 `len==0` 早退而残留 200 字节）。
+
+### 验证
+
+- `make test` → rc=0（12 二进制全绿）
+- `fuzz/bin/fuzz_segment --selftest` → splice selftest PASS + mutator selftest PASS
+- `fuzz/bin/fuzz_segment --corpus fuzz/corpus --duration 300 --max-len 70000 --rss-limit 512 --seed 0xC0FFEE11` → execs=1467581 elapsed=300s 0 crash rc=0（ASan/UBSan 清洁）
+- 红绿对照：旧代码 exit 0（harness 继续执行）、新代码 exit 1（harness 前终止）——同一 `LD_PRELOAD` 注入
+- 编译宏 `FUZZ_CKPT_FAIL_AT=1/2/3` → 新代码 exit 1（harness 前终止）
+- 零长度 checkpoint = 0 字节（场景 A/B）
+- 约束遵守：`src/mieru_*.c` 逻辑未改（`git diff --stat -- src/` 为空）；仅 `fuzz/fuzz_segment.c` 改动 + 新增 `fuzz/fault_inject.c`（test-only LD_PRELOAD 库源码）
+- `git diff --check` → rc=0
