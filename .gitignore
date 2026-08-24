@@ -7,7 +7,8 @@
 
 # Test / fuzz artifacts
 /tests/bin/
-/corpus/
+/fuzz/bin/
+/fuzz/corpus/
 /crash-*
 *.gcda
 *.gcno
