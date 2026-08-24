@@ -111,3 +111,36 @@ RUN3: PASS=41 FAIL=0 rc=0   错误密码 c2s=238/s2c=0；旧密码 c2s=290/s2c=0
 
 - `make test` 全绿（未改 src/，协议语义不变）；退出后五个端口全部释放、无本轮残留进程。
 - 断言数由 25 增至 41（新增：端口所有权 ×6、relay c2s/s2c ×4、HTTP 零新请求 ×2、worker 退出轮询与日志核对 ×3、模块/客户端指纹等）。
+
+---
+
+# 修复轮 2：e2e 观测与进程身份基建修复（Major 1-4 / Minor 1）
+
+## 修复清单
+
+- **Major 1（relay 自造 EOF / 计数口径 / 停止未排空）**：`tcp_relay.py` 重写停止语义。upstream socket 只在 connect 阶段用 5s 超时，`create_connection` 成功后 `settimeout(None)` 恢复阻塞——服务端静默不再被 relay 自身的 I/O 超时伪装成 EOF；`pipe` 在 `sendall` 成功之后才按实际转发字节计数（收到 ≠ 到达）；每条连接逐方向记录 `eof/reset/timeout/oserror:<errno>` 事件并随计数原子落盘；SIGTERM/SIGINT 处理改为先关监听 socket 停 accept（主循环 accept 重试即 EBADF 退出），再按 `--drain-timeout`（默认 5s）等待全部双向转发线程结束（含停止瞬间新注册的线程），**未排空落 `"stop":"stuck"` 且 exit 3**——`run_e2e.sh` 的 `relay_stop` 对 rc=3 明确记 FAIL，杜绝把"服务端保持连接/延迟响应"误判为真黑洞；rc=0 时落 `"stop":"clean"`。
+- **Major 2（probe 空闲超时可被 dribble 吊死）**：`raw_probe.py` 的 `--read-timeout` 改为 `time.monotonic()` 绝对期限（sendall 完成后起算），每次 `recv` 只设剩余超时——服务端每隔数秒发一字节不再让探测永久挂起；新增 `--max-bytes`（默认 1MB）接收上限，超限以 `outcome=maxbytes` 结束；socket 改 `with` 上下文管理，所有路径保证关闭。`run_e2e.sh` 调用侧加 `timeout 20` 外层兜底：rc=124 记 FAIL（非静默通过），其他非零仍 die（探测基建自身故障）。
+- **Major 3（进程身份与清理）**：删除全机 `pgrep` 前后差集认定。`record_client_pids` 从本轮 SOCKS5/RPC 监听端口直接取 owner，且 `/proc/<pid>/exe` 必须解析为本轮 `MIERU_BIN`（含 `readlink -f` 物理路径与 `(deleted)` 后缀容忍），保存 **PID + starttime（/proc/stat 第 22 字段，剥括号法）+ exe 三元组**；`client_start_checked` 在 `mieru start` 返回后、socks5/RPC readiness 前后反复幂等记录，**readiness 失败路径 die 之前也已记录**，cleanup 不再只靠可能同样失败的 RPC stop；cleanup 开头补记一次（守护进程可能在失败路径之后才绑定端口）；`kill_verified` 杀前复核 starttime+exe 与记录一致（PID 复用误伤防护），杀后轮询等待退出（僵尸以 /proc state 判别，不再被 `kill -0` 误判存活）；`client_stop` 只在 RPC 端口 owner ∈ 本轮客户端集合时才发 RPC stop，否则跳过并留日志；`assert_port_owned_by` 改为 `require_port_owned_by`——**任何所有权不符（含预检后抢占竞态）记 bad 后立即 die**，不再软断言继续执行；每次客户端启动后 socks5/RPC 双端口均做硬校验，reload 后 nginx 端口也重新硬校验。
+- **Major 4（reload/停止 worker 核对不全）**：reload 前用 `pgrep -P master` 记录全部旧 worker PID；reload 后轮询旧代**全部**退出（10s 窗口，僵尸安全），并逐个核对 error_log 中 `worker process <pid> exited with code 0`（退出码 1 仅 notice 级，原 error/signal grep 捕获不到），缺失时把日志实况打进输出再记 FAIL；旧代退完再启动新密码客户端（顺带消除"新密码连接被旧 worker 接住"的竞态）。quit 前同样记录全部存活 worker 到 `QUIT_WORKERS`（不再 `head -1` 只取首个），逐 PID 轮询退出、逐 PID 核对 exit code 0。
+- **Minor 1（客户端版本校验）**：仓库识别改为 `git rev-parse --show-toplevel` 与 `MIERU_SRC` 物理路径比对（worktree/submodule 的 .git 文件形式不再绕过）；dirty 工作树内容无法用 HEAD+vcs.modified 指纹标识——普通模式**始终重建**（日志明示），`MIERU_EXPECT_REV` 强校验模式**直接拒绝** dirty 树；源码缺失但二进制存在时，只有二进制 `vcs.revision` 精确匹配 `MIERU_EXPECT_REV` 且 `vcs.modified=false` 才允许采用并明示日志，否则明确报错给出修复指引。
+
+生产代码（src/）零改动：三轮被测模块 sha256 与修复轮 1 完全相同（`1578702e…bf67`），协议语义不变。
+
+## 针对性微验证（修复机制本身）
+
+- `raw_probe.py` 绝对期限：对每 1.5s 发 1 字节的 dribble 服务端探测，`--read-timeout 4` → `outcome=timeout bytes=3`，实测耗时 4.03s（旧实现会永久挂起）。
+- `tcp_relay.py` 排空失败路径：目标服务端接受后永不响应/关闭，客户端保持连接，SIGTERM → relay 在 2s drain 期限后 `exit=3`，落盘 `{"c2s": 5, "s2c": 0, "stop": "stuck"}`——shell 侧此时记 FAIL，观测截断不再被当黑洞。
+
+## 重跑验证（连续 3 次）
+
+```
+RUN1: PASS=51 FAIL=0 rc=0   错误密码 relay c2s=302/s2c=0 双向 eof stop=clean；旧密码 c2s=306/s2c=0 同；畸形 outcome=eof bytes=0；旧 worker 1897797 exited code 0；quit worker 1898378 退出+日志核对
+RUN2: PASS=51 FAIL=0 rc=0   错误密码 c2s=362/s2c=0；旧密码 c2s=418/s2c=0；畸形 eof/0；旧 worker 1901784 exited code 0；quit worker 1902332 退出+日志核对
+RUN3: PASS=51 FAIL=0 rc=0   错误密码 c2s=233/s2c=0；旧密码 c2s=218/s2c=0；畸形 eof/0；旧 worker 1905744 exited code 0；quit worker 1906300 退出+日志核对
+三轮 module sha256 均为 1578702eb116a59e153a7962190de3cb799467772a38fffc6ce59fafa246bf67（与修复轮 1 相同）
+客户端指纹 c8731463… buildvcs.modified=false（三轮均未触发重建）
+```
+
+- 断言数由 41 增至 51（新增：每客户端 socks5+RPC 所有权 ×8、reload 旧 worker 退出+exit code ×2、reload 后端口所有权 ×1、quit 逐 worker 退出+日志核对 ×2 等；计数 relay 每轮输出 `events` 与 `stop` 状态入日志）。
+- relay 事件证实黑洞语义为真：服务端方向 `s2c` 的结束事件是 `eof`（模块主动静默断开）而非 relay 自造；cleanup 中 RPC owner 已退出时跳过 RPC stop 的日志按预期出现 4 次/轮。
+- 退出后五个端口全部释放、无本轮残留进程；`bash -n` / `py_compile` 通过。
