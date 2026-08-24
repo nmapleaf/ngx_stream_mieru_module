@@ -69,7 +69,7 @@ ngx_stream_mieru_module/
 - 创建：`Makefile`、`config`、`src/ngx_stream_mieru_module.c`
 - 创建：`scripts/fetch-nginx.sh`
 
-- [ ] **步骤 1：nginx 源码获取脚本**
+- [x] **步骤 1：nginx 源码获取脚本**
 
 `scripts/fetch-nginx.sh`：
 
@@ -85,9 +85,9 @@ fi
 echo "build/nginx-$NGINX_VERSION"
 ```
 
-- [ ] **步骤 2：依赖安装说明写入 README.md**：`sudo apt-get install -y build-essential libsodium-dev libpcre2-dev zlib1g-dev curl`，声明支持的 nginx 版本范围 1.25+。
+- [x] **步骤 2：依赖安装说明写入 README.md**：`sudo apt-get install -y build-essential libsodium-dev libpcre2-dev zlib1g-dev curl`，声明支持的 nginx 版本范围 1.25+。
 
-- [ ] **步骤 3：空模块骨架** `src/ngx_stream_mieru_module.c`：
+- [x] **步骤 3：空模块骨架** `src/ngx_stream_mieru_module.c`：
 
 ```c
 #include <ngx_config.h>
@@ -167,7 +167,7 @@ ngx_stream_mieru_content_handler(ngx_stream_session_t *s)
 }
 ```
 
-- [ ] **步骤 4：动态模块 `config` 脚本**
+- [x] **步骤 4：动态模块 `config` 脚本**
 
 ```sh
 ngx_addon_name=ngx_stream_mieru_module
@@ -183,7 +183,7 @@ else
 fi
 ```
 
-- [ ] **步骤 5：Makefile**
+- [x] **步骤 5：Makefile**
 
 ```make
 NGINX_VERSION ?= 1.28.0
@@ -209,11 +209,11 @@ clean:
 	rm -rf build
 ```
 
-- [ ] **步骤 6：验证构建** — 运行 `./scripts/fetch-nginx.sh && make module`，预期 `build/ngx_stream_mieru_module.so` 生成；`objs/ngx_stream_mieru_module.so` 存在且 `ldd` 显示链接 libsodium。
+- [x] **步骤 6：验证构建** — 运行 `./scripts/fetch-nginx.sh && make module`，预期 `build/ngx_stream_mieru_module.so` 生成；`objs/ngx_stream_mieru_module.so` 存在且 `ldd` 显示链接 libsodium。
 
-- [ ] **步骤 7：验证加载** — 用 `build/nginx-install` 临时安装（`cd $NGINX_SRC && make install`），写最小 nginx.conf（`worker_processes 1; events{}; stream { server { listen 18999; mieru on; proxy_pass 127.0.0.1:80; } }`），`nginx -t -c` 通过。当前 handler 恒 `NGX_DECLINED`，流量落到 proxy_pass——此行为符合预期。
+- [x] **步骤 7：验证加载** — 用 `build/nginx-install` 临时安装（`cd $NGINX_SRC && make install`），写最小 nginx.conf（`worker_processes 1; events{}; stream { server { listen 18999; mieru on; proxy_pass 127.0.0.1:80; } }`），`nginx -t -c` 通过。当前 handler 恒 `NGX_DECLINED`，流量落到 proxy_pass——此行为符合预期。
 
-- [ ] **步骤 8：Commit**
+- [x] **步骤 8：Commit**
 
 ```bash
 git add Makefile config src/ scripts/ README.md
@@ -263,18 +263,18 @@ int mieru_pbkdf2_sha256(const uint8_t *password, size_t passlen,
 #endif
 ```
 
-- [ ] **步骤 1：编写失败测试** `tests/test_sha256.c`（main 函数返回非 0 即失败）：
+- [x] **步骤 1：编写失败测试** `tests/test_sha256.c`（main 函数返回非 0 即失败）：
   - SHA-256 标准向量：`""` → `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`；`"abc"` → `ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad`；56 字节边界（padding 跨块）用 `"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"`。
   - HMAC 用 RFC 4231 Test Case 1（key=20×0x0b, data="Hi There"）与 Case 2（key="Jefe"）。
   - PBKDF2 用 `password`/`salt`/1 次/32B → `120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b`，及 2 次迭代向量 `ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43`；再验证 64 次迭代输出长度与稳定性（与 Go `pbkdf2.Key([]byte("password"),[]byte("salt"),64,32,sha256.New)` 生成值对比——该值由任务 2 的 goldvec 生成后回填常量）。
 
-- [ ] **步骤 2：运行测试确认编译/断言失败**（`make -C tests test_sha256 && ./tests/bin/test_sha256`，预期 FAIL）。
+- [x] **步骤 2：运行测试确认编译/断言失败**（`make -C tests test_sha256 && ./tests/bin/test_sha256`，预期 FAIL）。
 
-- [ ] **步骤 3：实现** — 标准 FIPS 180-4 压缩函数（K[64] 常量、rotr、Σ/σ、ch/maj），HMAC 用 blocksize=64 的 ipad/opad；PBKDF2 按 `U_1 = PRF(P, S || INT_32_BE(i))` 迭代异或。注意：每次调用完成后用 `volatile` 清零 ctx（服务端处理密钥材料的基本卫生）。
+- [x] **步骤 3：实现** — 标准 FIPS 180-4 压缩函数（K[64] 常量、rotr、Σ/σ、ch/maj），HMAC 用 blocksize=64 的 ipad/opad；PBKDF2 按 `U_1 = PRF(P, S || INT_32_BE(i))` 迭代异或。注意：每次调用完成后用 `volatile` 清零 ctx（服务端处理密钥材料的基本卫生）。
 
-- [ ] **步骤 4：运行测试确认通过**。
+- [x] **步骤 4：运行测试确认通过**。
 
-- [ ] **步骤 5：Commit** `git add src/mieru_sha256.* tests/test_sha256.c && git commit -m "feat: add SHA-256/HMAC/PBKDF2 primitives"`
+- [x] **步骤 5：Commit** `git add src/mieru_sha256.* tests/test_sha256.c && git commit -m "feat: add SHA-256/HMAC/PBKDF2 primitives"`
 
 ---
 
@@ -286,7 +286,7 @@ int mieru_pbkdf2_sha256(const uint8_t *password, size_t passlen,
 
 设计要点：goldvec **只使用 mieru 导出 API**（`cipher.HashPassword`、`cipher.BlockCipherFromPassword`），外加按"关键协议事实"表复现的 `saltFromTime`（10 行）。向量以 **C 源文件**形式输出（`static const` 数组），测试直接编译，避免在 C 里解析 JSON。
 
-- [ ] **步骤 1：`tools/goldvec/go.mod`**
+- [x] **步骤 1：`tools/goldvec/go.mod`**
 
 ```
 module goldvec
@@ -296,13 +296,13 @@ go 1.20
 require github.com/enfein/mieru/v3 v3.36.0
 ```
 
-- [ ] **步骤 2：实现 main.go**，子命令：
+- [x] **步骤 2：实现 main.go**，子命令：
   - `goldvec key <out.c>`：固定用户名/密码（`alice`/`correct horse battery staple` 等 3 组）、固定 unixTime（如 `1756000000`）→ 输出 hashedPassword、3 个 timeSalt（复现 `t.Round(2m)` + {t-2m,t,t+2m} + `sha256(be64(unix))`）、3 个派生 key；另输出 `password/salt/64/32` 的 PBKDF2 常量（回填任务 1 测试）。
   - `goldvec cipher <out.c>`：用固定 key（key 向量之一）构造 XChaCha20-Poly1305：含显式 nonce 加解密对、**implicit nonce 序列**（首 nonce + 连续 +1 的 5 段密文）、user hint 替换前后期望值。生成后做**自检**：用 `cipher.BlockCipherFromPassword`（非 stateless）对同明文加密，与复现算法结果不一致则退出非 0。
 
-- [ ] **步骤 3：运行生成并目检** `cd tools/goldvec && go run . key ../../tests/vectors/key_vectors.c && go run . cipher ../../tests/vectors/cipher_vectors.c`。
+- [x] **步骤 3：运行生成并目检** `cd tools/goldvec && go run . key ../../tests/vectors/key_vectors.c && go run . cipher ../../tests/vectors/cipher_vectors.c`。
 
-- [ ] **步骤 4：Commit** `git add tools/goldvec tests/vectors && git commit -m "test: add golden vector generator for key and cipher"`
+- [x] **步骤 4：Commit** `git add tools/goldvec tests/vectors && git commit -m "test: add golden vector generator for key and cipher"`
 
 ---
 
@@ -331,8 +331,8 @@ void mieru_derive_key(const uint8_t hashed[MIERU_SHA256_LEN],
                       uint8_t key[MIERU_KEY_LEN]);
 ```
 
-- [ ] **步骤 1：失败测试** — 对向量中每组 (username,password,unixTime) 断言 hashedPassword、3 盐、3 key 逐字节相等；断言 `t % 120` 边界（如 unixTime 恰好整除 120 时 rounded == t）。
-- [ ] **步骤 2：运行确认失败 → 步骤 3：实现（30 行）→ 步骤 4：通过 → 步骤 5：Commit** `git commit -m "feat: add mieru key derivation (PBKDF2, 3 time windows)"`
+- [x] **步骤 1：失败测试** — 对向量中每组 (username,password,unixTime) 断言 hashedPassword、3 盐、3 key 逐字节相等；断言 `t % 120` 边界（如 unixTime 恰好整除 120 时 rounded == t）。
+- [x] **步骤 2：运行确认失败 → 步骤 3：实现（30 行）→ 步骤 4：通过 → 步骤 5：Commit** `git commit -m "feat: add mieru key derivation (PBKDF2, 3 time windows)"`
 
 ---
 
@@ -371,8 +371,8 @@ void mieru_cipher_nonce_user_hint(const char *username, const uint8_t nonce_pref
                                   uint8_t hint[4]);
 ```
 
-- [ ] **步骤 1：失败测试** — 断言：显式 nonce 加解密对；implicit 序列 5 段连续解密与向量一致（验证 increaseNonce 大端 +1、跨字节进位如 `...ff 00 → ...00+1`）；user hint 写入 nonce[20:24]；错误 tag 返回 -1 且不写出明文。
-- [ ] **步骤 2-5：失败 → 实现（libsodium `crypto_aead_xchacha20poly1305_ietf_{encrypt,decrypt}`）→ 通过 → Commit** `git commit -m "feat: add XChaCha20-Poly1305 cipher with implicit nonce and user hint"`
+- [x] **步骤 1：失败测试** — 断言：显式 nonce 加解密对；implicit 序列 5 段连续解密与向量一致（验证 increaseNonce 大端 +1、跨字节进位如 `...ff 00 → ...00+1`）；user hint 写入 nonce[20:24]；错误 tag 返回 -1 且不写出明文。
+- [x] **步骤 2-5：失败 → 实现（libsodium `crypto_aead_xchacha20poly1305_ietf_{encrypt,decrypt}`）→ 通过 → Commit** `git commit -m "feat: add XChaCha20-Poly1305 cipher with implicit nonce and user hint"`
 
 注意：实现 `increaseNonce` 必须与 Go 一致——`for i := 23; i >= 0; i-- { nonce[i]++; if nonce[i] != 0 { break } }`。
 
@@ -394,8 +394,8 @@ void  mieru_replay_free(mieru_replay_cache_t *rc);
 int   mieru_replay_is_dup(mieru_replay_cache_t *rc, const uint8_t key[16]);
 ```
 
-- [ ] **步骤 1：失败测试** — 插入 N=capacity+10 个随机 key，断言：插入中无假阳性；容量触发轮换后旧 key 仍可判重；轮换两次后最旧 key 不再判重（与 Go 行为一致）；重复插入同一 key 返回 1。底层哈希表用开放寻址（16B key 定长，FNV-1a），容量参数化。
-- [ ] **步骤 2-5：失败 → 实现（约 120 行）→ 通过 → Commit** `git commit -m "feat: add replay cache with double-map rotation"`
+- [x] **步骤 1：失败测试** — 插入 N=capacity+10 个随机 key，断言：插入中无假阳性；容量触发轮换后旧 key 仍可判重；轮换两次后最旧 key 不再判重（与 Go 行为一致）；重复插入同一 key 返回 1。底层哈希表用开放寻址（16B key 定长，FNV-1a），容量参数化。
+- [x] **步骤 2-5：失败 → 实现（约 120 行）→ 通过 → Commit** `git commit -m "feat: add replay cache with double-map rotation"`
 
 ---
 
@@ -423,8 +423,8 @@ typedef struct {
 int mieru_socks_read_request(const uint8_t *in, size_t inlen, mieru_socks_request_t *out);
 ```
 
-- [ ] **步骤 1：失败测试** — 用例：IPv4 CONNECT、IPv6 CONNECT、域名 CONNECT（255 字节域名边界）、UDP_ASSOCIATE、坏版本号、截断输入逐字节前缀（对每个合法用例的所有前缀长度断言返回"长度不足"而非崩溃/误解析）。
-- [ ] **步骤 2-5：失败 → 实现 → 通过 → Commit** `git commit -m "feat: add socks5 request parser for session open payload"`
+- [x] **步骤 1：失败测试** — 用例：IPv4 CONNECT、IPv6 CONNECT、域名 CONNECT（255 字节域名边界）、UDP_ASSOCIATE、坏版本号、截断输入逐字节前缀（对每个合法用例的所有前缀长度断言返回"长度不足"而非崩溃/误解析）。
+- [x] **步骤 2-5：失败 → 实现 → 通过 → Commit** `git commit -m "feat: add socks5 request parser for session open payload"`
 
 ---
 
@@ -497,13 +497,13 @@ low-entropy 编解码规则（逐条来自 `docs/protocol.md` 与 `pkg/protocol/
 - 源 chunk 大端序放入低位，逐 bit 沉积到 mask 的 1 位；其余位置填统一 padding bit；解码方从 chunk 0 推断 padding bit 并要求所有 chunk 一致，不一致/模式非法/旋转非法/mask 1 位数与 mode 不符/长度不自洽 → 段非法。
 - 编码只作用于密文体，16 字节 tag 原样跟随且不计入 payload_len；`le_extracted_len` 为编码前密文体长度。
 
-- [ ] **步骤 1：扩展 goldvec** — `goldvec segment <out.c>` 用 Go 的 `metadata.Marshal/Unmarshal` 与 low-entropy 编码路径生成向量：三类 metadata 全类型往返、prefix/payload/suffix 组合、low-entropy 4 模式 × 2 旋转方向 × 尾部长短（整 chunk / 部分 chunk）、mode=0 禁用。**自检**：Go 侧 marshal→unmarshal 往返一致才输出。
-- [ ] **步骤 2：失败测试** — C 侧对每条向量断言 marshal/unmarshal 与编码/解码逐字节一致；外加负向用例（坏 mode、mask 1 位数错误、padding bit 不一致、extracted 与 encoded 长度不自洽 → 返回错误）。
-- [ ] **步骤 3：运行确认失败。**
-- [ ] **步骤 4：实现编解码。**
-- [ ] **步骤 5：运行确认通过。**
-- [ ] **步骤 6：padding 生成器** — 读 `pkg/protocol/padding.go` 的 `newPadding`/`buildRecommendedPaddingOpts`/`asciiPaddingOpts` 的分布（随机数据长度、最小连续 ASCII 长度约束），在 C 侧实现同等分布；用统计性测试断言（10000 样本：长度 ∈ [0,max]，ASCII 模式下可打印字符比例与最小连续长度达标）。**注意：padding 分布不影响互通，但影响抗识别能力，不得退化为全 0。**
-- [ ] **步骤 7：Commit** `git commit -m "feat: add segment/metadata codec with low-entropy encoding and padding"`
+- [x] **步骤 1：扩展 goldvec** — `goldvec segment <out.c>` 用 Go 的 `metadata.Marshal/Unmarshal` 与 low-entropy 编码路径生成向量：三类 metadata 全类型往返、prefix/payload/suffix 组合、low-entropy 4 模式 × 2 旋转方向 × 尾部长短（整 chunk / 部分 chunk）、mode=0 禁用。**自检**：Go 侧 marshal→unmarshal 往返一致才输出。
+- [x] **步骤 2：失败测试** — C 侧对每条向量断言 marshal/unmarshal 与编码/解码逐字节一致；外加负向用例（坏 mode、mask 1 位数错误、padding bit 不一致、extracted 与 encoded 长度不自洽 → 返回错误）。
+- [x] **步骤 3：运行确认失败。**
+- [x] **步骤 4：实现编解码。**
+- [x] **步骤 5：运行确认通过。**
+- [x] **步骤 6：padding 生成器** — 读 `pkg/protocol/padding.go` 的 `newPadding`/`buildRecommendedPaddingOpts`/`asciiPaddingOpts` 的分布（随机数据长度、最小连续 ASCII 长度约束），在 C 侧实现同等分布；用统计性测试断言（10000 样本：长度 ∈ [0,max]，ASCII 模式下可打印字符比例与最小连续长度达标）。**注意：padding 分布不影响互通，但影响抗识别能力，不得退化为全 0。**
+- [x] **步骤 7：Commit** `git commit -m "feat: add segment/metadata codec with low-entropy encoding and padding"`
 
 ---
 
@@ -532,8 +532,8 @@ mieru_user_t *mieru_user_try_decrypt_meta(mieru_user_table_t *t, int hint_mandat
                                           uint8_t plain_meta[32], mieru_cipher_t *recv_out);
 ```
 
-- [ ] **步骤 1：失败测试** — 3 用户表：hint 命中直接定位；篡改 hint 后 `hint_mandatory=1` 拒绝；`hint_mandatory=0` 遍历成功；时间跨越 2 分钟边界后 key 自动轮换仍可解密（用任务 3 的时间窗逻辑 + 可调时钟注入 `uint64_t now` 参数）。
-- [ ] **步骤 2-5：失败 → 实现 → 通过 → Commit** `git commit -m "feat: add server user table with hint lookup and iterate-decrypt fallback"`
+- [x] **步骤 1：失败测试** — 3 用户表：hint 命中直接定位；篡改 hint 后 `hint_mandatory=1` 拒绝；`hint_mandatory=0` 遍历成功；时间跨越 2 分钟边界后 key 自动轮换仍可解密（用任务 3 的时间窗逻辑 + 可调时钟注入 `uint64_t now` 参数）。
+- [x] **步骤 2-5：失败 → 实现 → 通过 → Commit** `git commit -m "feat: add server user table with hint lookup and iterate-decrypt fallback"`
 
 ---
 
@@ -562,8 +562,8 @@ typedef struct {
 } mieru_session_t;
 ```
 
-- [ ] **步骤 1：失败测试（纯内存，无网络）** — 用例：按序交付；乱序（seq 3 先于 2 到达，2 到齐后依次交付）；fragment 重组（同一 seq 的 fragment 0,1 聚齐按序拼接，对应 Go 的 32768 分片路径）；重复 seq 丢弃；窗口为 0 时 s2c 暂停出队；`unack_seq` 推进语义与 `session.go` 的 ack 逻辑一致（逐条对照 Go 源码注释到测试名）。
-- [ ] **步骤 2-5：失败 → 实现 → 通过 → Commit** `git commit -m "feat: add session state machine with reordering and flow control"`
+- [x] **步骤 1：失败测试（纯内存，无网络）** — 用例：按序交付；乱序（seq 3 先于 2 到达，2 到齐后依次交付）；fragment 重组（同一 seq 的 fragment 0,1 聚齐按序拼接，对应 Go 的 32768 分片路径）；重复 seq 丢弃；窗口为 0 时 s2c 暂停出队；`unack_seq` 推进语义与 `session.go` 的 ack 逻辑一致（逐条对照 Go 源码注释到测试名）。
+- [x] **步骤 2-5：失败 → 实现 → 通过 → Commit** `git commit -m "feat: add session state machine with reordering and flow control"`
 
 **注意：** Go 版以 goroutine+channel 驱动，C 版是事件驱动——session 不持有连接，只产出"待发送段队列"和"已重组字节流"两个队列，由 mux（任务 10）与 egress（任务 11）消费。实现前先把 `session.go` 的 `Read`/`Write`/`runInputOnce`/`runOutputOnce` 的状态迁移整理成状态机表（作为本任务步骤 0 的分析笔记附在 commit message）。
 
@@ -606,8 +606,8 @@ int mieru_mux_open_session_resp(mieru_mux_t *m, uint32_t session_id, uint8_t sta
 int mieru_mux_close_session(mieru_mux_t *m, uint32_t session_id);
 ```
 
-- [ ] **步骤 1：失败测试** — 端到端字节级：**用 goldvec 新增 `goldvec stream` 子命令**（Go 侧跑一对内存 pipe 的 client/server underlay，录制 client→server 的原始字节流），C 测试把字节流（含半包：按随机切片分多次 `mieru_mux_input`）喂入，断言回调序列与 Go 侧预期一致（open(sessionID, 目标), data(内容×N), close）；反向用 `mieru_mux_session_write` 生成字节流后由 goldvec 校验 Go 客户端能解开。
-- [ ] **步骤 2-5：失败 → 实现 → 通过 → Commit** `git commit -m "feat: add stream mux with segment reassembly"`
+- [x] **步骤 1：失败测试** — 端到端字节级：**用 goldvec 新增 `goldvec stream` 子命令**（Go 侧跑一对内存 pipe 的 client/server underlay，录制 client→server 的原始字节流），C 测试把字节流（含半包：按随机切片分多次 `mieru_mux_input`）喂入，断言回调序列与 Go 侧预期一致（open(sessionID, 目标), data(内容×N), close）；反向用 `mieru_mux_session_write` 生成字节流后由 goldvec 校验 Go 客户端能解开。
+- [x] **步骤 2-5：失败 → 实现 → 通过 → Commit** `git commit -m "feat: add stream mux with segment reassembly"`
 
 **关键实现约束**（防放大攻击，与 Go 对齐）：
 - 接收缓冲上限：单 metadata 单元 48B（首段 72B）；payload 单元 ≤ 32768+16；缓冲总量设上限（参考 `underlay_stream.go` 的 `readOneSegmentTimeout` 与缓冲行为），超限 → on_protocol_error。
@@ -635,8 +635,8 @@ mieru_egress_action_t mieru_egress_check(const mieru_egress_rule_t *rules,
 
 域名规则在解析后匹配后缀；CIDR 规则对 IPv4/IPv6 做前缀匹配（域名目标在 DNS 解析前只能匹配域名规则——与 Go 行为对齐后写入注释）。UDP_ASSOCIATE 命令：v1 返回拒绝状态码（mieru 状态码表取自 `pkg/protocol/session.go`，核实后写入）。
 
-- [ ] **步骤 1：失败测试** — 规则表：IPv4 CIDR 命中/未命中、IPv6 CIDR、域名后缀（`example.com` 命中 `a.b.example.com` 与 `example.com` 本身，不命中 `notexample.com`）、默认动作兜底、UDP_ASSOCIATE 拒绝。
-- [ ] **步骤 2-5：失败 → 实现 → 通过 → Commit** `git commit -m "feat: add egress ACL policy"`
+- [x] **步骤 1：失败测试** — 规则表：IPv4 CIDR 命中/未命中、IPv6 CIDR、域名后缀（`example.com` 命中 `a.b.example.com` 与 `example.com` 本身，不命中 `notexample.com`）、默认动作兜底、UDP_ASSOCIATE 拒绝。
+- [x] **步骤 2-5：失败 → 实现 → 通过 → Commit** `git commit -m "feat: add egress ACL policy"`
 
 ---
 
@@ -656,12 +656,12 @@ mieru_egress_action_t mieru_egress_check(const mieru_egress_rule_t *rules,
 5. **关闭路径**：`on_close_session` → 关 upstream → 回 closeSessionResponse；下游 EOF/错误 → 关全部会话；upstream 异常 → closeSessionResponse(状态码)。所有协议错误：直接 `ngx_stream_finalize_session(s, NGX_STREAM_OK)`，不回任何字节（黑洞语义）。
 6. **readOneSegmentTimeout 对应**：下游读超时定时器（Go 默认从 `underlay_stream.go` 核实值），超时无数据不断连（Go 行为是 retry），仅用于 idle 会话回收（`session.last_active_ms`）。
 
-- [ ] **步骤 1：实现指令解析与 merge_srv_conf（密码即时哈希并清零明文）。**
-- [ ] **步骤 2：实现 content handler + 下游读事件 + mux 接入。**
-- [ ] **步骤 3：实现 egress connect（静态 IP 目标先行）+ 双向转发。**
-- [ ] **步骤 4：实现 resolver 域名目标、关闭路径、超时定时器。**
-- [ ] **步骤 5：`make module` 编译通过、`nginx -t` 通过。**
-- [ ] **步骤 6：Commit** `git commit -m "feat: wire mieru data plane into nginx stream content handler"`
+- [x] **步骤 1：实现指令解析与 merge_srv_conf（密码即时哈希并清零明文）。**
+- [x] **步骤 2：实现 content handler + 下游读事件 + mux 接入。**
+- [x] **步骤 3：实现 egress connect（静态 IP 目标先行）+ 双向转发。**
+- [x] **步骤 4：实现 resolver 域名目标、关闭路径、超时定时器。**
+- [x] **步骤 5：`make module` 编译通过、`nginx -t` 通过。**
+- [x] **步骤 6：Commit** `git commit -m "feat: wire mieru data plane into nginx stream content handler"`
 
 ---
 
@@ -672,18 +672,18 @@ mieru_egress_action_t mieru_egress_check(const mieru_egress_rule_t *rules,
 
 拓扑：`mieru 客户端(官方) → nginx+模块(127.0.0.1:18999) → 本地目标 HTTP(127.0.0.1:18080)`
 
-- [ ] **步骤 1：准备官方客户端** — `cd /tmp/mieru && go build -o $PWD/bin/ ./cmd/mieru`（若 /tmp/mieru 丢失，用 release v3.36.0）。
-- [ ] **步骤 2：起本地目标** — `python3 -m http.server 18080 --directory tests/integration/www`（放置已知内容文件）。
-- [ ] **步骤 3：起 nginx** — `nginx -c $PWD/tests/integration/nginx.conf`（`worker_processes 1; mieru on; mieru_user alice ...`）。
-- [ ] **步骤 4：起客户端** — `client_config.json` 指向 127.0.0.1:18999，`mieru start` 后 socks5 监听 127.0.0.1:11080。
-- [ ] **步骤 5：断言**：
+- [x] **步骤 1：准备官方客户端** — `cd /tmp/mieru && go build -o $PWD/bin/ ./cmd/mieru`（若 /tmp/mieru 丢失，用 release v3.36.0）。
+- [x] **步骤 2：起本地目标** — `python3 -m http.server 18080 --directory tests/integration/www`（放置已知内容文件）。
+- [x] **步骤 3：起 nginx** — `nginx -c $PWD/tests/integration/nginx.conf`（`worker_processes 1; mieru on; mieru_user alice ...`）。
+- [x] **步骤 4：起客户端** — `client_config.json` 指向 127.0.0.1:18999，`mieru start` 后 socks5 监听 127.0.0.1:11080。
+- [x] **步骤 5：断言**：
   - `curl -x socks5h://127.0.0.1:11080 http://127.0.0.1:18080/known.txt` 输出与文件一致；
   - 大文件（100MB 随机）下载 sha256 一致（覆盖分片与流控）；
   - 并发 50 连接全部成功（覆盖多会话复用）；
   - 错误密码客户端连接被静默关闭且 nginx 无 crash（黑洞语义）；
   - `nginx -s reload` 后新配置生效（改用户密码再连）。
-- [ ] **步骤 6：失败排查用 `docs/operation.md` 的客户端日志 + nginx error_log debug。**
-- [ ] **步骤 7：Commit** `git commit -m "test: add end-to-end interop test with official mieru client"`
+- [x] **步骤 6：失败排查用 `docs/operation.md` 的客户端日志 + nginx error_log debug。**
+- [x] **步骤 7：Commit** `git commit -m "test: add end-to-end interop test with official mieru client"`
 
 ---
 
@@ -693,11 +693,11 @@ mieru_egress_action_t mieru_egress_check(const mieru_egress_rule_t *rules,
 - 创建：`fuzz/fuzz_segment.c`（libFuzzer target：任意字节流 → `mieru_mux_input`，固定用户表与 key）
 - 创建：`fuzz/build.sh`（clang `-fsanitize=fuzzer,address,undefined`）
 
-- [ ] **步骤 1：实现 fuzz target**（解密必然大量失败——这正是要测的路径：解析器对垃圾输入的健壮性；另用合法向量变异作为 seed corpus 以覆盖解密成功后的路径）。
-- [ ] **步骤 2：跑 5 分钟 smoke**，无 crash/oom（设 `-max_len=70000 -rss_limit_mb=512`）。
-- [ ] **步骤 3：跑 `make test` 全量 + 任务 13 互操作，确认全绿。**
-- [ ] **步骤 4：更新 README**（构建、配置、限制：v1 仅 TCP/单 worker）。
-- [ ] **步骤 5：Commit** `git commit -m "test: add libFuzzer target for segment parser; docs: build and config guide"`
+- [x] **步骤 1：实现 fuzz target**（解密必然大量失败——这正是要测的路径：解析器对垃圾输入的健壮性；另用合法向量变异作为 seed corpus 以覆盖解密成功后的路径）。
+- [x] **步骤 2：跑 5 分钟 smoke**，无 crash/oom（设 `-max_len=70000 -rss_limit_mb=512`）。
+- [x] **步骤 3：跑 `make test` 全量 + 任务 13 互操作，确认全绿。**
+- [x] **步骤 4：更新 README**（构建、配置、限制：v1 仅 TCP/单 worker）。
+- [x] **步骤 5：Commit** `git commit -m "test: add libFuzzer target for segment parser; docs: build and config guide"`
 
 ---
 

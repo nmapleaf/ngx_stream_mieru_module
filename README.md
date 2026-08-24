@@ -14,6 +14,10 @@ UDP/无状态模式、多 worker、QUOTA/配额、v2 协议扩展为后续计划
 GPL-3.0。本模块是 mieru 协议的 C 重实现（衍生上游 Go 实现），沿用上游
 许可证，见 [LICENSE](LICENSE)。
 
+> **注意：** 如果以二进制发布包形式捆绑 nginx（BSD-2-Clause）或
+> libsodium（ISC），须在发布物中保留两者的许可证文本。本模块的
+> GPL-3.0 不覆盖这些第三方组件。
+
 ## 依赖
 
 Debian/Ubuntu:
@@ -41,15 +45,23 @@ make module        # 下载 nginx 源码并编译 build/ngx_stream_mieru_module.
 
 ## 配置
 
-在 `nginx.conf` 顶层：
+在 `nginx.conf` 顶层（可直接 `nginx -t` 通过）：
 
 ```nginx
-load_module /path/to/ngx_stream_mieru_module.so;
+worker_processes 1;          # 模块强制单 worker，否则启动失败
+
+events {}
 
 stream {
     server {
         listen 9000;
         mieru on;
+        mieru_user name=alice password=s3cret;
+        # mieru_mtu 1400;                  # 可选，默认 1400
+        # mieru_user_hint_mandatory off;   # 可选，默认 off
+        # mieru_egress_default allow;      # 可选，默认 allow
+        # mieru_egress_deny cidr 10.0.0.0/8;
+        # mieru_egress_deny domain .internal;
         proxy_pass 127.0.0.1:8080;
     }
 }
@@ -57,41 +69,60 @@ stream {
 
 ### 指令
 
-| 指令 | 上下文 | 说明 |
-|------|--------|------|
-| `mieru on\|off` | stream server | 启用 mieru 代理接入；`off` 时该 server 退回普通 stream 代理 |
-| `mieru_username <name>` | stream server | 用户名（对齐上游 `User.Name`） |
-| `mieru_password <pwd>` | stream server | 密码（内存中哈希后即清零，不落盘） |
+| 指令 | 上下文 | 默认 | 说明 |
+|------|--------|------|------|
+| `mieru on\|off` | stream server | `off` | 启用 mieru 代理接入；`off` 时该 server 退回普通 stream 代理 |
+| `mieru_user name=<u> password=<p>` | stream server | —（`on` 时必填） | 用户凭证，可重复声明多对，按声明顺序匹配 |
+| `mieru_mtu <size>` | stream server | `1400` | 段大小上限（字节） |
+| `mieru_user_hint_mandatory on\|off` | stream server | `off` | 为 `on` 时要求 nonce user hint 必须命中已声明用户，否则拒绝 |
+| `mieru_egress_deny cidr\|domain <value>` | stream server | — | 出口拒绝规则，可重复，按配置顺序首命中生效 |
+| `mieru_egress_default allow\|deny` | stream server | `allow` | 无规则命中时的默认出口动作 |
 
 用户名/密码用于 AEAD 密钥派生与 user hint 匹配，语义对齐 mieru v3.36
-`pkg/cipher`。多对 `mieru_username`/`mieru_password` 可在同一 server 内声明，
-按声明顺序匹配。
+`pkg/cipher`。
+
+**关于密码安全：** `mieru_user` 指令在配置解析期即把明文口令哈希为
+`SHA256(password ‖ 0x00 ‖ username)` 并立即清除 `cf->args` 中的口令字节，
+配置结构中仅保存哈希。但 **nginx 配置文件本身仍包含明文口令**——请确保
+配置文件权限仅限管理员可读（`chmod 600 nginx.conf`）。
 
 ## v1 限制
 
 - **仅 TCP**：StreamUnderlay 隐式 nonce 模式；UDP/无状态 nonce 模式为 v2 计划。
-- **单 worker**：协议状态机、防重放缓存与会话表均按单线程事件循环设计；
-  `worker_processes` 应设为 1（多 worker 下每个 worker 独立持有状态，
-  连接需经粘性路由保持到同一 worker，否则跨 worker 会话会丢失）。
+- **单 worker（强制）**：`init_process` 在启动时检查 `worker_processes`，
+  若不为 1 则以 `NGX_LOG_EMERG` 拒绝启动（非“建议设为 1”）。协议状态机、
+  防重放缓存与会话表均按单线程事件循环设计，多 worker 无法工作。
 - **无 idle 超时 / 无 ACK 段 / 无窗口门控**：对齐 Go stream 路径事实。
 - **CONNECT only**：SOCKS 命令仅 `CONNECT` 被会话层接受。
 - **黑洞语义**：错误密码/畸形数据/上游失败均静默丢弃，不回显错误
   （对齐 v1 裁定）。
-- **内存**：单连接防重放缓存容量上限 4 MiB（`MIERU_REPLAY_SERVER_CAPACITY`）。
+- **防重放缓存**：replay 缓存为 **worker 级全局单例**（非单连接），
+  容量 `MIERU_REPLAY_SERVER_CAPACITY = 4,194,304` 条目（16 字节/条），
+  双 map 轮换 + 渐进 rehash 期间内存高水位约 400 MiB。
 - **egress**：DNS hosts map 与规则决策支持，私网/环回预检
   （`rejectPrivateAndLoopbackIPAction`）待引入 per-user 配置后启用。
 
 ## 测试
 
+### 单元测试
+
 ```bash
-make test          # 编译并运行全部单测（含 ASan/UBSan）
+make test          # 编译并运行全部单测（12 个 C 二进制）
 ```
 
-单测覆盖 12 个二进制（key/cipher/segment/mux/session/replay/socks/user/
-egress/replay_security/glue + e2e）。黄金向量由 `make vectors` 从上游
-真实 Go 实现生成。
+默认编译参数为 `-Wall -Wextra -Werror -std=c11 -g`，不含 sanitizer。
+单测覆盖 12 个二进制：`test_sha256`、`test_key`、`test_cipher`、
+`test_segment`、`test_mux`、`test_session`、`test_replay`、`test_socks`、
+`test_user`、`test_egress`、`test_replay_security`、`test_glue`。
+黄金向量由 `tools/goldvec` 从上游真实 Go 实现生成。
 
-### 端到端互操作
+### ASan/UBSan 验证（独立命令）
+
+```bash
+make test CFLAGS="-Wall -Wextra -Werror -std=c11 -g -fsanitize=address,undefined"
+```
+
+### 端到端互操作（独立命令）
 
 ```bash
 cd tests/e2e && ./run_e2e.sh

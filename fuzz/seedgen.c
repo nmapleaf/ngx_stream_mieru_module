@@ -4,6 +4,25 @@
  * (clang -fsanitize=fuzzer) starts from valid encrypted segments and their
  * metadata, covering the decrypt-success paths before mutation exploration.
  *
+ * Seeds are cumulative wire prefixes (seg0, seg0+seg1, seg0+seg1+seg2, ...)
+ * rather than isolated later segments, because the mux uses an implicit nonce
+ * that advances after the first segment — an isolated later segment cannot
+ * decrypt. The full client wire is also emitted as one seed.
+ *
+ * Metadata-only wire vectors (raw plaintext metadata bytes) are included as
+ * small probes; they exercise the unmarshal path directly when mutation
+ * combines them with a nonce prefix.
+ *
+ * Known coverage gap (Major 4): the goldvec stream fixture does not contain
+ * low-entropy (dataC2SLowEntropy / dataS2CLowEntropy) wire segments, and the
+ * low_entropy_vectors are encoded payloads without a full wire frame (nonce +
+ * encrypted metadata). To fuzz low-entropy decode with legally encrypted
+ * input, a custom mutator that decrypts → mutates metadata → re-encrypts
+ * would be needed. This is declared as a known limitation; the low-entropy
+ * decode path is still exercised when mutation flips the protocol byte of a
+ * valid data segment to the low-entropy type, but such inputs will fail AEAD
+ * or metadata validation rather than reaching a valid low-entropy decode.
+ *
  * Usage: seedgen <corpus_dir>
  * Each file is a distinct wire frame the mux can consume as one input. */
 #include <stddef.h>
@@ -50,21 +69,25 @@ int main(int argc, char **argv)
     }
     dir = argv[1];
 
-    /* Stream segment boundaries: each is one writeOneSegment wire frame. */
+    /* Cumulative wire prefixes: seg0, seg0+seg1, seg0+seg1+seg2, ...
+     * An isolated later segment cannot decrypt (implicit nonce has advanced),
+     * so we emit cumulative prefixes that are each a valid wire the mux can
+     * consume incrementally. */
+    offset = 0;
     for (i = 0; i < goldvec_stream_vector.segment_count; i++) {
         char name[64];
-        size_t seg = goldvec_stream_vector.segment_lengths[i];
-        if (offset + seg > goldvec_stream_vector.client_wire_len) {
+        size_t cum = offset + goldvec_stream_vector.segment_lengths[i];
+
+        if (cum > goldvec_stream_vector.client_wire_len) {
             break;
         }
-        snprintf(name, sizeof(name), "stream_seg_%02zu", i);
+        snprintf(name, sizeof(name), "stream_cum_%02zu", i);
         if (write_file(dir, name,
-                       goldvec_stream_vector.client_wire + offset,
-                       seg) != 0) {
+                       goldvec_stream_vector.client_wire, cum) != 0) {
             fprintf(stderr, "seedgen: failed to write %s\n", name);
             return 1;
         }
-        offset += seg;
+        offset = cum;
     }
 
     /* Full client wire as one seed. */
@@ -94,6 +117,23 @@ int main(int argc, char **argv)
         snprintf(name, sizeof(name), "data_meta_%02zu", i);
         if (write_file(dir, name, goldvec_data_meta_vectors[i].wire,
                        sizeof(goldvec_data_meta_vectors[i].wire)) != 0) {
+            fprintf(stderr, "seedgen: failed to write %s\n", name);
+            return 1;
+        }
+    }
+
+    /* Low-entropy encoded payload vectors: these are the low-entropy encoded
+     * payloads (not full wire frames). They serve as probes for the
+     * low-entropy decode path when mutation wraps them with a metadata prefix.
+     * NOTE: these are not legally encrypted — the AEAD layer will reject them
+     * before low-entropy decode runs. True low-entropy wire coverage requires
+     * a custom mutator (see file header). */
+    for (i = 0; i < sizeof(goldvec_low_entropy_vectors) /
+                     sizeof(goldvec_low_entropy_vectors[0]); i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "le_payload_%02zu", i);
+        if (write_file(dir, name, goldvec_low_entropy_vectors[i].encoded_wire,
+                       goldvec_low_entropy_vectors[i].wire_len) != 0) {
             fprintf(stderr, "seedgen: failed to write %s\n", name);
             return 1;
         }

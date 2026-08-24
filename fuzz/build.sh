@@ -10,7 +10,7 @@
 # Usage:
 #   fuzz/build.sh            # build + 5-minute smoke run
 #   fuzz/build.sh build      # build only
-#   fuzz/build.sh run         # run only (requires prior build)
+#   fuzz/build.sh run        # run only (requires prior build)
 #
 # Environment overrides:
 #   CC, CFLAGS, FUZZ_DURATION_SEC (default 300), FUZZ_MAX_EXEC (default 1000000),
@@ -28,11 +28,11 @@ SODIUM_CFLAGS="-I$SODIUM_PREFIX/include"
 SODIUM_LIBS="-L$SODIUM_PREFIX/lib -Wl,-rpath,$SODIUM_PREFIX/lib -lsodium"
 
 FUZZ_DURATION_SEC=${FUZZ_DURATION_SEC:-300}
-FUZZ_MAX_EXEC=${FUZZ_MAX_EXEC:-1000000}
+FUZZ_MAX_EXEC=${FUZZ_MAX_EXEC:-100000000}
 FUZZ_MAX_LEN=${FUZZ_MAX_LEN:-70000}
 FUZZ_RSS_LIMIT_MB=${FUZZ_RSS_LIMIT_MB:-512}
 
-CC_BIN=${CC:-}
+CC_BIN=${CC:-gcc}
 CFLAGS_BIN=${CFLAGS:-"-Wall -Wextra -Werror -std=c11 -g"}
 
 have_clang=0
@@ -49,22 +49,21 @@ build_seedgen() {
         clang $CFLAGS_BIN $SODIUM_CFLAGS -o "$FUZZ_DIR/bin/seedgen" \
             "$FUZZ_DIR/seedgen.c" $SODIUM_LIBS
     else
-        : "${CC_BIN:=gcc}"
         "$CC_BIN" $CFLAGS_BIN $SODIUM_CFLAGS -o "$FUZZ_DIR/bin/seedgen" \
             "$FUZZ_DIR/seedgen.c" $SODIUM_LIBS
     fi
 }
 
 build_libfuzzer() {
-    clang -g -O1 -fsanitize=fuzzer,address,undefined \
-        -fsanitize=fuzzer-no-link \
+    # Use CFLAGS_BIN for strict warnings; sanitizer flags are link-only.
+    clang -g -O1 $CFLAGS_BIN \
+        -fsanitize=fuzzer,address,undefined \
         $SODIUM_CFLAGS \
         -o "$FUZZ_DIR/bin/fuzz_segment" \
         "$FUZZ_DIR/fuzz_segment.c" $CORE_SRCS $SODIUM_LIBS
 }
 
 build_standalone() {
-    : "${CC_BIN:=gcc}"
     "$CC_BIN" $CFLAGS_BIN -DFUZZ_STANDALONE -fsanitize=address,undefined \
         $SODIUM_CFLAGS \
         -o "$FUZZ_DIR/bin/fuzz_segment" \
@@ -75,6 +74,8 @@ gen_corpus() {
     rm -rf "$FUZZ_DIR/corpus"
     mkdir -p "$FUZZ_DIR/corpus"
     "$FUZZ_DIR/bin/seedgen" "$FUZZ_DIR/corpus" >&2
+    # Corpus files are sorted by name at load time in the standalone driver
+    # (qsort) for deterministic ordering.
 }
 
 do_build() {
@@ -98,13 +99,15 @@ do_run() {
             -max_total_time="$FUZZ_DURATION_SEC" \
             "$FUZZ_DIR/corpus"
     else
-        echo "fuzz/build.sh: running standalone driver (execs=$FUZZ_MAX_EXEC, duration=${FUZZ_DURATION_SEC}s)..." >&2
+        echo "fuzz/build.sh: running standalone driver (duration=${FUZZ_DURATION_SEC}s, execs=$FUZZ_MAX_EXEC, max_len=$FUZZ_MAX_LEN, rss=${FUZZ_RSS_LIMIT_MB}MB)..." >&2
         ASAN_OPTIONS=abort_on_error=1:halt_on_error=1 \
         UBSAN_OPTIONS=halt_on_error=1 \
         "$FUZZ_DIR/bin/fuzz_segment" \
             --corpus "$FUZZ_DIR/corpus" \
             --execs "$FUZZ_MAX_EXEC" \
-            --duration "$FUZZ_DURATION_SEC"
+            --duration "$FUZZ_DURATION_SEC" \
+            --max-len "$FUZZ_MAX_LEN" \
+            --rss-limit "$FUZZ_RSS_LIMIT_MB"
     fi
 }
 

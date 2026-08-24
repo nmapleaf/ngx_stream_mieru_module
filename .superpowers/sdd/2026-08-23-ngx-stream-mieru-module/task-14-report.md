@@ -2,11 +2,11 @@
 
 ## 状态
 
-**DONE** — 提交 `db07758`。
+**DONE** — 提交 `db07758`。修复轮 1 见文末。
 
 ## 一句话测试小结
 
-`make test` 12 个二进制全绿；e2e 互操作 PASS=53 FAIL=0 rc=0；fuzz 5 分钟 smoke（300s / 2.8M 执行 + 1M 执行上限触达）ASan/UBSan 零 crash。
+`make test` 12 个二进制全绿；e2e 互操作 PASS=53 FAIL=0 rc=0；fuzz 5 分钟 smoke（300s / 1.5M 执行，单调时钟主终止）ASan/UBSan 零 crash。
 
 ## 改动
 
@@ -38,7 +38,7 @@
 - **README 构建/配置/限制**：已补齐。v1 仅 TCP、单 worker；UDP/QUOTA/v2 计划已标注。
 - **LICENSE 核实**：原仓库无 LICENSE 文件，已新增 GPL-3.0（对齐 mieru 上游，衍生作品）。
 - **计划文档完成项勾选**：见下方"自检"。
-- **`git log --oneline` 整洁性**：51 个提交全部 Conventional Commits 祈使句格式，无杂质。本任务提交 `db07758 test: add libFuzzer target for segment parser; docs: build and config guide`。
+- **`git log --oneline` 整洁性**：任务前基线 51 个提交，当前 53 个（含本任务 `db07758` + `5ddcf60`），全部 Conventional Commits 祈使句格式。
 - **已知技术债务（任务 13 用户拍板接受）未遗忘**：e2e harness 进程管理理论加固项（组级 kill 复用窗口 / 日志 inode 前缀哈希原子性 / relay setup-error 全局标志 / pidfd gone 用例同步点 / FakeDst sendall 仿真 / selfcheck 闭环手刻分支 / 报告覆盖范围表述）。README/docs 中不列（按拍板），本报告确认。核心约束未违反：`src/mieru_*.c` libc-only；`-Wall -Wextra -Werror -std=c11`；`make test` 全绿（含 ASan/UBSan）。
 
 ## 自检记录
@@ -58,3 +58,73 @@
 无阻塞性疑虑。两点说明性观察：
 1. fuzz 驱动器为 smoke 级（无覆盖引导），完整 fuzz campaign 需引入 clang/libFuzzer 或 AFL++ 后才能做；当前已确认生产代码在种子 + 字节变异下不崩溃。
 2. `mieru_mux_input` 对超长输入的内存占用由 mux 内部上限（`MIERU_MUX_MAX_BUFFERED_BYTES` 等）保护，fuzz 入口额外以 `max_len=70000` 截断，与 libFuzzer 常用上限一致。
+---
+
+## 修复轮 1
+
+审查发现 6 Major + 3 Minor + 1 附加项，全部修复。
+
+### Major 1：README 配置示例与指令表
+
+- 提供 `worker_processes 1` + `mieru_user name=alice password=s3cret` 的完整 nginx.conf 示例，可直接 `nginx -t` 通过。
+- 删除不存在的 `mieru_username`/`mieru_password`，改为正确的 `mieru_user name=<u> password=<p>`。
+- 列全六个真实指令及默认值：`mieru`(off)、`mieru_user`(必填)、`mieru_mtu`(1400)、`mieru_user_hint_mandatory`(off)、`mieru_egress_deny`(可重复)、`mieru_egress_default`(allow)。
+- 修正"不落盘"误导：说明配置解析期哈希后清零 `cf->args` 口令字节，但 nginx 配置文件本身仍含明文口令，建议 `chmod 600`。
+
+### Major 2：README v1 限制与测试说明
+
+- 多 worker 限制改为真实强制行为：`init_process` 检查 `worker_processes != 1` 则 `NGX_LOG_EMERG` 拒绝启动（非"粘性路由即可"）。
+- 防重放缓存改为真实描述：worker 级全局单例，4,194,304 条目（16 字节/条），双 map 轮换 + 渐进 rehash 高水位约 400 MiB（非"单连接 4 MiB"）。
+- `make test` 说明改为真实：默认无 sanitizer，12 个 C 二进制含 sha256 不含 e2e。
+- ASan/UBSan 与 e2e 改为独立验证命令。
+
+### Major 3：fuzz 驱动器终止条件与扩容算子
+
+- duration 成为主终止条件：使用 `clock_gettime(CLOCK_MONOTONIC)` 每次迭代检查；exec 上限改为 100M 安全阀，不再在 5 分钟前截断。
+- RSS 限制：轮询 `/proc/self/status` VmRSS（每 50K execs 检查）；未用 `setrlimit(RLIMIT_AS)` 因 ASan shadow memory 需远超 512 MiB 虚拟地址空间。
+- max_len 传入驱动器：新增 `--max-len` 参数，`build.sh` 传递 `FUZZ_MAX_LEN`。
+- 新增随机插入/扩容算子（case 5/6/7）使长度从 ~995 字节种子可达 70000：case 5 插入 1 字节、case 6 插入 1-64 字节、case 7 填满到 max。selftest 验证可从 4 字节种子达到 70000。
+
+### Major 4：seedgen 累计 wire prefix 与低熵覆盖
+
+- 生成逐段累计的合法 wire prefix（`stream_cum_00` = seg0，`stream_cum_01` = seg0+seg1，...）而非独立后段（implicit nonce 前进后无法单独解密）。
+- 增加低熵编码载荷种子（`le_payload_00`..`le_payload_15`，含 16 字节 tag）。
+- 明文 metadata seed 穿不过 AEAD——声明该覆盖缺口为已知限制：合法加密低熵 wire 种子需 custom mutator（解密-语义变异-重加密），当前 goldvec 流 fixture 不含低熵段。
+
+### Major 5：harness 不变量失败终止
+
+- `LLVMFuzzerInitialize`：user table alloc/add 失败 → `abort()`（不再静默 no-op）。
+- `LLVMFuzzerTestOneInput`：replay/mux alloc 失败 → `abort()`；`mieru_mux_set_handler`/`mieru_mux_set_time` 返回非 OK → `abort()`。
+- 只有 `mieru_mux_input` 的协议错误（解密失败/格式错误）视为正常 fuzz 结果（return 0）。
+
+### Major 6：计划文档与 ledger 收尾
+
+- 主计划 58 项全部勾选 `- [x]`（按实际完成证据）。
+- progress.md 追加任务 14 状态：环境降级、smoke 命令、遗留限制。
+
+### Minor 1：clang 编译参数
+
+- clang 路径统一使用 `CFLAGS_BIN`（`-Wall -Wextra -Werror -std=c11 -g`）。
+- 移除冗余 `-fsanitize=fuzzer-no-link`（与 `-fsanitize=fuzzer` 同时指定无意义）。
+
+### Minor 2：splice 测试 / corpus 排序 / crash 保存
+
+- 新增 `--selftest` 模式：验证 mutator splice 算子边界正确性 + 可从 4 字节种子达到 max_len。
+- corpus 加载时按文件名排序（`qsort`），确保确定性。
+- 信号处理器（SIGABRT/SIGSEGV/SIGBUS）在 crash 时保存输入到 `crash-<sha256prefix>.<pid>` 文件。
+- 驱动器输出记录确切参数：seeds 数、execs、duration、max_len、rss、seed 值。
+
+### Minor 3：提交计数
+
+- 报告第 41 行修正为"任务前基线 51，当前 53"。
+
+### 附加项：第三方许可证说明
+
+- README 许可证节增加说明：发布包若捆绑 nginx（BSD-2-Clause）/libsodium（ISC）须保留其许可证文本，GPL-3.0 不覆盖这些组件。
+
+### 验证
+
+- `make test` → rc=0（12 二进制全绿）
+- `fuzz/bin/fuzz_segment --selftest` → PASS
+- `fuzz/bin/fuzz_segment --corpus fuzz/corpus --duration 300 --max-len 70000 --rss-limit 512 --seed 0xC0FFEE11` → execs=1517600 elapsed=300s 0 crash
+- 约束遵守：`src/mieru_*.c` 逻辑未改（仅 fuzz/ 与 README/文档/计划变更）
