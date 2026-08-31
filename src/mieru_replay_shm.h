@@ -105,7 +105,8 @@
 #define MIERU_REPLAY_SHM_MIN_BUCKETS        64u /* 每 shard 最小桶数（偶数） */
 
 /* 注入的锁操作表：caller 装配 64 项（任务 3：ctx=shard 锁槽，
- * lock/unlock 转调 ngx_shmtx_lock/unlock；测试：no-op）。 */
+ * lock/unlock 转调 ngx_shmtx_lock/unlock；线程测试：进程内
+ * pthread mutex；单测与红绿变体：no-op）。 */
 typedef struct mieru_replay_lock {
     void *ctx;
     void (*lock)(void *ctx);
@@ -138,10 +139,13 @@ int mieru_replay_shm_format(void *block, size_t shm_size,
  * 描述符线程归属契约：描述符不跨线程/进程共享——并发或跨 worker
  * 场景每线程/每进程对同一内存 block 各 open 一个独立描述符；共享
  * 的只是 block 与调用方注入的锁实现（锁实现自身必须可并发：
- * pthread_mutex / ngx_shmtx 均满足）。描述符内含每次 check 读写的
- * 诊断字段（last_check_probes），跨线程共享同一描述符构成数据竞争。
- * 跨进程共享 block 时锁的 ctx 不得携带指针（指针跨进程无意义）——
- * 任务 3 按 shard 索引定址 shm 内保留槽。 */
+ * 线程测试使用进程内 pthread mutex；跨 worker 使用 ngx_shmtx
+ * （或显式 PTHREAD_PROCESS_SHARED 的共享 mutex））。描述符内含
+ * 每次 check 读写的诊断字段（last_check_probes），跨线程共享同一
+ * 描述符构成数据竞争。
+ * 跨进程共享 block 时锁的 ctx 不得依赖另一个进程地址空间中的指针
+ * （可指向本进程装配的锁包装对象）——任务 3 按 shard 索引定址 shm
+ * 内保留槽。 */
 mieru_replay_shm_t *mieru_replay_shm_open(void *block, size_t shm_size,
                                           mieru_replay_lock_t *locks);
 
