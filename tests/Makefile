@@ -22,6 +22,10 @@ run: $(TESTS)
 # malloc 故障注入宏），不能再链接 CORE_SRCS 中的 mieru_replay.c。
 bin/test_replay_security: override CORE_SRCS := $(filter-out ../src/mieru_replay.c,$(CORE_SRCS))
 
+# test_replay_shm 同样用 #include 方式编译 mieru_replay_shm.c（内部可见性 +
+# calloc/open/read 故障注入宏），不能再链接 CORE_SRCS 中的 mieru_replay_shm.c。
+bin/test_replay_shm: override CORE_SRCS := $(filter-out ../src/mieru_replay_shm.c,$(CORE_SRCS))
+
 # test_mux directly includes the generated static stream fixture. Linker
 # wrappers let it inject independent wall/monotonic clocks while still calling
 # the real replay implementation.
