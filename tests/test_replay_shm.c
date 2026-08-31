@@ -1,47 +1,60 @@
-/* Tests for src/mieru_replay_shm.c：共享内存防重放表核心。
+/* Tests for src/mieru_replay_shm.c：共享内存防重放表核心（方案 A 两半区
+ * eager 清除版）。
  * 通过 #include 实现文件获得内部可见性（shard 定址、哈希、故障注入），
  * 沿用 test_replay_security.c 的宏替换故障注入约定。
  * main() returns non-zero on failure.
  *
- * 覆盖（简报 10 项 + 平移 + 生命周期）：
- *   M.  API 数学：buckets() 换算与逆运算、最小规模。
+ * 覆盖（简报 10 项 + 平移 + 生命周期 + 修复轮 1 审查项）：
+ *   M.  API 数学：buckets() 换算（含向下取偶）与逆运算、最小规模。
  *   L.  format/open 生命周期：urandom fail-closed（open 失败 / read 失败 /
  *       种子为 0）、header 校验矩阵（magic/version/shard_count/bps/
  *       interval/seed）、对齐要求、locks 装配校验、close(NULL)、
  *       open OOM、check(NULL) fail-closed。
+ *   V.  【Important 3】open 显式拒绝 interval==0 的 header；open 后篡改
+ *       magic/version/buckets_per_shard/interval/seed 各一次，check()
+ *       轻量复核 fail-closed 全返回 1；复原后表功能恢复。
  *   1.  新 key → 0；同 key → 1（EmptyTag 路径，TCP 语义）。
  *   2.  tag 真值表四行（replay.go:112-128 逐字：同签名+不同非空 tag 判重、
  *       同 tag 放行——反直觉，勿"修正"）。
- *   3.  查-插顺序：current 命中不重复插入（fill 不变，Sizes 语义）；
- *       previous 命中先插入 current 再返回（晋升，fill 恰 +1，对齐 Go）。
- *   4.  容量轮换：灌满 current 代 → fill 达阈值 → 下一次 check 自动轮换，
- *       旧代仍可查。
+ *   3.  查-插顺序：current 半区命中不重复插入（fill 不变）；previous 半区
+ *       命中先插入 current 再返回（晋升，fill 恰 +1，对齐 Go）。
+ *   4.  容量轮换：灌满 current 半区 → fill 达阈值 → 下一次 check 自动轮换
+ *       （新 current 半区 eager 清除），旧代所在 previous 半区仍可查。
  *   5.  到期轮换：假时钟越过 expire_sec[cur] → 触发轮换；持续再现的 key
  *       永远判重（Go 晋升语义）；静默 2 窗口的 key 恰好老化放行。
- *   6.  双过期：now > expire_sec[cur] + interval → gen += 2（fill 清零），
- *       两代全死，刚记录过的 key 再次放行（对齐 v1 头注释的 fail 语义）；
- *       mod-4 回绕（gen 3 → 双过期 → 1 类路径由 7 覆盖，此处覆盖
- *       0 → 2 → 0）。
- *   7.  mod-4 回绕：连续 5 次轮换后 live 判断仍正确；同时固化 mod-4
- *       标签的"复活"语义（4 窗口前静默 key 的标签重回 cur——比 Go 2
- *       窗口更严，偏差方向为拒，见 mieru_replay_shm.h 头注释）。
+ *   6.  双过期：now > expire_sec[cur] + interval → gen += 2（fill 清零，
+ *       两半区都 eager 清除），刚记录过的 key 再次放行；mod-4 回绕
+ *       （gen 2 → 双过期 → 0）。
+ *   7.  mod-4 回绕：连续 6 次轮换后 live 判断仍正确；eager 清除消解旧
+ *       惰性标签的"复活"歧义——条目寿命恰 2 窗口，跨回绕无复活。
  *   8.  shard 均匀性：256k 随机 key（简报写 100k，但 100k/64≈1562 时
  *       Poisson σ/μ≈2.5%，max/min<1.2 的断言会以 ~1%/次概率翻车；
  *       256k 把方差压到 σ/μ≈1.6%，失败概率 <1e-6，断言阈值不变），
  *       最大/最小 shard fill 比 < 1.2。
- *   9.  满表路径：shard 两代皆活（64 槽 100% live）→ previous 命中不触发
- *       轮换；两代均未命中 → 强制轮换后插入；极端构造下查插不崩溃、
- *       不死循环（全程有界）。
+ *   9.  【Minor 1 重写】满半区路径：每轮把 current 半区真实灌到阈值
+ *       （重建满表状态），断言返回值/gen/fill/探测数；触发 key 引起
+ *       容量轮换；8 轮循环跨两次 mod-4 回绕；跨窗口判重保持、两窗
+ *       前条目老化。
  *   10. 种子在 header：两个 open 同一 block 的描述符判重结果一致，
  *       且互相可见对方插入。
+ *   11. 【Critical 配套】探测计数：多轮轮换（时间+容量驱动交替）+ 持续
+ *       灌新 key 的满表循环下，断言每一次 check 探测数
+ *       ≤ MAX_PROBES_PER_CHECK（= 3×半区容量 = 96：current 查找、插入
+ *       扫描、previous 查找各至多扫满一个半区——eager 清除保证 virgin
+ *       常存、扫描必以 virgin 终止），证明旧惰性设计"virgin 耗尽后
+ *       单次 check 全 shard 扫描"的 DoS 面已消除。
+ *   P1. 【Important 1 回归】previous 命中（晋升）后，后续流量触发轮换，
+ *       再次重放仍拒绝——rotate-first 重排后该路径自然消解。
+ *   N.  【Important 2】人工构造 current 半区物理占满（无 virgin）且
+ *       fill=0、未到期的理论不可达状态：无槽可插 → fail-closed 返回 1。
  *   F.  seed 随机性平移（test_replay_security F）：两次 format 种子
  *       互异且非 0。
  *
  * 平移说明：test_replay.c / test_replay_security.c 的容量轮换、到期轮换、
  * 双过期、种子随机性语义用例已并入 4/5/6/F；其探测上限、渐进 rehash、
  * OOM 降级用例绑定 v1 的进程内双 map 机制（固定块 shm 无运行期分配、
- * 无 rehash、探测以整 shard 一圈为硬上限），由 9 的满表路径承担对应的
- * "工作量有界、fail 方向正确"验证。 */
+ * 无 rehash），由 9/11 的满表循环与探测有界断言承担对应的"工作量有界、
+ * fail 方向正确"验证。 */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -124,9 +137,14 @@ static void check_true(const char *name, int cond) {
 
 /* ---- 测试基建：no-op 锁、malloc 后备块、假时钟 ---- */
 
-#define INTERVAL 10u  /* 测试用小间隔（生产侧任务 3 接 360） */
-#define BPS_SMALL 64u /* 轮换/满表用：threshold = 48 */
-#define BPS_BIG 8192u /* 均匀性用：threshold = 6144 > 256k/64+3σ */
+#define INTERVAL 10u   /* 测试用小间隔（生产侧任务 3 接 360） */
+#define BPS_SMALL 64u  /* 半区 32，阈值 24：轮换/满表用 */
+#define BPS_BIG 16384u /* 半区 8192，阈值 6144 > 256k/64+3σ：均匀性用 */
+#define HALF_SMALL (BPS_SMALL / 2u)
+/* 单次 check 探测数上界（本测试定义的常数）：current 查找 + current
+ * 插入扫描 + previous 查找各至多扫满一个半区（eager 清除保证 virgin
+ * 终止，不可能更差）。 */
+#define MAX_PROBES_PER_CHECK (3u * HALF_SMALL) /* = 96 */
 
 static void noop_lock(void *ctx) { (void)ctx; }
 
@@ -176,10 +194,6 @@ static void make_key(uint64_t i, uint8_t key[16]) {
     memcpy(key + 8, &b, 8);
 }
 
-static uint64_t home_of(uint64_t seed, const uint8_t key[16], uint64_t bps) {
-    return signature_of(seed, key) % bps;
-}
-
 /* 收集 n 个落在 want shard 的 key（期望候选量 ≈ 64n）。 */
 static uint64_t collect_shard_keys(uint64_t seed, uint32_t want, int n,
                                     uint8_t out[][16], uint64_t start) {
@@ -195,35 +209,9 @@ static uint64_t collect_shard_keys(uint64_t seed, uint32_t want, int n,
     return i;
 }
 
-/* 收集同 shard 且 home 槽互异的 key（test 7 保僵尸不被覆盖用）。 */
-static uint64_t collect_shard_keys_distinct_home(uint64_t seed, uint32_t want,
-                                                 uint64_t bps, int n,
-                                                 uint8_t out[][16],
-                                                 uint64_t start) {
-    uint64_t i = start;
-    int got = 0;
-    while (got < n) {
-        uint64_t h;
-        int dup = 0;
-        int j;
-        make_key(i, out[got]);
-        if (shard_of(seed, out[got]) != want) {
-            i++;
-            continue;
-        }
-        h = home_of(seed, out[got], bps);
-        for (j = 0; j < got; j++) {
-            if (home_of(seed, out[j], bps) == h) {
-                dup = 1;
-                break;
-            }
-        }
-        if (!dup) {
-            got++;
-        }
-        i++;
-    }
-    return i;
+/* 探测数有界断言（BPS_SMALL 表专用）。 */
+static void check_probes(const char *name, const mieru_replay_shm_t *t) {
+    check_true(name, t->last_check_probes <= MAX_PROBES_PER_CHECK);
 }
 
 /* ---- M：API 数学 ---- */
@@ -231,7 +219,7 @@ static uint64_t collect_shard_keys_distinct_home(uint64_t seed, uint32_t want,
 static void test_api_math(void) {
     const uint64_t min_size =
         SHM_FIXED_BYTES + 1024u * MIERU_REPLAY_SHM_MIN_BUCKETS; /* 69672 */
-    uint64_t bps_list[] = {64, 65, 1021, 8192};
+    uint64_t bps_list[] = {64, 66, 1022, 8192}; /* 恒偶数 */
     size_t i;
 
     check_u64("M: buckets(0)", mieru_replay_shm_buckets(0), 0);
@@ -239,11 +227,15 @@ static void test_api_math(void) {
     check_u64("M: buckets(SHM_FIXED)", mieru_replay_shm_buckets(SHM_FIXED_BYTES), 0);
     check_u64("M: buckets(min-1)", mieru_replay_shm_buckets((size_t)(min_size - 1)), 0);
     check_u64("M: buckets(min)", mieru_replay_shm_buckets((size_t)min_size), 64);
+    /* 奇数推导值向下取偶：min+1023 → 64；min+1024 → 65 → 64。 */
     check_u64("M: buckets(min+1023)",
               mieru_replay_shm_buckets((size_t)(min_size + 1023)), 64);
-    check_u64("M: buckets(min+1024)",
-              mieru_replay_shm_buckets((size_t)(min_size + 1024)), 65);
-    check_u64("M: buckets(1m)", mieru_replay_shm_buckets(1u << 20), 1019);
+    check_u64("M: buckets(min+1024) rounds to even",
+              mieru_replay_shm_buckets((size_t)(min_size + 1024)), 64);
+    check_u64("M: buckets(min+2048)",
+              mieru_replay_shm_buckets((size_t)(min_size + 2048)), 66);
+    /* (1m - 4136)/1024 = 1019 → 取偶 1018。 */
+    check_u64("M: buckets(1m)", mieru_replay_shm_buckets(1u << 20), 1018);
     for (i = 0; i < sizeof(bps_list) / sizeof(bps_list[0]); i++) {
         uint64_t bps = bps_list[i];
         size_t sz = block_size_for(bps);
@@ -332,7 +324,7 @@ static void test_format_open_lifecycle(void) {
     check_int("L: validate bad shard_count",
               mieru_replay_shm_format(block, sz, INTERVAL, 0), -1);
     h->shard_count = MIERU_REPLAY_SHM_SHARDS;
-    h->buckets_per_shard = BPS_SMALL + 1;
+    h->buckets_per_shard = BPS_SMALL + 2;
     check_int("L: validate bad bps",
               mieru_replay_shm_format(block, sz, INTERVAL, 0), -1);
     h->buckets_per_shard = BPS_SMALL;
@@ -381,6 +373,63 @@ static void test_format_open_lifecycle(void) {
     mieru_replay_shm_close(NULL); /* NULL 安全 */
     check_int("L: format re-init ok",
               mieru_replay_shm_format(block, sz, INTERVAL, 1), 0);
+    free(block);
+}
+
+/* ---- V：open 拒绝零 interval + open 后篡改复核（Important 3） ---- */
+
+static void test_open_validation_and_tamper(void) {
+    void *block = make_block(BPS_SMALL);
+    size_t sz = block_size_for(BPS_SMALL);
+    struct shm_header *h = (struct shm_header *)block;
+    mieru_replay_shm_t *t;
+    uint8_t k[6][16];
+    uint64_t seed0;
+    int i;
+
+    check_int("V: format", mieru_replay_shm_format(block, sz, INTERVAL, 1), 0);
+    seed0 = h->seed;
+
+    /* open 显式拒绝 expire_interval_sec==0 的 header（篡改后复原）。 */
+    h->expire_interval_sec = 0;
+    check_true("V: open zero interval -> NULL",
+               mieru_replay_shm_open(block, sz, g_locks) == NULL);
+    h->expire_interval_sec = INTERVAL;
+
+    t = mieru_replay_shm_open(block, sz, g_locks);
+    check_true("V: open ok", t != NULL);
+    for (i = 0; i < 6; i++) {
+        make_key((uint64_t)(70000 + i), k[i]);
+    }
+    check_int("V: baseline fresh", mieru_replay_shm_check(t, k[0], 0, 0), 0);
+
+    /* open 后逐项篡改 header：check() 轻量复核 fail-closed，全返回 1。
+     * 篡改期间复核先于锁与写路径 → 未插入任何条目，复原后同 key 仍新。 */
+    h->magic = 0xdeadbeef;
+    check_int("V: tampered magic -> 1",
+              mieru_replay_shm_check(t, k[1], 0, 0), 1);
+    h->magic = MIERU_REPLAY_SHM_MAGIC;
+    h->layout_version = 1; /* 旧版本号亦不兼容 */
+    check_int("V: tampered version -> 1",
+              mieru_replay_shm_check(t, k[2], 0, 0), 1);
+    h->layout_version = MIERU_REPLAY_SHM_VERSION;
+    h->buckets_per_shard = BPS_SMALL + 2;
+    check_int("V: tampered bps -> 1",
+              mieru_replay_shm_check(t, k[3], 0, 0), 1);
+    h->buckets_per_shard = BPS_SMALL;
+    h->expire_interval_sec = INTERVAL + 1;
+    check_int("V: tampered interval -> 1",
+              mieru_replay_shm_check(t, k[4], 0, 0), 1);
+    h->expire_interval_sec = INTERVAL;
+    h->seed = 0;
+    check_int("V: tampered seed -> 1",
+              mieru_replay_shm_check(t, k[5], 0, 0), 1);
+    h->seed = seed0;
+
+    /* 复原后表功能恢复：篡改期用过的 key 仍是新 key。 */
+    check_int("V: restored fresh", mieru_replay_shm_check(t, k[5], 0, 0), 0);
+    check_int("V: restored dup", mieru_replay_shm_check(t, k[5], 0, 0), 1);
+    mieru_replay_shm_close(t);
     free(block);
 }
 
@@ -439,7 +488,7 @@ static void test_truth_table(void) {
     /* existing EmptyTag / new 非 empty → 判重。 */
     check_int("2: empty/A row: existing empty dup",
               mieru_replay_shm_check(t, kb, 100, 0), 1);
-    /* Kc：A/A 幂等放行（current 命中不插入、不改存储 tag）。 */
+    /* Kc：A/A 幂等放行（current 半区命中不插入、不改存储 tag）。 */
     check_int("2: Kc fresh with tag 300",
               mieru_replay_shm_check(t, kc, 300, 0), 0);
     check_int("2: Kc same tag allowed again",
@@ -450,7 +499,7 @@ static void test_truth_table(void) {
     free(block);
 }
 
-/* ---- 3：查-插顺序（Sizes 语义：fill = current 代插入数） ---- */
+/* ---- 3：查-插顺序（fill = current 半区插入数） ---- */
 
 static void test_lookup_insert_order(void) {
     void *block = make_block(BPS_SMALL);
@@ -470,26 +519,26 @@ static void test_lookup_insert_order(void) {
 
     check_int("3: insert k1", mieru_replay_shm_check(t, k1, 0, 0), 0);
     check_u64("3: fill after insert", s->fill, 1);
-    /* current 命中：直接返回，不重复插入（Go current 命中分支）。 */
+    /* current 半区命中：直接返回，不重复插入（Go current 命中分支）。 */
     check_int("3: current hit dup", mieru_replay_shm_check(t, k1, 0, 0), 1);
     check_u64("3: fill unchanged on current hit", s->fill, 1);
     check_u64("3: gen still 0", s->gen, 0);
 
-    /* now=1 > expire_sec[0]=0 → 该 check 触发到期轮换（gen 0→1），
-     * 随后插入 drv。 */
+    /* now=1 > expire_sec[0]=0 → 该 check 触发到期轮换（gen 0→1，
+     * 新 current 半区 half[1] eager 清除），随后插入 drv。 */
     check_int("3: driver triggers rotation",
               mieru_replay_shm_check(t, drv, 0, 1), 0);
     check_u64("3: gen rotated", s->gen, 1);
     check_u64("3: fill after rotation+insert", s->fill, 1);
     check_u64("3: expire_sec[1]", s->expire_sec[1], 1 + INTERVAL);
 
-    /* k1 现处 previous：先插入 current（晋升）再查 previous → 判重，
-     * fill 恰 +1（对齐 Go：current[k]=tag 先执行，previous 命中后
-     * 条目留在 current）。 */
+    /* k1 现处 previous 半区：先插入 current（晋升）再查 previous →
+     * 判重，fill 恰 +1（对齐 Go：current[k]=tag 先执行，previous 命中
+     * 后条目留在 current）。 */
     check_int("3: previous hit dup via promotion",
               mieru_replay_shm_check(t, k1, 0, 1), 1);
     check_u64("3: fill +1 on promotion", s->fill, 2);
-    /* 晋升后命中 current：不再插入。 */
+    /* 晋升后命中 current 半区：不再插入。 */
     check_int("3: promoted now current hit",
               mieru_replay_shm_check(t, k1, 0, 1), 1);
     check_u64("3: fill stable after current hit", s->fill, 2);
@@ -503,24 +552,29 @@ static void test_capacity_rotation(void) {
     void *block = make_block(BPS_SMALL);
     size_t sz = block_size_for(BPS_SMALL);
     mieru_replay_shm_t *t = make_table(block, sz, 1);
-    uint8_t keys[49][16];
+    uint8_t keys[25][16];
     uint64_t seed = block_seed(block);
-    uint32_t sh;
     struct shm_shard *s, *other;
     int i;
-    const uint32_t threshold = (uint32_t)(BPS_SMALL * MIERU_REPLAY_MAX_LOAD_PCT / 100u);
+    const uint32_t threshold =
+        (uint32_t)(HALF_SMALL * MIERU_REPLAY_MAX_LOAD_PCT / 100u);
 
     check_true("4: table", t != NULL);
-    check_u64("4: threshold math", threshold, 48);
-    /* 全部 49 个 key 同 shard，其它 shard 不受干扰。 */
-    (void)collect_shard_keys(seed, 7, 49, keys, 4000);
-    sh = 7;
-    s = shard_hdr(block, BPS_SMALL, sh);
-    other = shard_hdr(block, BPS_SMALL, (sh + 1) % MIERU_REPLAY_SHM_SHARDS);
+    check_u64("4: threshold math", threshold, 24);
+    /* 全部 25 个 key 同 shard，其它 shard 不受干扰。 */
+    (void)collect_shard_keys(seed, 7, 25, keys, 4000);
+    s = shard_hdr(block, BPS_SMALL, 7);
+    other = shard_hdr(block, BPS_SMALL, 8);
 
-    for (i = 0; i < 48; i++) {
+    for (i = 0; i < 24; i++) {
         if (mieru_replay_shm_check(t, keys[i], 0, 0) != 0) {
             printf("FAIL 4: insert #%d false positive\n", i);
+            failures++;
+            break;
+        }
+        if (t->last_check_probes > MAX_PROBES_PER_CHECK) {
+            printf("FAIL 4: insert #%d probes %llu over bound\n", i,
+                   (unsigned long long)t->last_check_probes);
             failures++;
             break;
         }
@@ -528,14 +582,15 @@ static void test_capacity_rotation(void) {
     check_u64("4: fill reaches threshold", s->fill, threshold);
     check_u64("4: gen before rotate", s->gen, 0);
 
-    /* 第 49 个 key：check 顶部发现 fill >= 阈值 → 自动轮换。 */
-    check_int("4: 49th key accepted after rotation",
-              mieru_replay_shm_check(t, keys[48], 0, 0), 0);
+    /* 第 25 个 key：check 顶部发现 fill >= 阈值 → 自动轮换一代
+     *（新 current 半区 half[1] eager 清除）。 */
+    check_int("4: 25th key accepted after rotation",
+              mieru_replay_shm_check(t, keys[24], 0, 0), 0);
     check_u64("4: gen after rotation", s->gen, 1);
     check_u64("4: fill reset then 1 insert", s->fill, 1);
     check_u64("4: new deadline", s->expire_sec[1], 0 + INTERVAL);
 
-    /* 旧代仍可查（previous 命中，晋升进 current）。 */
+    /* 旧代仍可查（previous 半区命中，晋升进 current）。 */
     check_int("4: old key still dup", mieru_replay_shm_check(t, keys[0], 0, 0), 1);
     check_u64("4: fill grows by promotion", s->fill, 2);
 
@@ -555,15 +610,13 @@ static void test_time_rotation(void) {
     uint8_t rec[16], quiet[16]; /* rec：持续再现；quiet：静默 2 窗口 */
     uint8_t pair[2][16];
     uint64_t seed = block_seed(block);
-    uint32_t sh;
     struct shm_shard *s;
 
     check_true("5: table", t != NULL);
     (void)collect_shard_keys(seed, 11, 2, pair, 5000);
     memcpy(rec, pair[0], 16);
     memcpy(quiet, pair[1], 16);
-    sh = 11;
-    s = shard_hdr(block, BPS_SMALL, sh);
+    s = shard_hdr(block, BPS_SMALL, 11);
 
     /* w0（gen 0，expire_sec[0]=0）：rec 与 quiet 都入表。
      * quiet 此后不再复查（任何复查都会晋升它、像 Go 一样永不过期），
@@ -572,15 +625,16 @@ static void test_time_rotation(void) {
     check_int("5: quiet insert", mieru_replay_shm_check(t, quiet, 0, 0), 0);
     check_u64("5: w0 fill", s->fill, 2);
 
-    /* now=1 > 0 → rec 的 check 触发轮换到 w1（gen 1，deadline 11），
-     * 并晋升（先插 current 再查 previous → 判重）。持续再现的 key
-     * 永远判重（Go 同义）。 */
+    /* now=1 > 0 → rec 的 check 触发轮换到 w1（gen 1，deadline 11，
+     * half[1] eager 清除），并晋升（先插 current 再查 previous →
+     * 判重）。持续再现的 key 永远判重（Go 同义）。 */
     check_int("5: rec dup in w1", mieru_replay_shm_check(t, rec, 0, 1), 1);
     check_u64("5: w1 gen", s->gen, 1);
     check_u64("5: w1 deadline", s->expire_sec[1], 1 + INTERVAL);
 
-    /* now=12 > 11 → w2。rec 再次晋升仍判重；quiet 静默两窗后
-     * 标签 0 已死 → 放行（老化，2 窗口寿命对齐 Go）。 */
+    /* now=12 > 11 → w2（half[0] eager 清除：quiet 的 w0 条目物理
+     * 销毁）。rec 再次晋升仍判重；quiet 静默两窗 → 放行（老化，
+     * 2 窗口寿命对齐 Go）。 */
     check_int("5: rec dup in w2", mieru_replay_shm_check(t, rec, 0, 12), 1);
     check_int("5: quiet aged out in w2", mieru_replay_shm_check(t, quiet, 0, 12), 0);
     check_u64("5: w2 gen", s->gen, 2);
@@ -589,7 +643,7 @@ static void test_time_rotation(void) {
     free(block);
 }
 
-/* ---- 6：双过期（gen += 2，两代全死） ---- */
+/* ---- 6：双过期（gen += 2，两半区都 eager 清除） ---- */
 
 static void test_double_expire(void) {
     void *block = make_block(BPS_SMALL);
@@ -598,15 +652,13 @@ static void test_double_expire(void) {
     uint8_t k1[16], k2[16];
     uint8_t pair[2][16];
     uint64_t seed = block_seed(block);
-    uint32_t sh;
     struct shm_shard *s;
 
     check_true("6: table", t != NULL);
     (void)collect_shard_keys(seed, 13, 2, pair, 6000);
     memcpy(k1, pair[0], 16);
     memcpy(k2, pair[1], 16);
-    sh = 13;
-    s = shard_hdr(block, BPS_SMALL, sh);
+    s = shard_hdr(block, BPS_SMALL, 13);
 
     check_int("6: k1 insert", mieru_replay_shm_check(t, k1, 0, 0), 0);
     check_int("6: k2 insert", mieru_replay_shm_check(t, k2, 0, 0), 0);
@@ -614,8 +666,8 @@ static void test_double_expire(void) {
     check_u64("6: gen", s->gen, 0);
 
     /* 静默越过 expire_sec[0]+interval（0+10）：now=11 > 10 → 双过期，
-     * gen 0→2，fill 清零；k1 的标签 0 已死 → 重新放行（对齐 v1 头注释
-     * 的 fail 语义）。 */
+     * gen 0→2，fill 清零，两半区都 eager 清除；k1 重新放行（对齐 v1
+     * 头注释的 fail 语义）。 */
     check_int("6: k1 re-accepted after double expire",
               mieru_replay_shm_check(t, k1, 0, 11), 0);
     check_u64("6: gen += 2", s->gen, 2);
@@ -635,91 +687,83 @@ static void test_double_expire(void) {
     free(block);
 }
 
-/* ---- 7：mod-4 回绕 + 复活语义固化 ---- */
+/* ---- 7：mod-4 回绕 + 复活消解（eager 清除，恰 2 窗口寿命） ---- */
 
 static void test_mod4_wrap(void) {
     void *block = make_block(BPS_SMALL);
     size_t sz = block_size_for(BPS_SMALL);
     mieru_replay_shm_t *t = make_table(block, sz, 1);
-    /* 两个“僵尸”探针 + 7 个轮换驱动 + 新鲜 key，全部同 shard 且
-     * home 槽互异（保僵尸槽不被任何插入复用覆盖，现象确定可观察）：
-     *   z_cur : w0 插入后静默，仅 w4 复查（复活为 current）与 w6 复查
-     *           （标签再死 → 老化）——不得在 w5 复查（previous 命中
-     *           会晋升，与“持续复查的 key 永不过期”纠缠，见 test 5）；
-     *   z_prev: w0 插入后静默，仅 w5 复查（复活为 previous，晋升后
-     *           获得标签 1 副本）与 w7 复查（两标签均死 → 老化）。 */
-    uint8_t z_cur[16], z_prev[16], d[7][16], n1[16], f1[16];
-    uint8_t all[12][16];
+    /* z_silent：w0 插入后静默至 w2——其 half[0] 槽在轮换到 gen2 时被
+     *   物理清除 → w2 起放行（恰 2 窗口，对齐 Go）；w2 的复查把它重新
+     *   插入 half[0]（gen2 标签），w4（gen 回绕 0）时 half[0] 再次被
+     *   清除 → 跨 mod-4 回绕依旧放行，无复活（旧惰性标签歧义消解）。
+     * z_act：w0 插入、w1 复查（previous 命中，晋升 half[1]）后静默；
+     *   w3 时 half[1] 被清除 → 放行。
+     * d[0..5]：轮换驱动；f1：回绕后新鲜 key 验证 live 判断。 */
+    uint8_t z_silent[16], z_act[16], d[6][16], f1[16];
+    uint8_t all[9][16];
     uint64_t seed = block_seed(block);
-    uint32_t sh;
     struct shm_shard *s;
 
     check_true("7: table", t != NULL);
-    (void)collect_shard_keys_distinct_home(seed, 17, BPS_SMALL, 12, all,
-                                           7000);
-    memcpy(z_cur, all[0], 16);
-    memcpy(z_prev, all[1], 16);
+    (void)collect_shard_keys(seed, 17, 9, all, 7000);
+    memcpy(z_silent, all[0], 16);
+    memcpy(z_act, all[1], 16);
     {
         int i;
-        for (i = 0; i < 7; i++) {
+        for (i = 0; i < 6; i++) {
             memcpy(d[i], all[2 + i], 16);
         }
     }
-    memcpy(n1, all[9], 16);
-    memcpy(f1, all[10], 16);
-    sh = 17;
-    s = shard_hdr(block, BPS_SMALL, sh);
+    memcpy(f1, all[8], 16);
+    s = shard_hdr(block, BPS_SMALL, 17);
 
-    /* w0（gen 0）：两个僵尸入表，此后静默。 */
-    check_int("7: z_cur insert", mieru_replay_shm_check(t, z_cur, 0, 0), 0);
-    check_int("7: z_prev insert", mieru_replay_shm_check(t, z_prev, 0, 0), 0);
+    /* w0（gen 0）：两个探针入表。 */
+    check_int("7: z_silent insert", mieru_replay_shm_check(t, z_silent, 0, 0), 0);
+    check_int("7: z_act insert", mieru_replay_shm_check(t, z_act, 0, 0), 0);
+    check_int("7: z_act dup in w0", mieru_replay_shm_check(t, z_act, 0, 0), 1);
     check_u64("7: gen 0", s->gen, 0);
-    /* w1..w3：驱动轮换（now 每次越过上代 deadline），僵尸不复查。 */
-    check_int("7: d1 rotates to w1", mieru_replay_shm_check(t, d[0], 0, 1), 0);
-    check_u64("7: gen 1", s->gen, 1);
-    check_int("7: d2 rotates to w2", mieru_replay_shm_check(t, d[1], 0, 12), 0);
-    check_u64("7: gen 2", s->gen, 2);
-    check_int("7: d3 rotates to w3", mieru_replay_shm_check(t, d[2], 0, 23), 0);
-    check_u64("7: gen 3", s->gen, 3);
 
-    /* w4：第 4 次轮换，gen 3→0（mod-4 回绕）。z_cur 的 w0 标签 0
-     * 重新等于 cur——“复活”为 current：判重（mod-4 惰性标签的既定
-     * 语义，偏差方向为拒，见 mieru_replay_shm.h 头注释与任务报告）。
-     * current 命中不插入，僵尸副本不被触碰。 */
-    check_int("7: d4 rotates to w4 (wrap)",
+    /* w1（gen 1）：z_act previous 命中 → 判重（晋升入 half[1]）。 */
+    check_int("7: d0 rotates to w1", mieru_replay_shm_check(t, d[0], 0, 1), 0);
+    check_u64("7: gen 1", s->gen, 1);
+    check_u64("7: w1 deadline", s->expire_sec[1], 1 + INTERVAL);
+    check_int("7: z_act dup in w1 (previous hit)",
+              mieru_replay_shm_check(t, z_act, 0, 1), 1);
+
+    /* w2（gen 2）：half[0] eager 清除，z_silent 的 w0 条目物理销毁
+     * → 静默恰 2 窗口老化放行（对齐 Go；同时被重新插入 half[0]）。 */
+    check_int("7: d1 rotates to w2", mieru_replay_shm_check(t, d[1], 0, 12), 0);
+    check_u64("7: gen 2", s->gen, 2);
+    check_int("7: z_silent aged out in w2",
+              mieru_replay_shm_check(t, z_silent, 0, 12), 0);
+
+    /* w3（gen 3）：half[1] eager 清除，z_act 的 w1 晋升副本销毁 →
+     * 放行（w1 后静默 2 窗口）。 */
+    check_int("7: d2 rotates to w3", mieru_replay_shm_check(t, d[2], 0, 23), 0);
+    check_u64("7: gen 3", s->gen, 3);
+    check_int("7: z_act aged out in w3",
+              mieru_replay_shm_check(t, z_act, 0, 23), 0);
+
+    /* w4（gen 0，mod-4 回绕）：half[0] 再次清除，z_silent 的 w2 副本
+     * 销毁 → 跨回绕无复活，仍放行。 */
+    check_int("7: d3 rotates to w4 (wrap)",
               mieru_replay_shm_check(t, d[3], 0, 34), 0);
     check_u64("7: gen wraps to 0", s->gen, 0);
     check_u64("7: w4 deadline", s->expire_sec[0], 34 + INTERVAL);
-    check_int("7: z_cur resurrected as current -> dup",
-              mieru_replay_shm_check(t, z_cur, 0, 34), 1);
+    check_int("7: z_silent no resurrection across wrap",
+              mieru_replay_shm_check(t, z_silent, 0, 34), 0);
     /* 新鲜 key 在回绕后正常入表/判重——live 判断仍正确。 */
     check_int("7: f1 fresh after wrap", mieru_replay_shm_check(t, f1, 0, 34), 0);
     check_int("7: f1 dup after wrap", mieru_replay_shm_check(t, f1, 0, 34), 1);
 
-    /* w5：第 5 次轮换（gen 1）。z_prev 的标签 0 = previous → 复活为
-     * previous → 判重（本次命中晋升，获得标签 1 副本）；d4（标签 0）
-     * 同样存活一窗。 */
-    check_int("7: d5 rotates to w5", mieru_replay_shm_check(t, d[4], 0, 45), 0);
+    /* w5/w6（gen 1/2）：连续 6 次轮换后 live 判断正确；f1（w4 入
+     * half[0]）在 w6 时 half[0] 被清除 → 老化放行。 */
+    check_int("7: d4 rotates to w5", mieru_replay_shm_check(t, d[4], 0, 45), 0);
     check_u64("7: gen 1 again", s->gen, 1);
-    check_int("7: z_prev resurrected as previous -> dup",
-              mieru_replay_shm_check(t, z_prev, 0, 45), 1);
-    check_int("7: d4 survives one window",
-              mieru_replay_shm_check(t, d[3], 0, 45), 1);
-    check_int("7: n1 fresh in w5", mieru_replay_shm_check(t, n1, 0, 45), 0);
-    check_int("7: n1 dup in w5", mieru_replay_shm_check(t, n1, 0, 45), 1);
-
-    /* w6（gen 2）：标签 0 再度死亡，z_cur 老化放行（4 窗口周期闭合）。 */
-    check_int("7: d6 rotates to w6", mieru_replay_shm_check(t, d[5], 0, 56), 0);
+    check_int("7: d5 rotates to w6", mieru_replay_shm_check(t, d[5], 0, 56), 0);
     check_u64("7: gen 2 again", s->gen, 2);
-    check_int("7: z_cur aged out after full cycle",
-              mieru_replay_shm_check(t, z_cur, 0, 56), 0);
-
-    /* w7（gen 3）：z_prev 的标签 0 与 w5 晋升出的标签 1 均死（dead={0,1}）
-     * → 老化放行。 */
-    check_int("7: d7 rotates to w7", mieru_replay_shm_check(t, d[6], 0, 67), 0);
-    check_u64("7: gen 3 again", s->gen, 3);
-    check_int("7: z_prev aged out after full cycle",
-              mieru_replay_shm_check(t, z_prev, 0, 67), 0);
+    check_int("7: f1 aged out in w6", mieru_replay_shm_check(t, f1, 0, 56), 0);
     mieru_replay_shm_close(t);
     free(block);
 }
@@ -730,7 +774,7 @@ static void test_mod4_wrap(void) {
 static uint8_t g_uni_keys[N_UNI][16];
 
 static void test_shard_uniformity(void) {
-    void *block = make_block(BPS_BIG); /* threshold 6144 > 期望最大 fill */
+    void *block = make_block(BPS_BIG); /* 半区阈值 6144 > 期望最大 fill */
     size_t sz = block_size_for(BPS_BIG);
     mieru_replay_shm_t *t = make_table(block, sz, 1);
     uint64_t min_fill = ~0ull, max_fill = 0, total = 0;
@@ -767,79 +811,72 @@ static void test_shard_uniformity(void) {
     free(block);
 }
 
-/* ---- 9：满表路径（两代皆活、previous 优先、强制轮换） ---- */
+/* ---- 9：满半区路径（每轮重建真实满表 + 探测有界，Minor 1 重写） ---- */
 
 static void test_full_shard_path(void) {
-    void *block = make_block(BPS_SMALL); /* 64 槽、threshold 48 */
+    /* BPS_SMALL：半区 32、阈值 24。轮 0 从空表灌 24 条到阈值；轮换后
+     * fill=1，后续每轮只能灌 23 条到阈值 + 1 条触发。8 轮循环跨两次
+     * mod-4 回绕，每轮断言返回值/gen/fill/探测数。 */
+    enum { ROUNDS = 8, TOTAL_KEYS = 25 + 7 * 24 };
+    void *block = make_block(BPS_SMALL);
     size_t sz = block_size_for(BPS_SMALL);
     mieru_replay_shm_t *t = make_table(block, sz, 1);
-    uint8_t a[48][16], b[16][16], x[16], w[16];
-    uint8_t pair[2][16];
+    uint8_t keys[TOTAL_KEYS][16];
     uint64_t seed = block_seed(block);
-    uint32_t sh;
     struct shm_shard *s;
-    int i;
+    uint32_t base = 0;
+    int r, i;
 
     check_true("9: table", t != NULL);
-    /* 48 + 16 + 2 = 66 个同 shard key（home 允许任意碰撞——线性探测
-     * 处理，满表断言只依赖槽位计账）。 */
-    (void)collect_shard_keys(seed, 19, 48, a, 10000);
-    (void)collect_shard_keys(seed, 19, 16, b, 20000);
-    (void)collect_shard_keys(seed, 19, 2, pair, 30000);
-    memcpy(x, pair[0], 16);
-    memcpy(w, pair[1], 16);
-    sh = 19;
-    s = shard_hdr(block, BPS_SMALL, sh);
+    (void)collect_shard_keys(seed, 19, TOTAL_KEYS, keys, 10000);
+    s = shard_hdr(block, BPS_SMALL, 19);
+    check_u64("9: threshold math",
+              (uint64_t)(HALF_SMALL * MIERU_REPLAY_MAX_LOAD_PCT / 100u), 24);
 
-    /* w0：48 条填满阈值。 */
-    for (i = 0; i < 48; i++) {
-        if (mieru_replay_shm_check(t, a[i], 0, 0) != 0) {
-            printf("FAIL 9: a[%d] false positive\n", i);
-            failures++;
-            break;
+    for (r = 0; r < ROUNDS; r++) {
+        int nfill = (r == 0) ? 24 : 23;
+        char name[80];
+
+        for (i = 0; i < nfill; i++) {
+            if (mieru_replay_shm_check(t, keys[base + i], 0, 0) != 0) {
+                printf("FAIL 9: round %d filler #%d false positive\n", r, i);
+                failures++;
+                break;
+            }
+            if (t->last_check_probes > MAX_PROBES_PER_CHECK) {
+                printf("FAIL 9: round %d filler #%d probes %llu over bound\n",
+                       r, i, (unsigned long long)t->last_check_probes);
+                failures++;
+                break;
+            }
         }
+        snprintf(name, sizeof(name), "9: round %d fill at threshold", r);
+        check_u64(name, s->fill, 24);
+        snprintf(name, sizeof(name), "9: round %d gen stable", r);
+        check_u64(name, s->gen, (uint64_t)(r % 4));
+
+        /* 触发 key：check 入口 fill>=阈值 → 容量轮换一代（eager 清除）。 */
+        snprintf(name, sizeof(name), "9: round %d trigger accepted", r);
+        check_int(name,
+                  mieru_replay_shm_check(t, keys[base + nfill], 0, 0), 0);
+        snprintf(name, sizeof(name), "9: round %d trigger probes bounded", r);
+        check_probes(name, t);
+        snprintf(name, sizeof(name), "9: round %d gen rotated", r);
+        check_u64(name, s->gen, (uint64_t)((r + 1) % 4));
+        snprintf(name, sizeof(name), "9: round %d fill reset", r);
+        check_u64(name, s->fill, 1);
+        base += (uint32_t)(nfill + 1);
     }
-    check_u64("9: w0 fill at threshold", s->fill, 48);
+    check_u64("9: gen wrapped twice", s->gen, 0);
 
-    /* w1：首 check 顶部触发容量轮换（fill 48>=48），随后 16 条插入
-     * → 48(prev) + 16(cur) = 64 槽全 live。 */
-    for (i = 0; i < 16; i++) {
-        if (mieru_replay_shm_check(t, b[i], 0, 1) != 0) {
-            printf("FAIL 9: b[%d] false positive\n", i);
-            failures++;
-            break;
-        }
-    }
-    check_u64("9: w1 gen", s->gen, 1);
-    check_u64("9: w1 fill", s->fill, 16);
-
-    /* 满表 + previous 命中：不触发轮换，直接判重（Go 对齐：满表
-     * 不得冲掉上一窗口的判重）。 */
-    check_int("9: prev hit under full shard",
-              mieru_replay_shm_check(t, a[0], 0, 1), 1);
-    check_u64("9: no forced rotation on prev hit", s->gen, 1);
-    check_u64("9: fill unchanged", s->fill, 16);
-
-    /* 满表 + 两代均未命中：强制轮换一代（旧 previous 作废）后插入。
-     * 新 key 放行。 */
-    check_int("9: fresh key forces rotation then accepted",
-              mieru_replay_shm_check(t, x, 0, 1), 0);
-    check_u64("9: forced rotation advanced gen", s->gen, 2);
-    check_u64("9: fill after forced rotation", s->fill, 1);
-
-    /* 强制轮换的已文档化代价：旧 previous（w0 的 a[]）窗口局部缩短
-     * → a[5] 老化放行；w1 的 b[] 仍在 previous → 判重保持。 */
-    check_int("9: aged-out previous key allowed",
-              mieru_replay_shm_check(t, a[5], 0, 1), 0);
-    check_int("9: w1 key still dup", mieru_replay_shm_check(t, b[3], 0, 1), 1);
-    check_u64("9: final fill", s->fill, 3);
-    /* 极端构造下不崩溃/不死循环：再灌一轮新 key 触发多次满表路径。 */
-    for (i = 0; i < 8; i++) {
-        uint8_t extra[16];
-        (void)collect_shard_keys(seed, 19, 1, &extra, 40000 + (uint64_t)i);
-        (void)mieru_replay_shm_check(t, extra, 0, 1);
-    }
-    printf("ok   9: repeated full-shard path bounded\n");
+    /* 跨窗口判重：最后一轮（r=7）的 filler 在 previous 半区 → 判重；
+     * r=6 的条目所在半区已在 r=7 触发时被 eager 清除 → 老化放行。 */
+    check_int("9: last-round key still dup",
+              mieru_replay_shm_check(t, keys[base - 24], 0, 0), 1);
+    check_probes("9: dup probes bounded", t);
+    check_int("9: two-windows-ago key aged out",
+              mieru_replay_shm_check(t, keys[base - 48], 0, 0), 0);
+    check_probes("9: aged probes bounded", t);
     mieru_replay_shm_close(t);
     free(block);
 }
@@ -886,6 +923,153 @@ static void test_two_open_consistency(void) {
     free(block);
 }
 
+/* ---- 11：探测计数有界（Critical 配套，DoS 面消除证明） ---- */
+
+static void test_probe_bound(void) {
+    void *block = make_block(BPS_SMALL);
+    size_t sz = block_size_for(BPS_SMALL);
+    mieru_replay_shm_t *t = make_table(block, sz, 1);
+    uint8_t k[16], last[16];
+    uint64_t maxp = 0;
+    uint64_t now = 0;
+    int i;
+
+    check_true("11: table", t != NULL);
+    /* 4000 次新 key 灌入 64 shard（每 shard ≈62 条 > 阈值 24 两次），
+     * now 每 40 次推进 1s（interval 10 → 时间轮换频繁）：容量轮换与
+     * 时间轮换 + 双过期交替触发，多轮满表循环。全程断言探测数有界。 */
+    for (i = 0; i < 4000; i++) {
+        now = (uint64_t)(i / 40);
+        make_key((uint64_t)(60000 + i), k);
+        (void)mieru_replay_shm_check(t, k, 0, now);
+        if (t->last_check_probes > maxp) {
+            maxp = t->last_check_probes;
+        }
+    }
+    memcpy(last, k, 16);
+    printf("     11: max probes=%llu bound=%u\n",
+           (unsigned long long)maxp, (unsigned)MAX_PROBES_PER_CHECK);
+    check_true("11: probes bounded under churn",
+               maxp <= MAX_PROBES_PER_CHECK);
+    /* 确认轮换确实发生（非空转）：任一 shard 的当前代截止已被写入
+     *（初值恒 0，轮换写入 now+interval >= 10）。 */
+    {
+        uint32_t sh2;
+        int rotated = 0;
+        for (sh2 = 0; sh2 < MIERU_REPLAY_SHM_SHARDS; sh2++) {
+            struct shm_shard *sx = shard_hdr(block, BPS_SMALL, sh2);
+            if (sx->expire_sec[sx->gen] != 0) {
+                rotated = 1;
+            }
+        }
+        check_true("11: rotations occurred", rotated);
+    }
+    /* 末窗口内的 key 重放仍判重，且探测有界。 */
+    check_int("11: recent key dup", mieru_replay_shm_check(t, last, 0, now), 1);
+    check_probes("11: dup probes bounded", t);
+    mieru_replay_shm_close(t);
+    free(block);
+}
+
+/* ---- P1：previous 命中后轮换，重放仍拒绝（Important 1 回归） ---- */
+
+static void test_prev_hit_survives_rotation(void) {
+    /* rotate-first 重排后"满表命中 previous 不晋升"路径自然消解
+     *（新 current 半区必为空）。回归链：k 在 w0 入表 → w1 previous
+     * 命中（晋升）→ 后续流量连续触发轮换 → 每次重放 k 仍拒绝。 */
+    void *block = make_block(BPS_SMALL);
+    size_t sz = block_size_for(BPS_SMALL);
+    mieru_replay_shm_t *t = make_table(block, sz, 1);
+    uint8_t k[16], d[3][16], all[4][16];
+    uint64_t seed = block_seed(block);
+    struct shm_shard *s;
+
+    check_true("P1: table", t != NULL);
+    (void)collect_shard_keys(seed, 23, 4, all, 20000);
+    memcpy(k, all[0], 16);
+    memcpy(d[0], all[1], 16);
+    memcpy(d[1], all[2], 16);
+    memcpy(d[2], all[3], 16);
+    s = shard_hdr(block, BPS_SMALL, 23);
+
+    check_int("P1: insert k in w0", mieru_replay_shm_check(t, k, 0, 0), 0);
+    check_int("P1: k dup in w0", mieru_replay_shm_check(t, k, 0, 0), 1);
+
+    /* w1：k 在 previous 半区命中（晋升入 half[1]）。 */
+    check_int("P1: d0 rotates to w1", mieru_replay_shm_check(t, d[0], 0, 1), 0);
+    check_u64("P1: gen 1", s->gen, 1);
+    check_int("P1: k dup via previous hit",
+              mieru_replay_shm_check(t, k, 0, 1), 1);
+    check_u64("P1: fill after promotion", s->fill, 2);
+
+    /* w2：half[0] eager 清除（k 原始副本销毁），w1 晋升副本转为
+     * previous → 重放仍拒绝。 */
+    check_int("P1: d1 rotates to w2", mieru_replay_shm_check(t, d[1], 0, 12), 0);
+    check_u64("P1: gen 2", s->gen, 2);
+    check_int("P1: k still rejected after rotation",
+              mieru_replay_shm_check(t, k, 0, 12), 1);
+    check_probes("P1: w2 probes bounded", t);
+
+    /* w3：同理，重放仍拒绝。 */
+    check_int("P1: d2 rotates to w3", mieru_replay_shm_check(t, d[2], 0, 23), 0);
+    check_u64("P1: gen 3", s->gen, 3);
+    check_int("P1: k rejected after 2nd rotation",
+              mieru_replay_shm_check(t, k, 0, 23), 1);
+    mieru_replay_shm_close(t);
+    free(block);
+}
+
+/* ---- N：无槽可插防御分支 fail-closed（Important 2） ---- */
+
+static void test_no_virgin_failclosed(void) {
+    /* 人工构造理论不可达状态：current 半区物理占满（无 virgin）且
+     * fill=0、未到期（不触发轮换）→ fresh key 无槽可插，防御分支
+     * fail-closed 返回 1（原实现此处 fail-open 返回 0，审查修订）。 */
+    void *block = make_block(BPS_SMALL);
+    size_t sz = block_size_for(BPS_SMALL);
+    mieru_replay_shm_t *t = make_table(block, sz, 1);
+    uint8_t keys[HALF_SMALL + 1][16];
+    uint8_t *victim;
+    uint64_t seed;
+    uint64_t vsig;
+    struct shm_shard *s;
+    struct shm_bucket *half0;
+    int i, clash = 0;
+
+    check_true("N: table", t != NULL);
+    seed = block_seed(block);
+    (void)collect_shard_keys(seed, 29, (int)(HALF_SMALL + 1), keys, 30000);
+    victim = keys[HALF_SMALL];
+    vsig = signature_of(seed, victim);
+    s = shard_hdr(block, BPS_SMALL, 29);
+    half0 = shard_buckets(s); /* half[0]：gen 0 的 current 半区 */
+
+    /* 物理占满 current 半区（绕过 check 的 fill 计账直接写槽）。 */
+    for (i = 0; i < (int)HALF_SMALL; i++) {
+        uint64_t fsig = signature_of(seed, keys[i]);
+        if (fsig == vsig) {
+            clash = 1;
+        }
+        half0[i].signature = fsig;
+        half0[i].tag_hash = MIERU_REPLAY_EMPTY_TAG;
+        half0[i].pad[0] = half0[i].pad[1] = half0[i].pad[2] = 0;
+        half0[i].gen = 0; /* 与 s->gen=0 同代 → 合法 current 条目 */
+    }
+    check_true("N: victim sig distinct", !clash);
+    s->fill = 0;            /* 不触发容量轮换 */
+    s->expire_sec[0] = 100; /* 不触发到期轮换 */
+
+    check_int("N: no-slot insert fail-closed",
+              mieru_replay_shm_check(t, victim, MIERU_REPLAY_EMPTY_TAG, 1), 1);
+    check_u64("N: gen untouched", s->gen, 0);
+    check_u64("N: fill untouched", s->fill, 0);
+    /* 确定性路径：current 查找扫满半区（32）+ 插入扫描扫满半区（32）。 */
+    check_u64("N: probes = 2 full half scans", t->last_check_probes,
+              2u * HALF_SMALL);
+    mieru_replay_shm_close(t);
+    free(block);
+}
+
 /* ---- F：种子随机性（平移 test_replay_security F） ---- */
 
 static void test_seed_randomness(void) {
@@ -916,6 +1100,7 @@ int main(void) {
 
     test_api_math();
     test_format_open_lifecycle();
+    test_open_validation_and_tamper();
     test_basic_dup();
     test_truth_table();
     test_lookup_insert_order();
@@ -926,6 +1111,9 @@ int main(void) {
     test_shard_uniformity();
     test_full_shard_path();
     test_two_open_consistency();
+    test_probe_bound();
+    test_prev_hit_survives_rotation();
+    test_no_virgin_failclosed();
     test_seed_randomness();
 
     if (failures) {

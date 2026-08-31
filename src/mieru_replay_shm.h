@@ -1,21 +1,24 @@
-/* mieru 共享内存防重放表核心（V2a 多 worker）：64-shard 开放寻址 + mod-4 代际轮换。
+/* mieru 共享内存防重放表核心（V2a 多 worker）：64-shard × 两半区开放寻址
+ * + mod-4 代际轮换（两半区 eager 清除——方案 A，规格 §5/§11 修订版）。
  *
  * 目标：把 v1 进程内防重放缓存（src/mieru_replay.c，单 worker 限定）迁到
  * 共享内存块，多 worker 共享判重状态。判重语义对齐 Go mita 单进程全局缓存
  * pkg/replay/replay.go IsDuplicate（v3.36，已逐行核实）：
- *   - 查-插顺序：先查 current——命中按 tag 真值表直接返回（不重复插入）；
- *     未命中→插入 current→再查 previous，命中按真值表返回（条目同时已
- *     入 current，与 Go 一致）。
+ *   - 查-插顺序：先查 current 半区——命中按 tag 真值表直接返回（不重复
+ *     插入）；未命中→插入 current 半区→再查 previous 半区，命中按真值表
+ *     返回（条目同时已入 current，与 Go 的晋升语义一致）。
  *   - tag 真值表（replay.go:112-128，与直觉相反，勿"修正"）：
  *       existing==EmptyTag 或 新 tag==EmptyTag → 重复（拒）；
  *       非空 existing != 非空新 tag             → 重复（拒）；
  *       非空 existing == 非空新 tag             → 放行（同源重传）。
  *     TCP 调用方恒传 MIERU_REPLAY_EMPTY_TAG，同签名即拒。
- *   - 轮换（replay.go:97-110）：now > 当前代截止 + interval → 双过期，
- *     current/previous 两代整体作废（等价 Go 双 map 清空，编码为 gen += 2）；
- *     否则 current 满（fill 达负载阈值）|| now > 当前代截止 → 轮换一代
- *     （gen += 1，等价 previous=current; current={}）。轮换/双过期惰性
- *     触发于持 shard 锁的 check 内，无后台扫描（对齐 Go 锁内惰性清理）。
+ *   - 轮换（replay.go:97-110，check 入口最先判断，只在持 shard 锁的
+ *     check 内触发，无后台扫描）：
+ *       now > 当前代截止 + interval → 双过期：gen += 2，两半区都 eager
+ *         memset 0xFF，fill=0，写入新当前代截止；
+ *       否则 current 半区满（fill ≥ 半区容量×0.75）|| now > 当前代截止
+ *         → 轮换一代：gen += 1，新 current 半区（= 原 previous 半区）
+ *         eager memset 0xFF，fill=0，原 current 半区转为 previous 保留。
  *
  * 本核心 nginx-free：显式注入锁操作表（mieru_replay_lock_t[64]）、显式
  * 传入 now_sec，不 include nginx 头——单测以 malloc 后备 + no-op 锁 +
@@ -26,31 +29,34 @@
  * 布局（跨进程契约，改动即破坏 reload 继承与并发 worker 互认）：
  *
  *   header (40B):
- *     magic u32=0x4D525931 | layout_version u32=1 | shard_count u32=64
- *     | pad u32 | buckets_per_shard u64 | expire_interval_sec u64 | seed u64
+ *     magic u32=0x4D525931 | layout_version u32=2 | shard_count u32=64
+ *     | pad u32 | buckets_per_shard u64（恒为偶数，见 buckets()）
+ *     | expire_interval_sec u64 | seed u64
  *   shard (64B 头 + bps*16B 桶):
  *     lock_shm[16B 保留槽] | gen u8 | pad u8[7] | expire_sec[4] u64
- *     | fill u32 | pad u32 | buckets[buckets_per_shard]
+ *     | fill u32 | pad u32
+ *     | half[0]: bucket[bps/2]   ← cur 为偶数代时是 current 半区
+ *     | half[1]: bucket[bps/2]   ← cur 为奇数代时是 current 半区
  *   bucket (16B):
  *     signature u64 | tag_hash u32 | gen u8 | pad u8[3]
- *     gen==0xFF → virgin 空槽（format 时 memset 0xFF）
+ *     gen==0xFF → virgin 空槽（format 与轮换时 memset 0xFF）
  *
  *   总大小 = MIERU_REPLAY_SHM_HEADER_BYTES
  *          + MIERU_REPLAY_SHM_SHARDS * (MIERU_REPLAY_SHM_SHARD_HEADER_BYTES
  *                                       + buckets_per_shard * MIERU_REPLAY_ENTRY_SIZE)
  *          = 4136 + 1024 * buckets_per_shard 字节。
  *
- * gen 语义（mod-4 代际）：shard->gen 为当前代 cur（0..3）；live ⟺
- * entry.gen == cur || entry.gen == (cur+3)%4（previous）；(cur+1)%4 与
- * (cur+2)%4 为死代（槽位可复用）。fill 只统计 current 代插入数。
- * 惰性轮换不整块清表：死代条目物理保留、查找按代判死、插入复用首个
- * 死代/virgin 槽。mod-4 的推论（有意接受，方向为拒，见下）：一条 4 个
- * 窗口前插入且从未被复用覆盖的条目，其代标签在 4 次轮换后重新等于
- * cur——"复活"为 current 代，同签名再现将被判重（比 Go 的 2 窗口更严，
- * 偏差方向是拒绝而非放行；mieru 密钥 2 分钟轮换，4 窗口前的旧密文在
- * 当前密钥窗下本就无法解密，误拒不伤合法流量）。双过期（gen += 2）同理
- * 复活两个旧标签；同 key 的连续插入总是复用自身探测序列上最早的死槽，
- * 活跃 key 的旧副本不累积，复活仅影响长期静默的 key。
+ * 两半区代际（方案 A）：shard->gen 为当前代 cur（0..3）；current 半区 =
+ * half[cur&1]，previous 半区 = half[(cur+1)&1]（与 (cur-1)&1 等价）——
+ * Go 双 map 的空间物化。半区内部同代同质、无墓碑：轮换的 eager memset
+ * 保证 virgin 常存，lookup 遇 virgin（gen 字节==0xFF）即停。单次 check
+ * 探测数恒 ≤ 3×(bps/2)：current 查找、current 插入扫描、previous 查找
+ * 各至多扫满一个半区——旧"惰性轮换 + 死代槽复用"设计在 virgin 耗尽后
+ * 每次 check 退化为全 shard 扫描的 DoS 面随之消除（规格 §11 修订缘起）。
+ * entry 的 gen 字节只作防御性校验（标签与半区代不符视为损坏跳过），
+ * 不承担惰性回收。条目寿命恰好 2 窗口，与 Go 一致（旧惰性 mod-4 标签的
+ * 4 窗口"复活"歧义一并消解）。fill 只统计 current 半区插入数。
+ * 双过期 gen += 2：新 current 半区奇偶与原 current 相同，两半区都清。
  *
  * expire_sec[4] 按代标签索引存储该代截止时刻；轮换/双过期写入新当前代
  * 的截止 = now + interval。读取只用 expire_sec[cur]（对齐 Go 每次轮换
@@ -59,11 +65,12 @@
  * 起点任意大小亦自愈：首 check 走双过期路径重置）。
  *
  * 并发模型：所有 shard 状态（gen/fill/expire_sec/buckets）只在持对应
- * shard 锁的临界区内读写；锁实现（任务 3 为 ngx_shmtx）自带的原子操作
- * 构成 release/acquire 屏障，临界区内普通 store 的发布顺序（signature、
- * tag_hash 先写，gen 标签最后写）在其它 worker 拿到锁后必然可见。
- * header 在 format（master，单写者）后只读，check 每次轻量复核
- * magic/version/参数，不一致即 fail-closed 返回 1（对齐 v1：宁可误拒）。
+ * shard 锁的临界区内读写（含轮换的 eager memset）；锁实现（任务 3 为
+ * ngx_shmtx）自带的原子操作构成 release/acquire 屏障，临界区内普通
+ * store 的发布顺序（signature、tag_hash 先写，gen 标签最后写）在其它
+ * worker 拿到锁后必然可见。header 在 format（master，单写者）后只读，
+ * check 每次轻量复核 magic/version/参数，不一致即 fail-closed 返回 1
+ * （对齐 v1：宁可误拒）。
  *
  * 时钟契约：now_sec 必须单调非递减、且与写入侧同域（生产侧为
  * ngx_current_msec 秒域，v1 同源）。注入墙钟（NTP 前跳）会使双过期
@@ -74,9 +81,9 @@
  * 或读到 0 → format 返回 -1（fail-closed，无时间/地址等可预测回退，
  * 沿用 v1 约定）。抗碰撞：signature = FNV-1a(种子先混入) + splitmix64
  * 全位 avalanche（复制自 v1 mieru_replay.c），远端无法廉价定向构造
- * 同 home 槽 key 集；shard 取 signature 高 6 位，桶内 home 取
- * signature % buckets_per_shard（bps 无需 2 的幂——按裁定用取余即可，
- * 2 的幂时与 shard 位天然不重叠）。
+ * 同 home 槽 key 集；shard 取 signature 高 6 位，半区内 home 取
+ * signature % (buckets_per_shard/2)（bps 恒偶数但无需 2 的幂——按裁定
+ * 用取余即可，2 的幂时与 shard 位天然不重叠）。
  */
 #ifndef MIERU_REPLAY_SHM_H
 #define MIERU_REPLAY_SHM_H
@@ -85,7 +92,7 @@
 #include <stdint.h>
 
 #define MIERU_REPLAY_SHM_MAGIC      0x4D525931u /* "MRY1" */
-#define MIERU_REPLAY_SHM_VERSION    1u
+#define MIERU_REPLAY_SHM_VERSION    2u /* 方案 A 两半区 eager 清除布局 */
 #define MIERU_REPLAY_SHM_SHARDS     64u
 #define MIERU_REPLAY_ENTRY_SIZE     16u
 #define MIERU_REPLAY_MAX_LOAD_PCT   75u
@@ -95,7 +102,7 @@
 /* 布局常量（跨进程契约的组成部分，勿改）。 */
 #define MIERU_REPLAY_SHM_HEADER_BYTES       40u
 #define MIERU_REPLAY_SHM_SHARD_HEADER_BYTES 64u
-#define MIERU_REPLAY_SHM_MIN_BUCKETS        64u /* 每 shard 最小桶数 */
+#define MIERU_REPLAY_SHM_MIN_BUCKETS        64u /* 每 shard 最小桶数（偶数） */
 
 /* 注入的锁操作表：caller 装配 64 项（任务 3：ctx=shard 锁槽，
  * lock/unlock 转调 ngx_shmtx_lock/unlock；测试：no-op）。 */
@@ -107,8 +114,9 @@ typedef struct mieru_replay_lock {
 
 typedef struct mieru_replay_shm mieru_replay_shm_t;
 
-/* size → buckets_per_shard 换算：bps = (size - 4136) / 1024 向下取整；
- * 不足最小规模（bps < MIERU_REPLAY_SHM_MIN_BUCKETS）返回 0。
+/* size → buckets_per_shard 换算：bps = (size - 4136) / 1024 向下取整，
+ * 再向下取整到偶数（两半区均分）；不足最小规模
+ * （bps < MIERU_REPLAY_SHM_MIN_BUCKETS）返回 0。
  * 生成的块不必精确等于换算值，多余尾部字节不用。 */
 uint64_t mieru_replay_shm_buckets(size_t shm_size);
 
@@ -124,8 +132,8 @@ int mieru_replay_shm_format(void *block, size_t shm_size,
 
 /* 打开已格式化的块，返回进程内描述符。locks 指向调用方拥有的
  * mieru_replay_lock_t[MIERU_REPLAY_SHM_SHARDS] 数组（64 项均须
- * 非空函数指针，寿命须覆盖描述符寿命；块未格式化/校验失败/参数非法/
- * OOM 返回 NULL）。 */
+ * 非空函数指针，寿命须覆盖描述符寿命）。块未格式化/校验失败
+ * （含 header 中 expire_interval_sec == 0）/参数非法/OOM 返回 NULL。 */
 mieru_replay_shm_t *mieru_replay_shm_open(void *block, size_t shm_size,
                                           mieru_replay_lock_t *locks);
 
@@ -136,9 +144,9 @@ void mieru_replay_shm_close(mieru_replay_shm_t *t);
  * tag_hash = MIERU_REPLAY_EMPTY_TAG 表示空 tag（TCP 语义），真实 tag
  * 哈希值 0 必须由调用方重映射为 1 后再传入；now_sec 单调非递减。
  * 返回 1 = 重复（拒），0 = 新（已记录）。
- * 内部异常（t == NULL、header 复核失败等）返回 1，fail-closed 对齐 v1
- * ——"表被禁用/缺失恒放行 0"的语义由任务 3 的模块静态 facade 负责，
- * 本核心不做该豁免。 */
+ * 内部异常（t == NULL、header 复核失败、半区无 virgin 槽的理论不可达
+ * 防御分支等）返回 1，fail-closed 对齐 v1——"表被禁用/缺失恒放行 0"
+ * 的语义由任务 3 的模块静态 facade 负责，本核心不做该豁免。 */
 int mieru_replay_shm_check(mieru_replay_shm_t *t, const uint8_t key[16],
                            uint32_t tag_hash, uint64_t now_sec);
 
