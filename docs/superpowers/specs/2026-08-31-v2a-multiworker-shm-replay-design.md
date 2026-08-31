@@ -59,20 +59,23 @@ stream {
 - 默认 64m → 桶 4.19M → 可用条目 ≈ **3.1M**（Go 4M 的 78%）。要求 ≥4M 严格对齐的部署设 `96m`（≈4.7M 条目）。文档给出换算公式；
 - tag_hash = tag 字符串的 32-bit 哈希（V2a TCP 恒 EmptyTag=0；32-bit 碰撞仅在"同密文+不同来源地址"的 UDP 场景才有误判面，V2b.2 落地时再评估升级 64-bit）。
 
-## 5. shm zone 布局与代际机制
+## 5. shm zone 布局与代际机制（方案 A 修订版）
 
 ```
 [header]                magic u32 | layout_version u32 | shard_count u32 | bucket_count_per_shard u64
-[shard 0]               ngx_shmtx_t lock | gen u8 | expire[4] ngx_msec_t | pad | buckets[]
+[shard 0]               ngx_shmtx_t lock | gen u8 | expire[4] ngx_msec_t | fill u32 | pad
+                        | half[0] buckets[bps/2]   ← gen 偶数代使用
+                        | half[1] buckets[bps/2]   ← gen 奇数代使用
 [shard 1] ...
-...
 ```
 
 - **分 shard**：64 shard，每 shard 一把 `ngx_shmtx`（无竞争时单次 cmpxchg，开销可忽略）；
-- **代际**：gen 取值 mod 4；current=gen，previous=gen-1，gen-2/gen-3 为死代（槽位可复用）。mod-4 设计使"双清"（双过期）可表示为 gen += 2，current/previous 始终可区分；
-- **惰性轮换**：不整块清表。lookup 时 entry.gen ∉ {current, previous} 视为空槽；insert 覆盖死代/空槽；轮换 = shard 头内 gen 字节 + expire 戳更新，在 shard 锁内完成——无跨 worker 惊群；
+- **两半区结构**（方案 A）：shard 内桶数组均分两个半区，half[cur&1] 承载 current 代，half[(cur-1)&1] 承载 previous 代——Go 双 map 的空间物化。半区内部同代同质（无墓碑），lookup 遇 virgin（gen 字节==0xFF）即停，探测长度被半区 75% 负载上界约束；
+- **代际**：gen 取值 mod 4；current=gen，previous=gen-1。mod-4 设计使"双清"（双过期）可表示为 gen += 2（同半区奇偶，两半区均需清除），current/previous 始终可区分；entry 的 gen 字节只作防御性校验，不承担惰性回收；
+- **轮换 = eager 清除**：check 入口按 Go 顺序先判轮换——`now > expire[cur] + interval` → gen+=2 且两半区 memset 0xFF；否则 `fill ≥ 半区容量×0.75 || now > expire[cur]` → gen+=1 且新 current 半区 memset 0xFF（每 shard 512KB 级，<1ms，持本 shard 锁；轮换 6 分钟才一次，无惊群）。**不存在惰性标签复用**；
+- **查-插顺序（与 Go IsDuplicate 逐字对齐）**：轮换判断 → 查 current 半区（命中→真值表返回，不插入）→ 插入 current 半区（首个 virgin，fill++；无 virgin 属不可达防御分支，fail-closed 返回 1）→ 查 previous 半区（命中→真值表返回，晋升已由插入完成）；
 - **轮换竞态**：多 worker 先后持锁触发轮换 → 序列化执行；持过期视图者多翻一代 → 窗口局部缩短几分钟，安全无害（接受，不设计全局协调）；
-- **过期戳**：expire[g] = 该代截止时间（ngx_current_msec），轮换时写入。
+- **过期戳**：expire[g] = 该代截止时间（秒域，ngx 侧由 ngx_current_msec/1000 喂入），轮换时写入。
 
 ## 6. 生命周期
 
@@ -96,7 +99,7 @@ stream {
 |------|------|
 | zone 注册/初始化失败 | emerg，拒绝启动（fail fast） |
 | worker attach 校验失败 | emerg，拒绝启动 |
-| shard 满且两代均活（无法插入） | 触发轮换；轮换后仍满（理论极端）→ 按"非重复"放行 + error 日志（可用性优先，与 Go 缓存满即轮换的宽松语义一致） |
+| current 半区插入时无 virgin 槽（理论不可达：rotate-first 后新半区已清空 + 75% 上界；防御分支） | fail-closed 返回 1（判重拒绝）+ error 日志（对齐 v1 内部异常语义；审查修订） |
 | worker 崩溃持锁 | zone 对应 shard 死锁直至 reload；文档化，与官方模块一致 |
 | 运行时任何内部异常 | 维持 v1 静默黑洞原则：判定失败宁可放行记日志，不向客户端发任何字节（抗探测要求不变） |
 
@@ -112,12 +115,16 @@ stream {
 
 | 风险 | 缓解 |
 |------|------|
-| 代际轮换并发正确性 | 锁内原子翻转 + mod-4 编码；并发测试 + TSAN |
+| 代际轮换并发正确性 | 锁内 eager 清除 + mod-4 编码；并发测试 + TSAN |
 | tag 规则反直觉（§3.6）导致实现错误 | 真值表写入规格 + 全分支单测 + 对照 Go 源码注释 |
 | reload 继承行为依赖 nginx 内部实现细节 | e2e 语义对实测（§9.4）；继承失败则行为退化为"清空"，安全方向正确 |
 | shm 内存无法被 ASan 插桩 | 核心逻辑 malloc 后备路径保持全 sanitizer 覆盖 |
 | 默认 64m 对小 VPS 偏重 | 指令可调（min 1m ≈ 4.9 万条目），文档给容量换算 |
 
-## 11. 工作量
+## 11. 设计修订记录
+
+- **2026-08-31（任务 1 审查驱动，用户批准方案 A）**：原"惰性轮换 + 死代槽复用"设计存在 virgin 耗尽后永久全 shard 扫描的 DoS 面（死代槽在链条中段产生，lookup 不敢以死代终止）。修订为两半区 + 轮换 eager 清除（本节 ）；顺带消解 mod-4 惰性标签的"复活"歧义与满表晋升窗口；插入无槽分支由 fail-open 修为 fail-closed。
+
+## 12. 工作量
 
 约 1-1.5k 行 C（表核心 ~400 + 锁注入/生命周期 ~300 + 指令 ~100 + 测试 ~500）+ e2e 扩展。估 2-3 周（子代理驱动 + 逐任务审查，沿用 v1 执行方式）。
