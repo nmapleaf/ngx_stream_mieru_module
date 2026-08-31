@@ -1,4 +1,4 @@
-/* TSAN 并发正确性测试：src/mieru_replay_shm.c（V2a 任务 2，修复轮 1）。
+/* TSAN 并发正确性测试：src/mieru_replay_shm.c（V2a 任务 2，修复轮 2）。
  * 构建：tests/Makefile `tsan` target 专属（-fsanitize=thread -pthread，
  * 与 ASan 套件互斥，不进默认 make test）。同一源码可用
  * `make bin/test_replay_shm_concurrent_noop` 以 no-op 锁构建（红绿
@@ -21,19 +21,26 @@
  *              now=0 且 `0 > 0` 为假不放行到期轮换，半区阈值 ≫ 每 shard
  *              期望 fill 不放行容量轮换），且全部 shard gen==0。
  *
- *   相位 B（并发轮换相位）：
- *     新一代 worker（新 key 命名空间）继续跑同样的"首 0 次 1"严格
- *     断言；barrier 确认全部 worker 已运行后，主线程持自己的独立
- *     描述符把假时钟推到 now=INTERVAL_SEC 并逐 shard 驱动轮换，
- *     与 worker 的并发 check() 正面竞争（eager memset 与 gen/fill/
- *     expire 写入首次置于并发压力下）。
- *     单轮换保留 previous 半区，worker 的"二次必 1"在并发单轮换下
- *     仍然成立（旧 key 转 previous 仍判重）；本相位不推进到双过期
- *     窗口，严格断言不被合法破坏。
+ *   相位 B（并发轮换相位，修复轮 2 受控生命周期握手）：
+ *     新一代 worker（新 key 命名空间）持续跑同样的"首 0 次 1"严格
+ *     断言，直到 rotation_done 置位才退出（而非固定迭代数跑完就退）；
+ *     worker 只在 rotation_active 置位后递增专用计数器
+ *     progress_during_rotation。主线程时序：置 rotation_active →
+ *     barrier 放行 → 逐 worker 自旋确认 progress_during_rotation>0
+ *     （每 worker 至少一次 active 窗口内 check，确认前不推进时钟）
+ *     → 推进假时钟到 now=INTERVAL_SEC 并驱动全部 64 shard 轮换 →
+ *     断言 driven==64 → 断言每个 worker 计数器 >0 且较驱动前快照
+ *     严格增长（证明其 check 与 eager clear/gen/fill/expire 写入窗口
+ *     真实重叠）→ 置 rotation_done → join。
+ *     由此堵死双向竞态：worker 在 rotation_done 前不得退出，主线
+ *     程在确认全 worker active 前不开始轮换——没有任何合法调度能让
+ *     "worker 全退后主线程独自轮换"假绿通过（修复轮 2 Major）。
+ *     时钟只推进到单轮换窗口（expire_sec[1]=10，now=5 不越界），
+ *     worker 的"首 0 次 1"严格断言在并发下保持成立。
  *     断言 3c：driven==64——逐 shard 驱动后持锁读取 gen==1（无锁读
- *              会构成 TSAN 数据竞争，故代际观测走注入锁）；轮换驱动
- *              前后 worker 进度计数严格推进；join 后全部 worker 完成
- *              全部 op、全部 shard gen==1。
+ *              会构成 TSAN 数据竞争，故代际观测走注入锁）；逐 worker
+ *              active 计数器确认与驱动窗口严格增长；join 后全部
+ *              worker 至少跑满各自 nkeys 下限、全部 shard gen==1。
  *
  *   串行协议方向场景（reformat 到全新表后精确核验，worker 已全部
  *   join，无并发）：
@@ -128,6 +135,15 @@ static void mutex_unlock_cb(void *ctx) {
 
 static atomic_ulong g_now_sec = 0;
 
+/* 修复轮 2 受控生命周期握手（并发轮换假绿 Major 定向修复）：
+ * rotation_active 置位后 worker 才递增 progress_during_rotation；
+ * rotation_done 置位前 worker 不得退出负载循环。主线程在确认全部
+ * worker 进入 active 窗口前不开始轮换、在驱动完 64 shard 轮换并核验
+ * 逐 worker 计数器严格增长后才置 rotation_done。两个方向的竞态都被
+ * 堵死：不存在"worker 全退后主线程独自轮换"仍能通过断言的调度。 */
+static atomic_int g_rotation_active = 0;
+static atomic_int g_rotation_done = 0;
+
 /* ---- worker ---- */
 
 typedef struct {
@@ -138,7 +154,11 @@ typedef struct {
     uint64_t hi_seed_base; /* sm64 输入偏移：hi = sm64(base + tid*nkeys + i) */
     uint64_t nkeys;
     pthread_barrier_t *bar; /* 非 NULL：open 后先过屏障再放行负载 */
+    int handshake;          /* 相位 B：受控生命周期握手（退出看
+                             * rotation_done，计数看 rotation_active） */
     atomic_ulong progress;  /* 已完成的 key 数（主线程进度观测用） */
+    atomic_ulong progress_during_rotation; /* 只在 rotation_active 置位后
+                             * 递增：证明本 worker 的 check 落在轮换窗口内 */
     int ok;                 /* 本 worker 严格断言全过 = 1 */
 } worker_arg_t;
 
@@ -163,14 +183,40 @@ static void *worker(void *p) {
     if (a->bar != NULL) {
         pthread_barrier_wait(a->bar);
     }
-    for (i = 0; i < a->nkeys; i++) {
+    for (i = 0; ; i++) {
         uint64_t lo = a->lo_base + (uint64_t)a->tid;
-        uint64_t hi = sm64(a->hi_seed_base + (uint64_t)a->tid * a->nkeys + i);
+        uint64_t hi;
         uint64_t now;
+        int active = 0;
         int r1;
         int r2;
+
+        /* 退出条件：相位 A 固定迭代数；相位 B（握手）至少跑满 nkeys
+         * 且 rotation_done 置位后才退出——rotation_done 在全部 64 shard
+         * 轮换驱动完成并核验 worker 重叠后才置位，故本 worker 的 check()
+         * 必然贯穿整个轮换写入窗口。 */
+        if (!a->handshake) {
+            if (i >= a->nkeys) {
+                break;
+            }
+        } else if (i >= a->nkeys &&
+                   atomic_load_explicit(&g_rotation_done,
+                                        memory_order_acquire)) {
+            break;
+        }
+
+        /* sm64 双射 + i*N_THREADS+tid 跨步播种：任意迭代次数下各 worker
+         * key 两两唯一（相位 B 是变长循环，tid*nkeys+i 区间会重叠）。 */
+        hi = sm64(a->hi_seed_base + i * (uint64_t)N_THREADS +
+                  (uint64_t)a->tid);
         memcpy(key, &lo, 8);
         memcpy(key + 8, &hi, 8);
+        if (a->handshake) {
+            /* 先采样 active 再 check：计数器递增代表本对 check 是在
+             * rotation_active 置位之后执行的。 */
+            active = atomic_load_explicit(&g_rotation_active,
+                                          memory_order_acquire);
+        }
         now = atomic_load_explicit(&g_now_sec, memory_order_relaxed);
         r1 = mieru_replay_shm_check(t, key, MIERU_REPLAY_EMPTY_TAG, now);
         if (r1 != 0) {
@@ -188,6 +234,10 @@ static void *worker(void *p) {
             record_fail();
             a->ok = 0;
             break;
+        }
+        if (active) {
+            atomic_fetch_add_explicit(&a->progress_during_rotation, 1,
+                                      memory_order_release);
         }
         atomic_store_explicit(&a->progress, (unsigned long)(i + 1),
                               memory_order_release);
@@ -368,7 +418,10 @@ int main(void) {
         args[i].hi_seed_base = 0;
         args[i].nkeys = PHASE_A_KEYS;
         args[i].bar = NULL;
+        args[i].handshake = 0;
         atomic_store_explicit(&args[i].progress, 0, memory_order_relaxed);
+        atomic_store_explicit(&args[i].progress_during_rotation, 0,
+                              memory_order_relaxed);
         args[i].ok = 1;
         if (pthread_create(&th[i], NULL, worker, &args[i]) != 0) {
             printf("FAIL setup: pthread_create %u\n", i);
@@ -409,15 +462,16 @@ int main(void) {
     }
 
     /* ================= 相位 B：并发轮换相位 =================
-     * 新 key 命名空间的 worker 全部就位（barrier 放行）后，主线程把
-     * 假时钟推进到 now=INTERVAL_SEC 并逐 shard 驱动轮换：eager 清除
-     * 与 gen/fill/expire 写入与 worker 的并发 check() 正面竞争。
-     * 时钟只推进到单轮换窗口（expire_sec[1]=10，now=5 不越界），
-     * worker 的"首 0 次 1"严格断言在并发下保持成立。 */
+     * 新 key 命名空间的 worker 持续跑负载直到 rotation_done 置位；主线
+     * 程按受控生命周期握手推进：置 rotation_active → barrier 放行 → 逐
+     * worker 确认 active 窗口内 check → 推进假时钟并驱动 64 shard 轮换
+     * → 核验逐 worker 计数器严格增长 → 置 rotation_done → join。 */
     if (pthread_barrier_init(&bar, NULL, N_THREADS + 1) != 0) {
         printf("FAIL setup: barrier init\n");
         return 1;
     }
+    atomic_store_explicit(&g_rotation_active, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_rotation_done, 0, memory_order_relaxed);
     for (i = 0; i < N_THREADS; i++) {
         args[i].block = block;
         args[i].shm_size = shm_size;
@@ -426,29 +480,47 @@ int main(void) {
         args[i].hi_seed_base = 0x40000000ULL;
         args[i].nkeys = PHASE_B_KEYS;
         args[i].bar = &bar;
+        args[i].handshake = 1;
         atomic_store_explicit(&args[i].progress, 0, memory_order_relaxed);
+        atomic_store_explicit(&args[i].progress_during_rotation, 0,
+                              memory_order_relaxed);
         args[i].ok = 1;
         if (pthread_create(&th[i], NULL, worker, &args[i]) != 0) {
             printf("FAIL setup: pthread_create %u\n", i);
             return 1;
         }
     }
-    /* barrier 确认全部 worker 已 open 并就位；再等每个 worker 真实
-     * 跑起来（progress>0），确保轮换驱动时它们正在并发 check()。
-     * 看门狗兜底任何卡死。 */
+    /* barrier 前置位 rotation_active：全部 worker 从首轮迭代起即在
+     * active 窗口内跑 check。barrier 放行后逐 worker 自旋确认
+     * progress_during_rotation>0（每 worker 至少一次 active 内 check）——
+     * 确认前主线程不推进时钟、不开始轮换；看门狗兜底任何卡死。 */
+    atomic_store_explicit(&g_rotation_active, 1, memory_order_release);
     pthread_barrier_wait(&bar);
     for (i = 0; i < N_THREADS; i++) {
-        while (atomic_load_explicit(&args[i].progress,
+        while (atomic_load_explicit(&args[i].progress_during_rotation,
                                     memory_order_acquire) == 0) {
             sched_yield();
         }
     }
     {
-        unsigned long p0;
-        unsigned long p1;
+        unsigned long v0[N_THREADS];
         uint32_t driven;
+        int all_active = 1;
+        int overlap_ok = 1;
 
-        p0 = total_progress(args, N_THREADS);
+        for (i = 0; i < N_THREADS; i++) {
+            v0[i] = atomic_load_explicit(&args[i].progress_during_rotation,
+                                         memory_order_acquire);
+            if (v0[i] == 0) {
+                all_active = 0;
+            }
+        }
+        check_true("A3c: every worker checked inside rotation-active window",
+                   all_active);
+        /* 推进假时钟（只进单轮换窗口：expire_sec[1]=10，now=5 不越界）
+         * 并逐 shard 驱动轮换——eager memset 与 gen/fill/expire 写入与 8
+         * 线程并发 check() 正面竞争（每 shard 驱动后 sched_yield 放大
+         * 交错窗口）。 */
         atomic_store_explicit(&g_now_sec, INTERVAL_SEC,
                               memory_order_relaxed);
         c = 0;
@@ -456,9 +528,22 @@ int main(void) {
                                 &c);
         check_int("A3c: shards observed rotated to gen 1 mid-phase",
                   (long long)driven, MIERU_REPLAY_SHM_SHARDS);
-        p1 = total_progress(args, N_THREADS);
-        check_true("A3c: workers progressed while rotations were driven",
-                   p1 > p0);
+        /* 逐 worker 计数器较驱动前快照严格增长：证明每个 worker 的
+         * check() 贯穿 64 shard 轮换写入窗口（非一致快照假绿已堵死——
+         * worker 此刻全部被握手禁止退出，且计数器只增不减）。 */
+        for (i = 0; i < N_THREADS; i++) {
+            unsigned long v1 = atomic_load_explicit(
+                &args[i].progress_during_rotation, memory_order_acquire);
+            if (v1 <= v0[i]) {
+                printf("FAIL A3c: worker %u no progress across rotation "
+                       "drive (%lu -> %lu)\n", i, v0[i], v1);
+                record_fail();
+                overlap_ok = 0;
+            }
+        }
+        check_true("A3c: every worker kept checking while rotations were "
+                   "driven", overlap_ok);
+        atomic_store_explicit(&g_rotation_done, 1, memory_order_release);
     }
     for (i = 0; i < N_THREADS; i++) {
         pthread_join(th[i], NULL);
@@ -466,7 +551,8 @@ int main(void) {
     pthread_barrier_destroy(&bar);
 
     /* 断言 1b / 3c 收尾：严格判定在并发轮换相位同样全过；全部 worker
-     * 完成全部 op；全部 shard 停在 gen==1（单轮换恰好一次）。 */
+     * 至少跑满各自 nkeys 下限（握手循环退出条件保证）；全部 shard 停在
+     * gen==1（单轮换恰好一次）。 */
     {
         int all_ok = 1;
         uint32_t gen1 = 0;
@@ -477,9 +563,10 @@ int main(void) {
         }
         check_true("A1b: per-key first-fresh/second-dup "
                    "(concurrent rotation phase)", all_ok);
-        check_int("A3c: all workers completed their ops",
-                  (long long)total_progress(args, N_THREADS),
-                  (long long)N_THREADS * PHASE_B_KEYS);
+        check_true("A3c: all workers completed their ops (>= per-worker "
+                   "floor)",
+                   total_progress(args, N_THREADS) >=
+                       (unsigned long)N_THREADS * PHASE_B_KEYS);
         for (i = 0; i < MIERU_REPLAY_SHM_SHARDS; i++) {
             if (shard_base(block, BPS, i)->gen == 1) {
                 gen1++;
