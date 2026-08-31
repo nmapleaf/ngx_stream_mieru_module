@@ -133,7 +133,15 @@ int mieru_replay_shm_format(void *block, size_t shm_size,
 /* 打开已格式化的块，返回进程内描述符。locks 指向调用方拥有的
  * mieru_replay_lock_t[MIERU_REPLAY_SHM_SHARDS] 数组（64 项均须
  * 非空函数指针，寿命须覆盖描述符寿命）。块未格式化/校验失败
- * （含 header 中 expire_interval_sec == 0）/参数非法/OOM 返回 NULL。 */
+ * （含 header 中 expire_interval_sec == 0）/参数非法/OOM 返回 NULL。
+ *
+ * 描述符线程归属契约：描述符不跨线程/进程共享——并发或跨 worker
+ * 场景每线程/每进程对同一内存 block 各 open 一个独立描述符；共享
+ * 的只是 block 与调用方注入的锁实现（锁实现自身必须可并发：
+ * pthread_mutex / ngx_shmtx 均满足）。描述符内含每次 check 读写的
+ * 诊断字段（last_check_probes），跨线程共享同一描述符构成数据竞争。
+ * 跨进程共享 block 时锁的 ctx 不得携带指针（指针跨进程无意义）——
+ * 任务 3 按 shard 索引定址 shm 内保留槽。 */
 mieru_replay_shm_t *mieru_replay_shm_open(void *block, size_t shm_size,
                                           mieru_replay_lock_t *locks);
 

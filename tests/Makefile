@@ -8,6 +8,9 @@ SODIUM_CFLAGS := -I$(SODIUM_PREFIX)/include
 SODIUM_LIBS := -L$(SODIUM_PREFIX)/lib -Wl,-rpath,$(abspath $(SODIUM_PREFIX)/lib) -lsodium
 
 TESTS := $(patsubst test_%.c,bin/test_%,$(wildcard test_*.c))
+# TSAN 并发测试与 ASan 互斥、需 pthread，排除出默认 make test 套件，
+# 由 tsan target（独立 CFLAGS）构建/运行。
+TESTS := $(filter-out bin/test_replay_shm_concurrent,$(TESTS))
 
 .PHONY: run
 run: $(TESTS)
@@ -56,6 +59,24 @@ bin/test_%: test_%.c $(CORE_SRCS) | bin
 
 bin:
 	mkdir -p bin
+
+# TSAN 套件（独立于默认 make test，与 ASan 互斥：-fsanitize=thread）。
+# tsan-noop 用 no-op 锁构建同一测试，红绿有效性验证——必须 FAIL（证明
+# 测试对锁真实生效敏感），不属回归套件，单独手动运行。
+TSAN_CFLAGS := -Wall -Wextra -Werror -std=c11 -g -O1 -fsanitize=thread -pthread
+
+.PHONY: tsan tsan-noop
+tsan: bin/test_replay_shm_concurrent
+	./bin/test_replay_shm_concurrent
+
+bin/test_replay_shm_concurrent: test_replay_shm_concurrent.c ../src/mieru_replay_shm.c ../src/mieru_replay_shm.h | bin
+	$(CC) $(TSAN_CFLAGS) -I../src -o $@ test_replay_shm_concurrent.c
+
+tsan-noop: bin/test_replay_shm_concurrent_noop
+	./bin/test_replay_shm_concurrent_noop
+
+bin/test_replay_shm_concurrent_noop: test_replay_shm_concurrent.c ../src/mieru_replay_shm.c ../src/mieru_replay_shm.h | bin
+	$(CC) $(TSAN_CFLAGS) -DMIERU_REPLAY_CONC_NOOP_LOCKS=1 -I../src -o $@ test_replay_shm_concurrent.c
 
 .PHONY: clean
 clean:
