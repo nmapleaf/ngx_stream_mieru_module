@@ -1,4 +1,4 @@
-/* TSAN 并发正确性测试：src/mieru_replay_shm.c（V2a 任务 2，修复轮 3）。
+/* TSAN 并发正确性测试：src/mieru_replay_shm.c（V2a 任务 2，修复轮 4）。
  * 构建：tests/Makefile `tsan` target 专属（-fsanitize=thread -pthread，
  * 与 ASan 套件互斥，不进默认 make test）。同一源码可用
  * `make bin/test_replay_shm_concurrent_noop` 以 no-op 锁构建（红绿
@@ -21,59 +21,44 @@
  *              now=0 且 `0 > 0` 为假不放行到期轮换，半区阈值 ≫ 每 shard
  *              期望 fill 不放行容量轮换），且全部 shard gen==0。
  *
- *   相位 B（并发轮换相位，修复轮 3 定稿：有界 fresh + heartbeat +
- *     驱动 epoch）：
+ *   相位 B（并发轮换相位，修复轮 4：有界 fresh + heartbeat +
+ *     同 shard 临界区绑定握手；drive epoch 仅保留作进度编排）：
  *     worker（每线程）两阶段：
  *       1. 有界 fresh 阶段：固定 PHASE_B_KEYS 个唯一 key（沿用
  *          sm64(base + i*N_THREADS + tid) 跨步播种），每个严格
- *          "首查 0、次查 1"。N_THREADS × PHASE_B_KEYS 与单 shard
- *          容量阈值的换算余量见 BPS 宏注释——从构造上排除容量轮换
- *          （修复轮 3 Major 2：无界 fresh 插入可在受控驱动前把
- *          shard 容量轮换到 gen==1，只看最终 gen 的驱动会误计
- *          driven）。
- *       2. heartbeat 阶段：复用自己的 0 号 fresh key 作专用
- *          heartbeat key，循环至 rotation_done：读 epoch 值 e0
- *          （acquire）→ check(heartbeat_key)（恒必 1：同签名空标签
- *          判重——轮换前 current 命中，轮换瞬间 previous 命中并晋
- *          升，晋升后 current 命中）→ 读 e1（acquire）→ 若
- *          e0==e1==1 则递增本线程 epoch_checks。heartbeat key 的
- *          fill 成本：其 shard 轮换时最多晋升插入一次（此后 current
- *          命中不再插入）——8 worker × 1 key 最多 8 次晋升，远低于
- *          阈值，容量轮换不可能。
- *       退出条件：rotation_done 置位（acquire 读）；断言失败仍记
- *       failures 后退出（不假绿：worker 早逝后主线程自旋由 60s 看
- *       门狗兜底判 FAIL）。
+ *          "首查 0、次查 1"。容量余量见 BPS 宏注释，从构造上排除
+ *          受控时钟推进前的容量轮换。
+ *       2. heartbeat 阶段：复用自己的 0 号 fresh key，循环至
+ *          rotation_done；同签名空标签在轮换前 current 命中、轮换
+ *          后 previous 命中并晋升，故每次 check 恒必 1。worker 0 的
+ *          heartbeat key 映射到指定竞争 shard S；它的锁回调带线程
+ *          局部角色标记，专门参与下面的握手。
  *     主线程时序（严格按序）：
- *       1. 过 barrier 确认全部 worker 已启动；逐 worker 自旋等其
- *          progress ≥ 1（60s 看门狗兜底）。
- *       2. 持各 shard 锁记录 gen_before[64]，断言全 0——受控窗口
- *          开启前无任何轮换的证据（容量轮换由构造排除 + 假时钟未
- *          动）。
- *       3. 推进假时钟 0→5（单轮换窗口：expire_sec[1]=10，now=5 不
- *          越界）。
- *       4. 用自己持有的独立描述符对 shard 0 check 一个探测 key，随
- *          后持锁断言 gen[0] 已由 0 转为 1——轮换真实发生在受控窗
- *          口内的证据（触发者可以是本驱动或任一 worker 的并发
- *          check，两者都在窗口内）。
- *       5. 置 drive_epoch=1（release）——epoch 开启晚于首次真实轮
- *          换。
- *       6. 逐 worker 自旋等其 epoch_checks ≥ 1——每个 worker 都在
- *          epoch 内完成了完整 check，而 epoch 开启晚于首次真实轮
- *          换，overlap 得证（修复轮 3 Major 1：前后快照法里 worker
- *          可在采样后/驱动前递增一次、随后整个驱动期被剥夺调度；
- *          epoch 计数严格落在首次真实轮换之后，假绿调度被堵死）。
- *       7. 驱动剩余 shard 1..63：逐个 check 探测 key 并断言 gen[i]
- *          0→1 转换（gen_before[i]==0 已断言，容量轮换构造排除、
- *          时钟只推进一次——观察到的 gen==1 必由本受控窗口内的真
- *          实轮换产生，不存在提前轮换）。
- *       8. 断言 driven==64（计数来自逐 shard 真实转换观测）。
- *       9. 置 rotation_done → join → 收尾断言（heartbeat 期同 key
- *          恒 1 由 a->ok 覆盖；条目数落在构造上下界内，注释说明）。
- *     断言 3c：driven==64（逐 shard 驱动后持锁读 gen==1——无锁读
- *              会构成 TSAN 数据竞争，故代际观测走注入锁）；逐
- *              worker epoch_checks≥1；join 后全部 worker 恰好跑满
- *              有界 fresh 下限、全部 shard gen==1、fill 总和 ∈
- *              [64, 8×PHASE_B_KEYS+64]。
+ *       1. 过 barrier 后逐 worker 等 progress==PHASE_B_KEYS，确保全部
+ *          离开 fresh 阶段、进入 heartbeat；持各 shard 锁记录
+ *          gen_before[64] 并断言全 0。
+ *       2. 主线程用独立描述符对 S 做正常 check。S 的 driver lock 回
+ *          调先 pthread_mutex_lock；成功后发布 now=5，release 写
+ *          driver_in_cs=1，并在仍持 S 锁时自旋等 worker_waiting=1。
+ *       3. worker 0 的 S lock 回调 acquire 看到 driver_in_cs==1，先
+ *          release 写 worker_waiting=1，再 pthread_mutex_lock——此时
+ *          driver 正持有同一 S mutex，故 worker 真实阻塞。为堵住
+ *          "worker 初读 0 后 driver 抢锁、worker 无标记睡眠"窄竞态，
+ *          worker 0 在看到 1 前用 trylock+yield 重试，不会无标记阻塞。
+ *       4. driver 观测 waiting 后才返回 check 临界区，执行 gen 0→1
+ *          轮换；worker 在整个 eager clear/gen/fill/expire 写临界区内
+ *          持续阻塞。driver unlock 前先清 driver_in_cs，再释放 mutex。
+ *          handshake_observed 是"driver 确实观察到 waiting"硬断言。
+ *       5. worker 获锁后清 waiting，完成被阻塞的 heartbeat check；其
+ *          返回值单独锁存并硬断言为 1（旧 key 在 previous 窗口保
+ *          留），从而把竞争与协议结果绑定到同一次 check。
+ *       6. 开启 drive_epoch 并确认每个 worker 又完成一次 heartbeat，
+ *          再驱动 S 之外的 63 shard；最终 driven==64、全 shard gen==1
+ *          与 fill 构造界仍保留。epoch 不再被当作临界区重叠证据。
+ *     防死锁：worker 0 完成 fresh 后，在 rotation_done 前必不断用同
+ *              一 heartbeat key 重试 S；driver 持 S 等它，60s wall
+ *              watchdog 兜底异常退出。worker 只等 driver 最终会释放
+ *              的这一把 mutex，双方不存在第二把锁或反向依赖。
  *
  *   串行协议方向场景（reformat 到全新表后精确核验，worker 已全部
  *   join，无并发）：
@@ -148,16 +133,85 @@ static void check_true(const char *name, int cond) {
     check_int(name, cond ? 1 : 0, 1);
 }
 
-/* ---- 锁注入：pthread_mutex（每 shard 一把）/ no-op 切换 ---- */
+/* ---- 共享假时钟 + 锁注入握手 ---- */
+
+/* 相位 A 锁死 now=0；相位 B 的指定 shard 驱动者在已经持有该 shard
+ * mutex 后才发布 now=5，保证它自己执行受控单轮换。 */
+static atomic_ulong g_now_sec = 0;
 
 static pthread_mutex_t g_mutexes[MIERU_REPLAY_SHM_SHARDS];
 static mieru_replay_lock_t g_locks[MIERU_REPLAY_SHM_SHARDS];
+
+/* 修复轮 4 的临界区绑定握手。g_contention_shard 是 worker 0 的
+ * heartbeat key 所在 shard S，在相位 B 创建线程前一次性写入。driver
+ * 的 S-lock 回调在 pthread_mutex_lock 成功后：发布 now=5，再 release
+ * 写 driver_in_cs=1，并持锁自旋等 worker_waiting=1。worker 0 的下一次
+ * heartbeat 在同一回调入口 acquire 看到 driver_in_cs 后，先 release
+ * 写 worker_waiting=1，再调用 pthread_mutex_lock，因 driver 正持有 S
+ * 而真实阻塞。driver 观测到 waiting 后才返回 check() 的临界区执行轮
+ * 换；unlock 回调先清 driver_in_cs 再释放 mutex。worker 获锁后清
+ * waiting，随后本次 heartbeat check 必返回 1（旧 key 在 previous 窗
+ * 口保留）。
+ *
+ * 防死锁：进入握手前主线程已确认 worker 0 完成有界 fresh 阶段；它在
+ * rotation_done 前只会用同一 heartbeat key 不断重试 S。driver 持有 S
+ * 后在 60s 看门狗界内必等到该回调，worker 则必阻塞在 driver 最终会释
+ * 放的同一 mutex；双方没有第二把锁或反向依赖。 */
+static uint32_t g_contention_shard = MIERU_REPLAY_SHM_SHARDS;
+static atomic_int g_driver_in_cs = 0;
+static atomic_int g_worker_waiting = 0;
+static atomic_int g_handshake_observed = 0;
+static atomic_int g_worker_contended_dup = 0;
+
+/* 同一锁表由所有独立描述符引用；调用方角色是线程局部的，避免把测试
+ * 观测字段塞进生产布局或改变 src/mieru_replay_shm.c/.h。 */
+static _Thread_local int t_driver_handshake_lock = 0;
+static _Thread_local int t_worker0_heartbeat_lock = 0;
+static _Thread_local int t_worker_waited_for_driver = 0;
 
 static void mutex_lock_cb(void *ctx) {
 #ifdef MIERU_REPLAY_CONC_NOOP_LOCKS
     (void)ctx;
 #else
-    pthread_mutex_lock((pthread_mutex_t *)ctx);
+    pthread_mutex_t *m = (pthread_mutex_t *)ctx;
+    uint32_t shard = (uint32_t)(m - g_mutexes);
+
+    if (t_worker0_heartbeat_lock && shard == g_contention_shard) {
+        /* 先观察再阻塞；trylock 循环堵住一个窄反例：worker 初读
+         * in_cs==0，driver 随即抢到 mutex 并置 1，而 worker 已在普通
+         * pthread_mutex_lock 内睡眠、来不及发布 waiting。看到 1 后仍
+         * 严格执行 store(waiting) → pthread_mutex_lock 的定稿顺序。 */
+        for (;;) {
+            if (atomic_load_explicit(&g_driver_in_cs,
+                                     memory_order_acquire) == 1) {
+                t_worker_waited_for_driver = 1;
+                atomic_store_explicit(&g_worker_waiting, 1,
+                                      memory_order_release);
+                pthread_mutex_lock(m); /* driver 持有 S：这里必须真实阻塞 */
+                atomic_store_explicit(&g_worker_waiting, 0,
+                                      memory_order_release);
+                return;
+            }
+            if (pthread_mutex_trylock(m) == 0) {
+                return;
+            }
+            sched_yield();
+        }
+    }
+
+    pthread_mutex_lock(m);
+    if (t_driver_handshake_lock && shard == g_contention_shard) {
+        /* mutex 已在本线程手中；此后 worker 看到 in_cs 即只能阻塞于 S。 */
+        atomic_store_explicit(&g_now_sec, INTERVAL_SEC,
+                              memory_order_release);
+        atomic_store_explicit(&g_driver_in_cs, 1, memory_order_release);
+        while (atomic_load_explicit(&g_worker_waiting,
+                                    memory_order_acquire) == 0) {
+            sched_yield(); /* 60s wall watchdog 兜底 worker 异常退出 */
+        }
+        atomic_store_explicit(&g_handshake_observed, 1,
+                              memory_order_release);
+    }
 #endif
 }
 
@@ -165,21 +219,19 @@ static void mutex_unlock_cb(void *ctx) {
 #ifdef MIERU_REPLAY_CONC_NOOP_LOCKS
     (void)ctx;
 #else
-    pthread_mutex_unlock((pthread_mutex_t *)ctx);
+    pthread_mutex_t *m = (pthread_mutex_t *)ctx;
+    uint32_t shard = (uint32_t)(m - g_mutexes);
+
+    if (t_driver_handshake_lock && shard == g_contention_shard) {
+        /* 逐字契约：离开临界区前先撤销 in_cs，再释放真实 mutex。 */
+        atomic_store_explicit(&g_driver_in_cs, 0, memory_order_release);
+    }
+    pthread_mutex_unlock(m);
 #endif
 }
 
-/* ---- 共享假时钟：原子秒表，相位 A 锁死 now=0，相位 B 由主线程推进 ---- */
-
-static atomic_ulong g_now_sec = 0;
-
-/* 修复轮 3 驱动 epoch + 受控生命周期（并发轮换假绿 Major 1/2 定向修
- * 复）：g_drive_epoch 由主线程在 shard 0 轮换被真实观测（gen 0→1）
- * 之后置位；worker 的 heartbeat 循环读到 e0==e1==1 才递增
- * epoch_checks——计数严格代表"一次完整 check 落在首次真实轮换之后
- * 的 epoch 内"，不存在快照法"采样后/驱动前递增一次随后整个驱动期
- * 被剥夺调度"的假绿调度。g_rotation_done 在全部 64 shard 的 0→1 转
- * 换被逐一观测后才置位，worker 在此之前不得退出 heartbeat 循环。 */
+/* 驱动 epoch/受控生命周期保留作相位进度编排；轮换与 worker check 的
+ * 跨线程同-shard 临界区重叠证据改由上面的锁握手提供。 */
 static atomic_int g_drive_epoch = 0;
 static atomic_int g_rotation_done = 0;
 
@@ -269,8 +321,9 @@ static void *worker(void *p) {
 
     /* heartbeat 阶段：专用 heartbeat key = 自己的 0 号 fresh key。每
      * 次迭代先读 epoch（acquire）再 check 再复读 epoch：e0==e1==1 代
-     * 表这次完整 check 落在 drive_epoch 内（epoch 单调 0→1，双读按规
-     * 格逐字实现，亦对未来多 epoch 扩展保持良定义）。 */
+     * 表这次完整 check 落在 drive_epoch 内（进度编排证据）。worker 0
+     * 额外用线程局部角色标记本次 S-lock 调用；若锁回调确认它曾阻塞
+     * 于持锁 driver，则本次 check 的返回值单独锁存为硬断言。 */
     if (a->heartbeat) {
         uint64_t lo = a->lo_base + (uint64_t)a->tid;
         uint64_t hi = sm64(a->hi_seed_base + (uint64_t)a->tid); /* i=0 */
@@ -289,9 +342,17 @@ static void *worker(void *p) {
             }
             e0 = atomic_load_explicit(&g_drive_epoch,
                                       memory_order_acquire);
-            now = atomic_load_explicit(&g_now_sec, memory_order_relaxed);
+            now = atomic_load_explicit(&g_now_sec, memory_order_acquire);
+            t_worker_waited_for_driver = 0;
+            t_worker0_heartbeat_lock = (a->tid == 0);
             r = mieru_replay_shm_check(t, key, MIERU_REPLAY_EMPTY_TAG,
                                        now);
+            t_worker0_heartbeat_lock = 0;
+            if (t_worker_waited_for_driver && r == 1) {
+                atomic_store_explicit(&g_worker_contended_dup, 1,
+                                      memory_order_release);
+            }
+            t_worker_waited_for_driver = 0;
             if (r != 1) {
                 printf("FAIL worker %u: heartbeat key check %d, want 1\n",
                        a->tid, r);
@@ -329,12 +390,14 @@ static void *watchdog(void *p) {
  * 锁读既是 TSAN 干净点，也是"轮换确实发生"的真实观测。驱动 key 必
  * 须全新（lo=0xffff0000+i 命名空间与 worker/probe/负载 key 均不重
  * 叠），否则会先被判重而拿不到插入位（空标签同签名恒拒）。
- * 返回 1 = {driver check==0 且 gen==want_gen}，0 = 不符（恒真断言
- * 修复：调用方以真实计数断言，仅全数达标才打印 ok）。 */
+ * handshake 非 0 时，仅这一次 check 把当前线程标记为 S 的握手 driver；
+ * lock/unlock 回调据此把观测严格绑定到 check 自身的临界区。返回 1 =
+ * {driver check==0 且 gen==want_gen}，0 = 不符（调用方以真实计数断言，
+ * 仅全数达标才打印 ok）。 */
 static int drive_one_shard(mieru_replay_shm_t *tm, void *block,
                            uint64_t bps, uint64_t seed, uint32_t idx,
                            uint64_t now, uint8_t want_gen,
-                           const char *phase, uint64_t *ck) {
+                           const char *phase, int handshake, uint64_t *ck) {
     uint8_t dk[16];
     uint64_t dlo = 0xffff0000u + idx;
     uint64_t dhi = 0;
@@ -352,7 +415,9 @@ static int drive_one_shard(mieru_replay_shm_t *tm, void *block,
             found = 1;
         }
     }
+    t_driver_handshake_lock = handshake;
     r = mieru_replay_shm_check(tm, dk, MIERU_REPLAY_EMPTY_TAG, now);
+    t_driver_handshake_lock = 0;
     if (r != 0) {
         printf("FAIL A3:%s rotation driver shard %u got %d\n", phase, idx,
                r);
@@ -382,7 +447,7 @@ static uint32_t drive_rotation(mieru_replay_shm_t *tm, void *block,
     uint32_t ok_cnt = 0;
     for (i = 0; i < MIERU_REPLAY_SHM_SHARDS; i++) {
         ok_cnt += (uint32_t)drive_one_shard(tm, block, bps, seed, i, now,
-                                            want_gen, phase, ck);
+                                            want_gen, phase, 0, ck);
     }
     return ok_cnt;
 }
@@ -536,18 +601,36 @@ int main(void) {
     }
 
     /* ================= 相位 B：并发轮换相位 =================
-     * 有界 fresh + heartbeat + 驱动 epoch（修复轮 3 定稿，规格与假绿
-     * 分析见文件头注释）。主线程严格按序：barrier → 逐 worker 进度
-     * 自旋 → 持锁记录 gen_before[64]（断言全 0）→ 推进假时钟 → 驱动
-     * shard 0 并观测 0→1 → 置 drive_epoch → 逐 worker 等
-     * epoch_checks≥1 → 驱动 shard 1..63（逐个观测 0→1）→ 断言
-     * driven==64 → 置 rotation_done → join → 收尾断言。 */
+     * 修复轮 4 在有界 fresh + heartbeat + epoch 编排上新增临界区绑定
+     * 握手。主线程严格按序：barrier → 等全部 worker 完成 fresh 进入
+     * heartbeat → 持锁记录 gen_before[64]（全 0）→ 对 worker 0 的
+     * heartbeat shard S 执行带观测 driver check（同一 S mutex 上形成
+     * driver 持锁/worker 阻塞）→ 硬断言握手与 worker 返回 1 → 开启
+     * epoch 并确认全 worker 继续推进 → 驱动其余 shard →
+     * rotation_done → join。 */
     if (pthread_barrier_init(&bar, NULL, N_THREADS + 1) != 0) {
         printf("FAIL setup: barrier init\n");
         return 1;
     }
+    atomic_store_explicit(&g_now_sec, 0, memory_order_relaxed);
     atomic_store_explicit(&g_drive_epoch, 0, memory_order_relaxed);
     atomic_store_explicit(&g_rotation_done, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_driver_in_cs, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_worker_waiting, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_handshake_observed, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_worker_contended_dup, 0,
+                          memory_order_relaxed);
+    {
+        uint8_t heartbeat_key[16];
+        uint64_t lo = 0x100u; /* worker 0: lo_base + tid */
+        uint64_t hi = sm64(0x40000000ULL); /* worker 0: i=0, tid=0 */
+
+        memcpy(heartbeat_key, &lo, 8);
+        memcpy(heartbeat_key + 8, &hi, 8);
+        g_contention_shard = shard_of(seed, heartbeat_key);
+        printf("controlled contention shard: %u (worker 0 heartbeat)\n",
+               g_contention_shard);
+    }
     for (i = 0; i < N_THREADS; i++) {
         args[i].block = block;
         args[i].shm_size = shm_size;
@@ -566,13 +649,13 @@ int main(void) {
             return 1;
         }
     }
-    /* 1. barrier 确认全部 worker 已启动；逐 worker 自旋等 progress≥1
-     *    （每个 worker 至少完成了一个 fresh key 的首次 check，确认其
-     *    真实开跑；看门狗兜底任何卡死）。 */
+    /* 1. barrier 确认全部 worker 已启动；逐 worker 等完整有界 fresh
+     *    阶段结束。这样 driver 持有 S 后，worker 0 不会因 fresh key
+     *    先阻塞而无法发布 waiting；它只会在 heartbeat 循环重复 S。 */
     pthread_barrier_wait(&bar);
     for (i = 0; i < N_THREADS; i++) {
         while (atomic_load_explicit(&args[i].progress,
-                                    memory_order_acquire) < 1) {
+                                    memory_order_acquire) < PHASE_B_KEYS) {
             sched_yield();
         }
     }
@@ -580,11 +663,11 @@ int main(void) {
         uint8_t gen_before[MIERU_REPLAY_SHM_SHARDS];
         uint32_t driven = 0;
         int all_zero = 1;
+        int handshake_seen;
 
         /* 2. gen_before：持各 shard 锁读，期望全 0——受控窗口开启前
          *    无任何轮换的证据。容量轮换由构造排除（有界 fresh，余量
-         *    见 BPS 宏注释）、假时钟未动（到期轮换不可能），故任何
-         *    gen_before[i]!=0 都意味着测试自身缺陷而非实现行为。 */
+         *    见 BPS 宏注释）、假时钟仍为 0（到期轮换不可能）。 */
         for (i = 0; i < MIERU_REPLAY_SHM_SHARDS; i++) {
             struct shm_shard *s = shard_base(block, BPS, i);
             g_locks[i].lock(g_locks[i].ctx);
@@ -597,30 +680,47 @@ int main(void) {
         check_true("A3c: no shard rotated before controlled window "
                    "(gen_before all 0)", all_zero);
 
-        /* 3. 推进假时钟 0→5（只进单轮换窗口：expire_sec[1]=10，
-         *    now=5 不越界）。此后任一 shard 上的任意 check 都可能触
-         *    发该 shard 的单轮换——全部落在受控窗口内。 */
-        atomic_store_explicit(&g_now_sec, INTERVAL_SEC,
-                              memory_order_relaxed);
-
-        /* 4. 驱动 shard 0 并持锁观测 gen[0] 0→1：轮换真实发生在受控
-         *    窗口内的证据（gen_before[0]==0 已断言；触发者可以是本
-         *    驱动或任一 worker 的并发 check，两者都在窗口内）。 */
+        /* 3. 先驱动指定 S。driver 的 lock 回调取得 S mutex 后才发布
+         *    now=5 / driver_in_cs，并持锁等 worker 0 在同一 mutex 前发布
+         *    worker_waiting。回调返回后，这个正常 check 在仍持锁时执行
+         *    gen 0→1 轮换；unlock 前先清 driver_in_cs。 */
         c = 0;
-        driven += (uint32_t)drive_one_shard(tm, block, BPS, seed, 0,
-                                            INTERVAL_SEC, 1, "c0", &c);
-        check_int("A3c: shard 0 gen 0->1 transition observed in window",
+        driven += (uint32_t)drive_one_shard(
+            tm, block, BPS, seed, g_contention_shard, INTERVAL_SEC, 1,
+            "cS", 1, &c);
+        check_int("A3c: contention shard gen 0->1 under driver lock",
                   (long long)driven, 1);
 
-        /* 5. 开启驱动 epoch（release）：epoch 开启严格晚于首次真实
-         *    轮换的观测。 */
-        atomic_store_explicit(&g_drive_epoch, 1, memory_order_release);
+        /* worker_waiting 是瞬时状态，driver 在持锁自旋中把实际观测锁存
+         * 到 handshake_observed；这是跨线程、同 shard 锁竞争的硬证据。
+         * 真实握手后再等 worker 返回，单独断言该次 heartbeat check==1
+         * （单轮换保留 previous 窗口）。no-op 红跑没有握手，直接以两
+         * 个断言 FAIL，不在这里无界等待。 */
+        handshake_seen = atomic_load_explicit(&g_handshake_observed,
+                                              memory_order_acquire);
+        check_true("A3c: driver observed worker 0 blocked on same shard lock",
+                   handshake_seen);
+        if (handshake_seen) {
+            while (atomic_load_explicit(&g_worker_contended_dup,
+                                        memory_order_acquire) == 0) {
+                sched_yield(); /* 60s wall watchdog 兜底 */
+            }
+        }
+        check_true("A3c: contended worker heartbeat remained duplicate "
+                   "after rotation", atomic_load_explicit(
+                       &g_worker_contended_dup, memory_order_acquire));
+        check_int("A3c: driver left contention critical section",
+                  atomic_load_explicit(&g_driver_in_cs,
+                                       memory_order_acquire), 0);
 
-        /* 6. 逐 worker 自旋等 epoch_checks≥1：每个 worker 都在 epoch
-         *    内完成了至少一次完整 heartbeat check，而 epoch 开启晚于
-         *    首次真实轮换——overlap 得证（worker 此刻全部被
-         *    rotation_done 禁止退出，epoch_checks 只增不减；看门狗
-         *    兜底）。 */
+        /* no-op 变体不会在 lock 回调发布时钟；在握手断言已经失败后补发
+         * 仅用于让原红绿竞态继续完整运行。正常 mutex 路径这里是幂等。 */
+        atomic_store_explicit(&g_now_sec, INTERVAL_SEC,
+                              memory_order_release);
+
+        /* 4. epoch 只作其余 worker 的进度编排：它不再承担临界区重叠
+         *    证明。每个 worker 都在 rotation_done 前继续 heartbeat。 */
+        atomic_store_explicit(&g_drive_epoch, 1, memory_order_release);
         for (i = 0; i < N_THREADS; i++) {
             while (atomic_load_explicit(&args[i].epoch_checks,
                                         memory_order_acquire) == 0) {
@@ -639,21 +739,21 @@ int main(void) {
                        "check inside drive epoch", all_epoch);
         }
 
-        /* 7. 驱动剩余 shard 1..63：逐个 check 探测 key 并断言 gen[i]
-         *    0→1 转换（gen_before[i]==0 已断言，容量轮换构造排除、
-         *    时钟只推进一次——观察到的 gen==1 必由本受控窗口内的真
-         *    实轮换产生；每 shard 驱动后 sched_yield 放大交错窗口，
-         *    eager memset 与 gen/fill/expire 写入与 8 线程并发
-         *    check() 正面竞争）。 */
-        for (i = 1; i < MIERU_REPLAY_SHM_SHARDS; i++) {
-            driven += (uint32_t)drive_one_shard(tm, block, BPS, seed, i,
-                                                INTERVAL_SEC, 1, "c", &c);
+        /* 5. 驱动 S 以外的 63 个 shard。gen_before 全 0、时钟仅推进到
+         *    单轮换窗口；最终每 shard 必停在 gen 1。指定 S 的 eager
+         *    clear/gen/fill/expire 写路径已由上面的同锁握手证明与
+         *    worker check 发生真实竞争，其余 shard 代码路径同构。 */
+        for (i = 0; i < MIERU_REPLAY_SHM_SHARDS; i++) {
+            if (i == g_contention_shard) {
+                continue;
+            }
+            driven += (uint32_t)drive_one_shard(
+                tm, block, BPS, seed, i, INTERVAL_SEC, 1, "c", 0, &c);
         }
-        /* 8. driven==64：计数来自逐 shard 真实 0→1 转换观测。 */
         check_int("A3c: shards observed rotated to gen 1 in controlled "
                   "drive", (long long)driven, MIERU_REPLAY_SHM_SHARDS);
 
-        /* 9. 放行 worker 退出。 */
+        /* 6. 放行 worker 退出。 */
         atomic_store_explicit(&g_rotation_done, 1, memory_order_release);
     }
     for (i = 0; i < N_THREADS; i++) {
