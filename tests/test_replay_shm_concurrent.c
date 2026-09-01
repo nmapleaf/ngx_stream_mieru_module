@@ -1,4 +1,4 @@
-/* TSAN 并发正确性测试：src/mieru_replay_shm.c（V2a 任务 2，修复轮 4）。
+/* TSAN 并发正确性测试：src/mieru_replay_shm.c（V2a 任务 2，修复轮 5）。
  * 构建：tests/Makefile `tsan` target 专属（-fsanitize=thread -pthread，
  * 与 ASan 套件互斥，不进默认 make test）。同一源码可用
  * `make bin/test_replay_shm_concurrent_noop` 以 no-op 锁构建（红绿
@@ -21,8 +21,8 @@
  *              now=0 且 `0 > 0` 为假不放行到期轮换，半区阈值 ≫ 每 shard
  *              期望 fill 不放行容量轮换），且全部 shard gen==0。
  *
- *   相位 B（并发轮换相位，修复轮 4：有界 fresh + heartbeat +
- *     同 shard 临界区绑定握手；drive epoch 仅保留作进度编排）：
+ *   相位 B（并发轮换相位，修复轮 5：有界 fresh + heartbeat +
+ *     同 shard EBUSY 证据握手；drive epoch 仅保留作进度编排）：
  *     worker（每线程）两阶段：
  *       1. 有界 fresh 阶段：固定 PHASE_B_KEYS 个唯一 key（沿用
  *          sm64(base + i*N_THREADS + tid) 跨步播种），每个严格
@@ -40,18 +40,20 @@
  *       2. 主线程用独立描述符对 S 做正常 check。S 的 driver lock 回
  *          调先 pthread_mutex_lock；成功后发布 now=5，release 写
  *          driver_in_cs=1，并在仍持 S 锁时自旋等 worker_waiting=1。
- *       3. worker 0 的 S lock 回调 acquire 看到 driver_in_cs==1，先
- *          release 写 worker_waiting=1，再 pthread_mutex_lock——此时
- *          driver 正持有同一 S mutex，故 worker 真实阻塞。为堵住
- *          "worker 初读 0 后 driver 抢锁、worker 无标记睡眠"窄竞态，
- *          worker 0 在看到 1 前用 trylock+yield 重试，不会无标记阻塞。
- *       4. driver 观测 waiting 后才返回 check 临界区，执行 gen 0→1
- *          轮换；worker 在整个 eager clear/gen/fill/expire 写临界区内
- *          持续阻塞。driver unlock 前先清 driver_in_cs，再释放 mutex。
- *          handshake_observed 是"driver 确实观察到 waiting"硬断言。
- *       5. worker 获锁后清 waiting，完成被阻塞的 heartbeat check；其
- *          返回值单独锁存并硬断言为 1（旧 key 在 previous 窗口保
- *          留），从而把竞争与协议结果绑定到同一次 check。
+ *       3. worker 0 的 S lock 回调 acquire 看到 driver_in_cs==1 后，
+ *          先 pthread_mutex_trylock；只有 rc==EBUSY 才锁存硬证据，
+ *          再 release 写 worker_waiting=1 → pthread_mutex_lock。看到 1
+ *          前仍用 trylock+yield 重试，避免无标记阻塞。
+ *       4. driver 观测到这个在 EBUSY 尝试之后发布的 waiting 标志，才
+ *          返回 check 临界区执行 gen 0→1 轮换；worker 的后续获锁被
+ *          mutex 顺序化在 driver 释放之后。纯 pthreads 无法证明阻塞
+ *          调用字面睡眠过：store(waiting)→lock 间的抢占窗口不可消
+ *          除，但任意调度下的 mutex 顺序化边成立，且 EBUSY 已证明尝
+ *          试落在 driver 临界区内——这是复审处方认可的收敛点。
+ *       5. worker 获锁后清 waiting，完成经 EBUSY/互斥边绑定的
+ *          heartbeat check；其返回值单独锁存并硬断言为 1（旧 key 在
+ *          previous 窗口保留），从而把竞争与协议结果绑定到同一次
+ *          check。
  *       6. 开启 drive_epoch 并确认每个 worker 又完成一次 heartbeat，
  *          再驱动 S 之外的 63 shard；最终 driven==64、全 shard gen==1
  *          与 fill 构造界仍保留。epoch 不再被当作临界区重叠证据。
@@ -72,6 +74,7 @@
  *
  * 60s wall 看门狗：任何相位卡死/死锁即 _exit(2) 判 FAIL。 */
 #define _POSIX_C_SOURCE 200809L /* pthread_barrier_*（-std=c11 严格模式隐藏） */
+#include <errno.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -142,24 +145,29 @@ static atomic_ulong g_now_sec = 0;
 static pthread_mutex_t g_mutexes[MIERU_REPLAY_SHM_SHARDS];
 static mieru_replay_lock_t g_locks[MIERU_REPLAY_SHM_SHARDS];
 
-/* 修复轮 4 的临界区绑定握手。g_contention_shard 是 worker 0 的
+/* 修复轮 5 的 EBUSY 证据握手。g_contention_shard 是 worker 0 的
  * heartbeat key 所在 shard S，在相位 B 创建线程前一次性写入。driver
- * 的 S-lock 回调在 pthread_mutex_lock 成功后：发布 now=5，再 release
- * 写 driver_in_cs=1，并持锁自旋等 worker_waiting=1。worker 0 的下一次
- * heartbeat 在同一回调入口 acquire 看到 driver_in_cs 后，先 release
- * 写 worker_waiting=1，再调用 pthread_mutex_lock，因 driver 正持有 S
- * 而真实阻塞。driver 观测到 waiting 后才返回 check() 的临界区执行轮
- * 换；unlock 回调先清 driver_in_cs 再释放 mutex。worker 获锁后清
- * waiting，随后本次 heartbeat check 必返回 1（旧 key 在 previous 窗
- * 口保留）。
+ * 的 S-lock 回调先取得 mutex，再发布 now=5 / driver_in_cs=1，并持锁
+ * 等 worker_waiting。worker 0 acquire 读到 in_cs==1 后，先 trylock S；
+ * 只有 EBUSY 才锁存 g_worker_saw_ebusy，再发布 waiting 并普通 lock。
+ * driver 观测的是这个 EBUSY 尝试之后的 waiting 标志，不声称直接观测
+ * 到 pthread_mutex_lock 已经字面阻塞。
  *
- * 防死锁：进入握手前主线程已确认 worker 0 完成有界 fresh 阶段；它在
- * rotation_done 前只会用同一 heartbeat key 不断重试 S。driver 持有 S
- * 后在 60s 看门狗界内必等到该回调，worker 则必阻塞在 driver 最终会释
- * 放的同一 mutex；双方没有第二把锁或反向依赖。 */
+ * 证明链：握手前主线程已确认全部 worker 的有界 fresh 阶段完成
+ * （progress==PHASE_B_KEYS）；driver 从发布 in_cs 之前到观测 waiting
+ * 之后持续持有 S。互斥性保证 in_cs==1 期间 S 的唯一持有者是 driver
+ * （其它 heartbeat 即使也定址到 S，也只能在同一 mutex 后等待）。故
+ * EBUSY 证明 worker 的尝试时刻确实落在 driver 的轮换临界区内。
+ *
+ * 不可约残余：纯 pthreads 无法消除 store(waiting)→mutex_lock 之间的
+ * 抢占窗口，因此不能证明阻塞调用字面睡眠过；但任意调度下 worker 的
+ * 本次 check 都被同一 mutex 顺序化在 driver 释放 S 之后。该顺序化边
+ * 加 EBUSY 时刻证据就是复审处方认可的收敛点。双方没有第二把锁或反向
+ * 依赖，60s wall watchdog 仍兜底异常路径。 */
 static uint32_t g_contention_shard = MIERU_REPLAY_SHM_SHARDS;
 static atomic_int g_driver_in_cs = 0;
 static atomic_int g_worker_waiting = 0;
+static atomic_int g_worker_saw_ebusy = 0;
 static atomic_int g_handshake_observed = 0;
 static atomic_int g_worker_contended_dup = 0;
 
@@ -177,17 +185,41 @@ static void mutex_lock_cb(void *ctx) {
     uint32_t shard = (uint32_t)(m - g_mutexes);
 
     if (t_worker0_heartbeat_lock && shard == g_contention_shard) {
-        /* 先观察再阻塞；trylock 循环堵住一个窄反例：worker 初读
-         * in_cs==0，driver 随即抢到 mutex 并置 1，而 worker 已在普通
-         * pthread_mutex_lock 内睡眠、来不及发布 waiting。看到 1 后仍
-         * 严格执行 store(waiting) → pthread_mutex_lock 的定稿顺序。 */
+        /* trylock 循环先堵住窄死锁反例：worker 初读 in_cs==0，driver
+         * 随即抢到 mutex 并置 1，而 worker 已在普通 lock 内睡眠、来不
+         * 及发布 waiting。acquire 一旦读到 1，则必须先取得 EBUSY 硬
+         * 证据，再按 waiting→lock 顺序接受 mutex 顺序化。 */
         for (;;) {
             if (atomic_load_explicit(&g_driver_in_cs,
                                      memory_order_acquire) == 1) {
-                t_worker_waited_for_driver = 1;
+                int rc = pthread_mutex_trylock(m);
+
+                if (rc == EBUSY) {
+                    atomic_store_explicit(&g_worker_saw_ebusy, 1,
+                                          memory_order_release);
+                    t_worker_waited_for_driver = 1;
+                    atomic_store_explicit(&g_worker_waiting, 1,
+                                          memory_order_release);
+                    pthread_mutex_lock(m);
+                    atomic_store_explicit(&g_worker_waiting, 0,
+                                          memory_order_release);
+                    return;
+                }
+
+                printf("FAIL worker 0: contention shard trylock rc=%d, "
+                       "want EBUSY\n", rc);
+                record_fail();
+                if (rc == 0) {
+                    /* trylock 已持锁；保留 lock 回调的所有权契约。 */
+                    return;
+                }
+
+                /* 异常 errno：不锁存 EBUSY 证据，但发布 waiting 让 driver
+                 * 能收口；全局 failures 与 A3c 硬断言会保持本次运行为
+                 * 红，普通 lock 只用于维持回调的锁所有权契约。 */
                 atomic_store_explicit(&g_worker_waiting, 1,
                                       memory_order_release);
-                pthread_mutex_lock(m); /* driver 持有 S：这里必须真实阻塞 */
+                pthread_mutex_lock(m);
                 atomic_store_explicit(&g_worker_waiting, 0,
                                       memory_order_release);
                 return;
@@ -201,7 +233,8 @@ static void mutex_lock_cb(void *ctx) {
 
     pthread_mutex_lock(m);
     if (t_driver_handshake_lock && shard == g_contention_shard) {
-        /* mutex 已在本线程手中；此后 worker 看到 in_cs 即只能阻塞于 S。 */
+        /* mutex 已在本线程手中；发布 in_cs 后 worker 的 trylock 必须
+         * 返回 EBUSY，且唯一持有者就是本 driver。 */
         atomic_store_explicit(&g_now_sec, INTERVAL_SEC,
                               memory_order_release);
         atomic_store_explicit(&g_driver_in_cs, 1, memory_order_release);
@@ -230,8 +263,8 @@ static void mutex_unlock_cb(void *ctx) {
 #endif
 }
 
-/* 驱动 epoch/受控生命周期保留作相位进度编排；轮换与 worker check 的
- * 跨线程同-shard 临界区重叠证据改由上面的锁握手提供。 */
+/* 驱动 epoch/受控生命周期保留作相位进度编排；跨线程同-shard 覆盖
+ * 证据由上面的 EBUSY 尝试与同一 mutex 顺序化边共同提供。 */
 static atomic_int g_drive_epoch = 0;
 static atomic_int g_rotation_done = 0;
 
@@ -322,8 +355,8 @@ static void *worker(void *p) {
     /* heartbeat 阶段：专用 heartbeat key = 自己的 0 号 fresh key。每
      * 次迭代先读 epoch（acquire）再 check 再复读 epoch：e0==e1==1 代
      * 表这次完整 check 落在 drive_epoch 内（进度编排证据）。worker 0
-     * 额外用线程局部角色标记本次 S-lock 调用；若锁回调确认它曾阻塞
-     * 于持锁 driver，则本次 check 的返回值单独锁存为硬断言。 */
+     * 额外用线程局部角色标记本次 S-lock 调用；若锁回调取得 driver
+     * 临界区内的 EBUSY 证据，则本次 check 的返回值单独锁存为硬断言。 */
     if (a->heartbeat) {
         uint64_t lo = a->lo_base + (uint64_t)a->tid;
         uint64_t hi = sm64(a->hi_seed_base + (uint64_t)a->tid); /* i=0 */
@@ -601,12 +634,12 @@ int main(void) {
     }
 
     /* ================= 相位 B：并发轮换相位 =================
-     * 修复轮 4 在有界 fresh + heartbeat + epoch 编排上新增临界区绑定
-     * 握手。主线程严格按序：barrier → 等全部 worker 完成 fresh 进入
+     * 修复轮 5 在有界 fresh + heartbeat + epoch 编排上新增 EBUSY 硬
+     * 证据。主线程严格按序：barrier → 等全部 worker 完成 fresh 进入
      * heartbeat → 持锁记录 gen_before[64]（全 0）→ 对 worker 0 的
-     * heartbeat shard S 执行带观测 driver check（同一 S mutex 上形成
-     * driver 持锁/worker 阻塞）→ 硬断言握手与 worker 返回 1 → 开启
-     * epoch 并确认全 worker 继续推进 → 驱动其余 shard →
+     * heartbeat shard S 执行带观测 driver check（worker 在同一 S mutex
+     * 上取得 EBUSY，再发布 waiting）→ 硬断言证据与 worker 返回 1 →
+     * 开启 epoch 并确认全 worker 继续推进 → 驱动其余 shard →
      * rotation_done → join。 */
     if (pthread_barrier_init(&bar, NULL, N_THREADS + 1) != 0) {
         printf("FAIL setup: barrier init\n");
@@ -617,6 +650,7 @@ int main(void) {
     atomic_store_explicit(&g_rotation_done, 0, memory_order_relaxed);
     atomic_store_explicit(&g_driver_in_cs, 0, memory_order_relaxed);
     atomic_store_explicit(&g_worker_waiting, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_worker_saw_ebusy, 0, memory_order_relaxed);
     atomic_store_explicit(&g_handshake_observed, 0, memory_order_relaxed);
     atomic_store_explicit(&g_worker_contended_dup, 0,
                           memory_order_relaxed);
@@ -681,9 +715,10 @@ int main(void) {
                    "(gen_before all 0)", all_zero);
 
         /* 3. 先驱动指定 S。driver 的 lock 回调取得 S mutex 后才发布
-         *    now=5 / driver_in_cs，并持锁等 worker 0 在同一 mutex 前发布
-         *    worker_waiting。回调返回后，这个正常 check 在仍持锁时执行
-         *    gen 0→1 轮换；unlock 前先清 driver_in_cs。 */
+         *    now=5 / driver_in_cs，并持锁等 worker 0 先在同一 mutex 上
+         *    取得 EBUSY 证据、再发布 worker_waiting。回调返回后，这个
+         *    正常 check 在仍持锁时执行 gen 0→1 轮换；unlock 前先清
+         *    driver_in_cs。 */
         c = 0;
         driven += (uint32_t)drive_one_shard(
             tm, block, BPS, seed, g_contention_shard, INTERVAL_SEC, 1,
@@ -691,18 +726,24 @@ int main(void) {
         check_int("A3c: contention shard gen 0->1 under driver lock",
                   (long long)driven, 1);
 
-        /* worker_waiting 是瞬时状态，driver 在持锁自旋中把实际观测锁存
-         * 到 handshake_observed；这是跨线程、同 shard 锁竞争的硬证据。
+        /* g_worker_saw_ebusy 是尝试时刻落在 driver 临界区的硬证据；
+         * worker_waiting 是随后发布的瞬时状态，driver 只把对此标志的
+         * 实际观测锁存到 handshake_observed，不声称直接观测到 blocked。
          * 真实握手后再等 worker 返回，单独断言该次 heartbeat check==1
-         * （单轮换保留 previous 窗口）。no-op 红跑没有握手，直接以两
+         * （单轮换保留 previous 窗口）。no-op 红跑没有握手，直接以三
          * 个断言 FAIL，不在这里无界等待。 */
         handshake_seen = atomic_load_explicit(&g_handshake_observed,
                                               memory_order_acquire);
-        check_true("A3c: driver observed worker 0 blocked on same shard lock",
-                   handshake_seen);
+        check_true("A3c: worker 0 found contention shard busy under driver "
+                   "lock (EBUSY evidence)", atomic_load_explicit(
+                       &g_worker_saw_ebusy, memory_order_acquire) == 1);
+        check_true("A3c: driver observed worker 0 waiting on same shard lock "
+                   "after EBUSY attempt", handshake_seen);
         if (handshake_seen) {
             while (atomic_load_explicit(&g_worker_contended_dup,
-                                        memory_order_acquire) == 0) {
+                                        memory_order_acquire) == 0 &&
+                   atomic_load_explicit(&failures,
+                                        memory_order_relaxed) == 0) {
                 sched_yield(); /* 60s wall watchdog 兜底 */
             }
         }
