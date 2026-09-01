@@ -47,7 +47,7 @@ _Static_assert(sizeof(struct shm_header) == MIERU_REPLAY_SHM_HEADER_BYTES,
                "header layout");
 
 struct shm_shard {
-    uint8_t lock_shm[MIERU_REPLAY_LOCK_SHM_BYTES]; /* ngx_shmtx_sh_t 保留槽 */
+    uint8_t lock_shm[MIERU_REPLAY_LOCK_SHM_BYTES]; /* 跨进程原子锁保留槽 */
     uint8_t gen;                                    /* 当前代 0..3 */
     uint8_t pad0[7];
     uint64_t expire_sec[4]; /* 按代标签索引的截止时刻 */
@@ -86,6 +86,9 @@ struct mieru_replay_shm {
     uint64_t last_check_probes;  /* 诊断：最近一次 check 的桶探测数
                                   * （进程内描述符字段，不入共享布局） */
 };
+
+/* 每 worker 进程独立；共享的是 hdr 指向的 shm block，而非描述符。 */
+static mieru_replay_shm_t *mieru_replay_shm_default;
 
 /* ---- 哈希（复制自 v1 mieru_replay.c，种子来自 shm header） ---- */
 
@@ -328,6 +331,19 @@ mieru_replay_shm_t *mieru_replay_shm_open(void *block, size_t shm_size,
 
 void mieru_replay_shm_close(mieru_replay_shm_t *t) {
     free(t); /* 只释放描述符；块与 locks 归调用方 */
+}
+
+void mieru_replay_shm_set_default(mieru_replay_shm_t *t) {
+    mieru_replay_shm_default = t;
+}
+
+int mieru_replay_shm_is_dup(const uint8_t key[16], uint32_t tag_hash,
+                            uint64_t now_sec) {
+    if (mieru_replay_shm_default == NULL) {
+        return 0;
+    }
+    return mieru_replay_shm_check(mieru_replay_shm_default, key, tag_hash,
+                                  now_sec);
 }
 
 /* ---- check ---- */

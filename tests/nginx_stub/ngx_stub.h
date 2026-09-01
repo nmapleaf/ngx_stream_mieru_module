@@ -100,4 +100,16 @@ extern char ngx_stub_last_log[1024];
 extern int ngx_stub_last_log_level;
 void ngx_stub_log_clear(void);
 
+/* shared-memory zone：malloc 后备；fresh 块先模拟 core slab start，
+ * old_cycle 非 NULL 且 name/tag/size 匹配时复用旧块并把旧 data 传给新
+ * zone init，模拟 reload 继承。 */
+ngx_int_t ngx_stub_shared_memory_init(ngx_cycle_t *cycle,
+                                      ngx_cycle_t *old_cycle);
+
+/* 共享锁槽原子操作计数（gcc __atomic 内建镜像）。 */
+extern ngx_uint_t ngx_stub_atomic_cmp_set_calls;
+extern ngx_uint_t ngx_stub_cpu_pause_calls;
+extern ngx_uint_t ngx_stub_sched_yield_calls;
+void ngx_stub_atomic_reset(void);
+
 #endif /* NGX_STUB_H */

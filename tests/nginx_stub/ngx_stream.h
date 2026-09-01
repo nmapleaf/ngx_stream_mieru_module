@@ -80,11 +80,13 @@ typedef struct {
 
 /* 裁剪版：仅保留胶水层访问的字段。 */
 typedef struct {
+    ngx_array_t servers; /* ngx_stream_core_srv_conf_t * */
     ngx_stream_phase_t phases[NGX_STREAM_LOG_PHASE + 1];
 } ngx_stream_core_main_conf_t;
 
 typedef struct {
     ngx_stream_content_handler_pt handler;
+    ngx_stream_conf_ctx_t *ctx;
     ngx_msec_t resolver_timeout;
     ngx_resolver_t *resolver;
     ngx_flag_t tcp_nodelay;

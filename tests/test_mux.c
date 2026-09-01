@@ -18,7 +18,7 @@ static int failures;
 
 /* Linker wrappers keep the production clock paths real by default while
  * allowing this test to inject independent wall and monotonic clocks. Replay
- * remains the real implementation; its wrapper only records the supplied
+ * remains the real shm facade; its wrapper only records the supplied
  * clock-domain value. */
 static int fake_clocks_enabled;
 static time_t fake_wall_sec;
@@ -29,8 +29,8 @@ static size_t replay_now_count;
 time_t __real_time(time_t *timer);
 int __real_timespec_get(struct timespec *ts, int base);
 int __real_clock_gettime(clockid_t clock_id, struct timespec *ts);
-int __real_mieru_replay_is_dup(mieru_replay_cache_t *rc,
-                               const uint8_t key[16], uint64_t now);
+int __real_mieru_replay_shm_is_dup(const uint8_t key[16], uint32_t tag_hash,
+                                   uint64_t now);
 
 time_t __wrap_time(time_t *timer) {
     time_t value;
@@ -68,12 +68,12 @@ int __wrap_clock_gettime(clockid_t clock_id, struct timespec *ts) {
     return 0;
 }
 
-int __wrap_mieru_replay_is_dup(mieru_replay_cache_t *rc,
-                               const uint8_t key[16], uint64_t now) {
+int __wrap_mieru_replay_shm_is_dup(const uint8_t key[16], uint32_t tag_hash,
+                                   uint64_t now) {
     if (fake_clocks_enabled && replay_now_count < ARRAY_LEN(replay_now_values)) {
         replay_now_values[replay_now_count++] = now;
     }
-    return __real_mieru_replay_is_dup(rc, key, now);
+    return __real_mieru_replay_shm_is_dup(key, tag_hash, now);
 }
 
 static void set_fake_clocks(uint64_t wall_sec, uint64_t monotonic_sec) {
@@ -212,20 +212,69 @@ static mieru_mux_handler_t make_handler(callback_log_t *log) {
     return handler;
 }
 
+#define TEST_REPLAY_SHM_SIZE (1u << 20)
+
+typedef struct {
+    void *block;
+    size_t size;
+    mieru_replay_lock_t locks[MIERU_REPLAY_SHM_SHARDS];
+    mieru_replay_shm_t *table;
+} test_replay_t;
+
+static void replay_noop_lock(void *ctx) { (void)ctx; }
+
+static int test_replay_init(test_replay_t *r) {
+    uint32_t i;
+
+    memset(r, 0, sizeof(*r));
+    r->size = TEST_REPLAY_SHM_SIZE;
+    r->block = malloc(r->size);
+    if (r->block == NULL) {
+        return -1;
+    }
+    for (i = 0; i < MIERU_REPLAY_SHM_SHARDS; i++) {
+        r->locks[i].ctx = NULL;
+        r->locks[i].lock = replay_noop_lock;
+        r->locks[i].unlock = replay_noop_lock;
+    }
+    if (mieru_replay_shm_format(r->block, r->size,
+                                MIERU_REPLAY_SHM_EXPIRE_SEC, 1) != 0) {
+        free(r->block);
+        memset(r, 0, sizeof(*r));
+        return -1;
+    }
+    r->table = mieru_replay_shm_open(r->block, r->size, r->locks);
+    if (r->table == NULL) {
+        free(r->block);
+        memset(r, 0, sizeof(*r));
+        return -1;
+    }
+    mieru_replay_shm_set_default(r->table);
+    return 0;
+}
+
+static void test_replay_destroy(test_replay_t *r) {
+    if (r == NULL) {
+        return;
+    }
+    mieru_replay_shm_set_default(NULL);
+    mieru_replay_shm_close(r->table);
+    free(r->block);
+    memset(r, 0, sizeof(*r));
+}
+
 typedef struct {
     mieru_user_table_t *users;
-    mieru_replay_cache_t *replay;
+    test_replay_t replay;
+    int owns_replay;
     mieru_mux_t *mux;
     callback_log_t log;
 } fixture_t;
 
-static int fixture_init_with_replay_mode(fixture_t *f,
-                                         mieru_replay_cache_t *replay,
-                                         int fixed_clocks) {
+static int fixture_init_mux(fixture_t *f, int fixed_clocks) {
     uint8_t hashed[MIERU_SHA256_LEN];
     mieru_mux_handler_t handler;
 
-    memset(f, 0, sizeof(*f));
     mieru_hash_password(goldvec_stream_vector.username,
                         goldvec_stream_vector.password, hashed);
     f->users = mieru_user_table_new(NULL, 0);
@@ -234,9 +283,7 @@ static int fixture_init_with_replay_mode(fixture_t *f,
                              hashed) != 0) {
         return -1;
     }
-    f->replay = replay;
-    f->mux = mieru_mux_new(f->users, replay, 1,
-                           goldvec_stream_vector.mtu);
+    f->mux = mieru_mux_new(f->users, 1, goldvec_stream_vector.mtu);
     if (f->mux == NULL) {
         return -1;
     }
@@ -254,25 +301,29 @@ static int fixture_init_with_replay_mode(fixture_t *f,
     return 0;
 }
 
-static int fixture_init_with_replay(fixture_t *f,
-                                    mieru_replay_cache_t *replay) {
-    return fixture_init_with_replay_mode(f, replay, 1);
+static int fixture_init_with_replay_mode(fixture_t *f, int fixed_clocks) {
+    memset(f, 0, sizeof(*f));
+    return fixture_init_mux(f, fixed_clocks);
 }
 
-static int fixture_init_with_system_clocks(fixture_t *f,
-                                           mieru_replay_cache_t *replay) {
-    return fixture_init_with_replay_mode(f, replay, 0);
+static int fixture_init_with_replay(fixture_t *f) {
+    return fixture_init_with_replay_mode(f, 1);
+}
+
+static int fixture_init_with_system_clocks(fixture_t *f) {
+    return fixture_init_with_replay_mode(f, 0);
 }
 
 static int fixture_init(fixture_t *f, uint64_t seed) {
-    mieru_replay_cache_t *replay = mieru_replay_new(
-        256, 360, TEST_MONOTONIC_SEC, seed);
-
-    if (replay == NULL) {
+    (void)seed;
+    memset(f, 0, sizeof(*f));
+    if (test_replay_init(&f->replay) != 0) {
         return -1;
     }
-    if (fixture_init_with_replay(f, replay) != 0) {
-        mieru_replay_free(replay);
+    f->owns_replay = 1;
+    if (fixture_init_mux(f, 1) != 0) {
+        test_replay_destroy(&f->replay);
+        f->owns_replay = 0;
         return -1;
     }
     return 0;
@@ -284,8 +335,8 @@ static void fixture_destroy(fixture_t *f, int free_replay) {
     }
     mieru_mux_free(f->mux);
     mieru_user_table_free(f->users);
-    if (free_replay) {
-        mieru_replay_free(f->replay);
+    if (free_replay && f->owns_replay) {
+        test_replay_destroy(&f->replay);
     }
     memset(f, 0, sizeof(*f));
 }
@@ -433,7 +484,7 @@ static void test_goldvec_one_byte_feed(void) {
 }
 
 static void test_replay_and_direct_decrypt_failure(void) {
-    mieru_replay_cache_t *shared;
+    test_replay_t shared;
     fixture_t first;
     fixture_t replayed;
     fixture_t tampered;
@@ -441,13 +492,12 @@ static void test_replay_and_direct_decrypt_failure(void) {
     size_t first_len = goldvec_stream_vector.segment_lengths[0];
     size_t second_len = goldvec_stream_vector.segment_lengths[1];
 
-    shared = mieru_replay_new(256, 360, TEST_MONOTONIC_SEC, 22);
-    check_true("shared replay cache init", shared != NULL);
-    if (shared == NULL) {
+    check_long("shared replay cache init", test_replay_init(&shared), 0);
+    if (shared.table == NULL) {
         return;
     }
     check_long("first replay fixture init",
-               fixture_init_with_replay(&first, shared), 0);
+               fixture_init_with_replay(&first), 0);
     check_long("first metadata accepted",
                mieru_mux_input(first.mux,
                                goldvec_stream_vector.client_wire,
@@ -455,7 +505,7 @@ static void test_replay_and_direct_decrypt_failure(void) {
     fixture_destroy(&first, 0);
 
     check_long("second replay fixture init",
-               fixture_init_with_replay(&replayed, shared), 0);
+               fixture_init_with_replay(&replayed), 0);
     check_long("replayed first metadata is protocol error",
                mieru_mux_input(replayed.mux,
                                goldvec_stream_vector.client_wire,
@@ -469,7 +519,7 @@ static void test_replay_and_direct_decrypt_failure(void) {
     check_long("terminal input does not repeat callback",
                replayed.log.protocol_error_calls, 1);
     fixture_destroy(&replayed, 0);
-    mieru_replay_free(shared);
+    test_replay_destroy(&shared);
 
     check_long("tamper fixture init", fixture_init(&tampered, 33), 0);
     check_long("tamper first segment accepted",
@@ -605,7 +655,7 @@ static void test_wall_clock_jumps_do_not_age_replay(void) {
     const uint64_t wall_rollback = wall - UINT64_C(1000);
     const uint64_t monotonic = UINT64_C(5000);
     const uint32_t session_id = UINT32_C(0x31415926);
-    mieru_replay_cache_t *shared = NULL;
+    test_replay_t shared;
     fixture_t first;
     fixture_t replayed;
     mieru_cipher_t cipher;
@@ -639,20 +689,19 @@ static void test_wall_clock_jumps_do_not_age_replay(void) {
                    wire, sizeof(wire), &wire_len), 0);
     mieru_cipher_clean(&cipher);
 
-    shared = mieru_replay_new(256, 360, monotonic, 90);
-    check_true("clock-domain replay cache init", shared != NULL);
-    if (shared == NULL) {
+    check_long("clock-domain replay cache init", test_replay_init(&shared), 0);
+    if (shared.table == NULL) {
         return;
     }
     replay_now_count = 0;
     fake_clocks_enabled = 1;
     set_fake_clocks(wall, monotonic);
     check_long("clock-domain first fixture init",
-               fixture_init_with_system_clocks(&first, shared), 0);
+               fixture_init_with_system_clocks(&first), 0);
     if (first.mux == NULL) {
         fake_clocks_enabled = 0;
         fixture_destroy(&first, 0);
-        mieru_replay_free(shared);
+        test_replay_destroy(&shared);
         return;
     }
     check_long("clock-domain initial open accepted",
@@ -681,7 +730,7 @@ static void test_wall_clock_jumps_do_not_age_replay(void) {
 
     set_fake_clocks(wall, monotonic + 3U);
     check_long("clock-domain replay fixture init",
-               fixture_init_with_system_clocks(&replayed, shared), 0);
+               fixture_init_with_system_clocks(&replayed), 0);
     if (replayed.mux != NULL) {
         check_long("wall jumps do not expire recorded first nonce",
                    mieru_mux_input(replayed.mux, wire, first_end),
@@ -691,7 +740,7 @@ static void test_wall_clock_jumps_do_not_age_replay(void) {
     }
     fake_clocks_enabled = 0;
     fixture_destroy(&replayed, 0);
-    mieru_replay_free(shared);
+    test_replay_destroy(&shared);
 }
 
 static int append_low_entropy_data_segment(

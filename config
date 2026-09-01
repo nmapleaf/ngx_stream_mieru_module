@@ -14,7 +14,7 @@ ngx_module_srcs="$ngx_addon_dir/src/ngx_stream_mieru_module.c \
                  $ngx_addon_dir/src/mieru_egress.c \
                  $ngx_addon_dir/src/mieru_key.c \
                  $ngx_addon_dir/src/mieru_mux.c \
-                 $ngx_addon_dir/src/mieru_replay.c \
+                 $ngx_addon_dir/src/mieru_replay_shm.c \
                  $ngx_addon_dir/src/mieru_segment.c \
                  $ngx_addon_dir/src/mieru_session.c \
                  $ngx_addon_dir/src/mieru_sha256.c \

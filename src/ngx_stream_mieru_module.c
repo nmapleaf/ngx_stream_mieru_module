@@ -27,16 +27,27 @@
  *   - 无 connect 超时定时器（Go net.Dialer{} 无超时，依赖 OS）；
  *   - socks5 reply 字节不序列化到会话（REJECT 与 dial 失败同为静默
  *     error close）；
- *   - worker_processes 强制为 1（init_process 校验，否则 emerg）。
+ *   - TCP 多 worker 共享固定名 shm zone 的防重放表；UDP 仍不接管。
  */
 #include "ngx_stream_mieru_module.h"
 
 #include "mieru_key.h"
-#include "mieru_replay.h"
+#include "mieru_replay_shm.h"
 
 /* 下游读/upstream 读共用的每连接暂存缓冲（单线程事件循环内串行使用）。 */
 #define NGX_STREAM_MIERU_RECV_BUF_SIZE 16384
+#define NGX_STREAM_MIERU_REPLAY_SHM_DEFAULT_SIZE (64 * 1024 * 1024)
+#define NGX_STREAM_MIERU_REPLAY_SHM_MIN_SIZE     (1 * 1024 * 1024)
 
+typedef struct {
+    size_t replay_shm_size;
+} ngx_stream_mieru_main_conf_t;
+
+_Static_assert(sizeof(ngx_atomic_t) <= MIERU_REPLAY_LOCK_SHM_BYTES,
+               "ngx_atomic_t exceeds replay shm lock slot");
+
+static void *ngx_stream_mieru_create_main_conf(ngx_conf_t *cf);
+static char *ngx_stream_mieru_init_main_conf(ngx_conf_t *cf, void *conf);
 static void *ngx_stream_mieru_create_srv_conf(ngx_conf_t *cf);
 static char *ngx_stream_mieru_merge_srv_conf(ngx_conf_t *cf, void *parent,
     void *child);
@@ -48,8 +59,13 @@ static char *ngx_stream_mieru_egress_default(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf);
 static void ngx_stream_mieru_srv_conf_cleanup(void *data);
 static ngx_int_t ngx_stream_mieru_postconfiguration(ngx_conf_t *cf);
+static ngx_int_t ngx_stream_mieru_replay_zone_init(ngx_shm_zone_t *zone,
+    void *data);
+static size_t ngx_stream_mieru_replay_block_size(ngx_shm_zone_t *zone);
 static ngx_int_t ngx_stream_mieru_init_process(ngx_cycle_t *cycle);
 static void ngx_stream_mieru_exit_process(ngx_cycle_t *cycle);
+static void ngx_stream_mieru_replay_lock(void *ctx);
+static void ngx_stream_mieru_replay_unlock(void *ctx);
 static ngx_int_t ngx_stream_mieru_content_handler(ngx_stream_session_t *s);
 static void ngx_stream_mieru_downstream_read(ngx_event_t *rev);
 static void ngx_stream_mieru_downstream_write(ngx_event_t *wev);
@@ -63,6 +79,15 @@ static void ngx_stream_mieru_on_close_session(mieru_mux_t *m, uint32_t sid,
 static void ngx_stream_mieru_on_protocol_error(mieru_mux_t *m, void *ctx);
 
 static ngx_command_t ngx_stream_mieru_commands[] = {
+
+    /* nginx zone 总大小；core slab 元数据占用前缀，实际 replay block
+     * 与容量会略小于该指令值。 */
+    { ngx_string("mieru_replay_shm_size"),
+      NGX_STREAM_MAIN_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_size_slot,
+      NGX_STREAM_MAIN_CONF_OFFSET,
+      offsetof(ngx_stream_mieru_main_conf_t, replay_shm_size),
+      NULL },
 
     { ngx_string("mieru"),
       NGX_STREAM_SRV_CONF|NGX_CONF_FLAG,
@@ -112,8 +137,8 @@ static ngx_command_t ngx_stream_mieru_commands[] = {
 static ngx_stream_module_t ngx_stream_mieru_module_ctx = {
     NULL,                                  /* preconfiguration */
     ngx_stream_mieru_postconfiguration,    /* postconfiguration */
-    NULL,                                  /* create_main_conf */
-    NULL,                                  /* init_main_conf */
+    ngx_stream_mieru_create_main_conf,
+    ngx_stream_mieru_init_main_conf,
     ngx_stream_mieru_create_srv_conf,
     ngx_stream_mieru_merge_srv_conf
 };
@@ -133,11 +158,46 @@ ngx_module_t ngx_stream_mieru_module = {
     NGX_MODULE_V1_PADDING
 };
 
-/* 服务端级防重放缓存：worker 级唯一实例（单 worker 强制）。
- * 时钟域 CLOCK_MONOTONIC 秒（见文件头注释）。 */
-static mieru_replay_cache_t *ngx_stream_mieru_replay;
+/* zone 名/注册标志由 master 配置阶段写入，fork 后 worker 继承；锁描述符
+ * 则由每个 worker 在 init_process 内指向共享槽上的 ngx_atomic_t。 */
+static ngx_str_t ngx_stream_mieru_replay_zone_name =
+    ngx_string("mieru_replay");
+static ngx_cycle_t *ngx_stream_mieru_replay_zone_cycle;
+static mieru_replay_shm_t *ngx_stream_mieru_replay;
+static mieru_replay_lock_t
+    ngx_stream_mieru_replay_locks[MIERU_REPLAY_SHM_SHARDS];
 
 /* ---------------- 指令解析 ---------------- */
+
+static void *
+ngx_stream_mieru_create_main_conf(ngx_conf_t *cf)
+{
+    ngx_stream_mieru_main_conf_t *conf;
+
+    conf = ngx_pcalloc(cf->pool, sizeof(*conf));
+    if (conf == NULL) {
+        return NULL;
+    }
+    conf->replay_shm_size = NGX_CONF_UNSET_SIZE;
+    return conf;
+}
+
+static char *
+ngx_stream_mieru_init_main_conf(ngx_conf_t *cf, void *conf)
+{
+    ngx_stream_mieru_main_conf_t *mmcf = conf;
+
+    (void) cf; /* stub 日志宏不求值 cf；真实 nginx 宏会使用。 */
+    if (mmcf->replay_shm_size == NGX_CONF_UNSET_SIZE) {
+        mmcf->replay_shm_size = NGX_STREAM_MIERU_REPLAY_SHM_DEFAULT_SIZE;
+    }
+    if (mmcf->replay_shm_size < NGX_STREAM_MIERU_REPLAY_SHM_MIN_SIZE) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "mieru_replay_shm_size must be at least 1m");
+        return NGX_CONF_ERROR;
+    }
+    return NGX_CONF_OK;
+}
 
 static void *
 ngx_stream_mieru_create_srv_conf(ngx_conf_t *cf)
@@ -534,7 +594,16 @@ static ngx_int_t
 ngx_stream_mieru_postconfiguration(ngx_conf_t *cf)
 {
     ngx_stream_core_main_conf_t *cmcf;
+    ngx_stream_core_srv_conf_t **cscfp;
+    ngx_stream_mieru_main_conf_t *mmcf;
+    ngx_stream_mieru_srv_conf_t *mscf;
     ngx_stream_handler_pt *h;
+    ngx_shm_zone_t *zone;
+    ngx_uint_t i;
+
+    /* 同一 master 解析新 cycle 时先清除旧标志；仅当前 cycle 确实注册
+     * zone 后才置位，fork 后 worker 由指针身份识别“未启用 mieru”。 */
+    ngx_stream_mieru_replay_zone_cycle = NULL;
 
     cmcf = ngx_stream_conf_get_module_main_conf(cf, ngx_stream_core_module);
     h = ngx_array_push(&cmcf->phases[NGX_STREAM_PREREAD_PHASE].handlers);
@@ -545,33 +614,227 @@ ngx_stream_mieru_postconfiguration(ngx_conf_t *cf)
      * 在 proxy_pass 之前按协议接管连接，故注册在 PREREAD 阶段；
      * `mieru off` 时 DECLINED，流量继续落到后续阶段。 */
     *h = ngx_stream_mieru_content_handler;
+
+    cscfp = cmcf->servers.elts;
+    for (i = 0; i < cmcf->servers.nelts; i++) {
+        if (cscfp[i] == NULL || cscfp[i]->ctx == NULL) {
+            continue;
+        }
+        mscf = cscfp[i]->ctx->srv_conf[ngx_stream_mieru_module.ctx_index];
+        if (mscf != NULL && mscf->enable) {
+            break;
+        }
+    }
+    if (i == cmcf->servers.nelts) {
+        return NGX_OK;
+    }
+
+    mmcf = ngx_stream_conf_get_module_main_conf(cf,
+                                                 ngx_stream_mieru_module);
+    if (mmcf == NULL || mmcf->replay_shm_size == NGX_CONF_UNSET_SIZE) {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                      "mieru replay main configuration is not initialized");
+        return NGX_ERROR;
+    }
+    zone = ngx_shared_memory_add(cf, &ngx_stream_mieru_replay_zone_name,
+                                 mmcf->replay_shm_size,
+                                 &ngx_stream_mieru_module);
+    if (zone == NULL) {
+        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                      "mieru replay shared memory zone registration failed");
+        return NGX_ERROR;
+    }
+    zone->init = ngx_stream_mieru_replay_zone_init;
+    ngx_stream_mieru_replay_zone_cycle = cf->cycle;
     return NGX_OK;
+}
+
+static size_t
+ngx_stream_mieru_replay_block_size(ngx_shm_zone_t *zone)
+{
+    u_char *end;
+    u_char *block;
+
+    if (zone == NULL || zone->shm.addr == NULL || zone->data == NULL) {
+        return 0;
+    }
+    end = zone->shm.addr + zone->shm.size;
+    block = zone->data;
+    if (block < zone->shm.addr || block >= end) {
+        return 0;
+    }
+    return (size_t) (end - block);
+}
+
+static ngx_int_t
+ngx_stream_mieru_replay_zone_init(ngx_shm_zone_t *zone, void *data)
+{
+    ngx_slab_pool_t *sp;
+    size_t block_size;
+
+    if (data != NULL) {
+        zone->data = data;
+        if (ngx_stream_mieru_replay_block_size(zone) == 0) {
+            ngx_log_error(NGX_LOG_EMERG, zone->shm.log, 0,
+                          "mieru replay inherited block is invalid");
+            return NGX_ERROR;
+        }
+        ngx_log_error(NGX_LOG_NOTICE, ngx_cycle->log, 0,
+                      "mieru replay zone inherited across reload");
+        return NGX_OK;
+    }
+
+    /* nginx core 在回调前已初始化 slab pool。保留其 header、页描述符和
+     * mutex，以 sp->start 后的可用区作为固定 replay block；本模块不调用
+     * ngx_slab_alloc。故实际 block/容量略小于指令配置的 zone 总大小。 */
+    if (zone->shm.addr == NULL) {
+        goto failed;
+    }
+    sp = (ngx_slab_pool_t *) zone->shm.addr;
+    zone->data = sp->start;
+    block_size = ngx_stream_mieru_replay_block_size(zone);
+    if (block_size == 0 ||
+        mieru_replay_shm_format(zone->data, block_size,
+                                MIERU_REPLAY_SHM_EXPIRE_SEC, 1) != 0)
+    {
+        goto failed;
+    }
+    return NGX_OK;
+
+failed:
+    zone->data = NULL;
+    ngx_log_error(NGX_LOG_EMERG, zone->shm.log, 0,
+                  "mieru replay shared memory zone initialization failed");
+    return NGX_ERROR;
 }
 
 /* ---------------- 进程生命周期 ---------------- */
 
+static ngx_shm_zone_t *
+ngx_stream_mieru_replay_find_zone(ngx_cycle_t *cycle)
+{
+    ngx_list_part_t *part;
+    ngx_shm_zone_t *zone;
+    ngx_uint_t i;
+
+    part = &cycle->shared_memory.part;
+    zone = part->elts;
+    for (i = 0; /* void */ ; i++) {
+        if (i >= part->nelts) {
+            if (part->next == NULL) {
+                break;
+            }
+            part = part->next;
+            zone = part->elts;
+            i = 0;
+        }
+        if (zone[i].tag == &ngx_stream_mieru_module &&
+            zone[i].shm.name.len == ngx_stream_mieru_replay_zone_name.len &&
+            ngx_strncmp(zone[i].shm.name.data,
+                        ngx_stream_mieru_replay_zone_name.data,
+                        ngx_stream_mieru_replay_zone_name.len) == 0)
+        {
+            return &zone[i];
+        }
+    }
+    return NULL;
+}
+
+static void
+ngx_stream_mieru_replay_lock(void *ctx)
+{
+    ngx_atomic_t *lock = ctx;
+    ngx_uint_t spins = 0;
+
+    for ( ;; ) {
+        if (*lock == 0 && ngx_atomic_cmp_set(lock, 0, ngx_pid)) {
+            return;
+        }
+        ngx_cpu_pause();
+        if (++spins == 2048) {
+            spins = 0;
+            ngx_sched_yield();
+        }
+    }
+}
+
+static void
+ngx_stream_mieru_replay_unlock(void *ctx)
+{
+    ngx_atomic_t *lock = ctx;
+
+    ngx_memory_barrier();
+    *lock = 0;
+}
+
+static void
+ngx_stream_mieru_replay_detach(void)
+{
+    mieru_replay_shm_set_default(NULL);
+    mieru_replay_shm_close(ngx_stream_mieru_replay);
+    ngx_stream_mieru_replay = NULL;
+}
+
 static ngx_int_t
 ngx_stream_mieru_init_process(ngx_cycle_t *cycle)
 {
-    ngx_core_conf_t *ccf;
-    uint64_t now_sec;
+    ngx_shm_zone_t *zone;
+    void *block;
+    uint64_t buckets_per_shard;
+    size_t block_size;
+    size_t shard_stride;
+    ngx_uint_t i;
 
-    ccf = (ngx_core_conf_t *) ngx_get_conf(cycle->conf_ctx, ngx_core_module);
-    if (ccf->worker_processes != 1) {
+    if (ngx_stream_mieru_replay_zone_cycle != cycle) {
+        return NGX_OK;
+    }
+
+    zone = ngx_stream_mieru_replay_find_zone(cycle);
+    if (zone == NULL) {
         ngx_log_error(NGX_LOG_EMERG, cycle->log, 0,
-                      "ngx_stream_mieru_module requires \"worker_processes 1\"");
+                      "mieru replay shared memory zone is missing");
+        return NGX_ERROR;
+    }
+    block = zone->data;
+    block_size = ngx_stream_mieru_replay_block_size(zone);
+    if (block_size == 0 ||
+        mieru_replay_shm_format(block, block_size,
+                                MIERU_REPLAY_SHM_EXPIRE_SEC, 0) != 0)
+    {
+        ngx_log_error(NGX_LOG_EMERG, cycle->log, 0,
+                      "mieru replay shared memory zone validation failed");
         return NGX_ERROR;
     }
 
-    now_sec = ngx_stream_mieru_monotonic_ms() / 1000;
+    ngx_stream_mieru_replay_detach();
+    ngx_memzero(ngx_stream_mieru_replay_locks,
+                sizeof(ngx_stream_mieru_replay_locks));
+
+    buckets_per_shard = mieru_replay_shm_buckets(block_size);
+    shard_stride = MIERU_REPLAY_SHM_SHARD_HEADER_BYTES +
+                   (size_t) buckets_per_shard * MIERU_REPLAY_ENTRY_SIZE;
+    for (i = 0; i < MIERU_REPLAY_SHM_SHARDS; i++) {
+        u_char *lock_slot = (u_char *) block +
+                            MIERU_REPLAY_SHM_HEADER_BYTES +
+                            (size_t) i * shard_stride;
+
+        ngx_stream_mieru_replay_locks[i].ctx = (void *) lock_slot;
+        ngx_stream_mieru_replay_locks[i].lock =
+            ngx_stream_mieru_replay_lock;
+        ngx_stream_mieru_replay_locks[i].unlock =
+            ngx_stream_mieru_replay_unlock;
+    }
+
     ngx_stream_mieru_replay =
-        mieru_replay_new(MIERU_REPLAY_SERVER_CAPACITY,
-                         MIERU_REPLAY_SERVER_EXPIRE_SEC, now_sec, 0);
+        mieru_replay_shm_open(block, block_size,
+                              ngx_stream_mieru_replay_locks);
     if (ngx_stream_mieru_replay == NULL) {
         ngx_log_error(NGX_LOG_EMERG, cycle->log, 0,
-                      "mieru replay cache init failed");
+                      "mieru replay shared memory attach failed");
+        ngx_stream_mieru_replay_detach();
         return NGX_ERROR;
     }
+    mieru_replay_shm_set_default(ngx_stream_mieru_replay);
     return NGX_OK;
 }
 
@@ -579,8 +842,8 @@ static void
 ngx_stream_mieru_exit_process(ngx_cycle_t *cycle)
 {
     (void) cycle;
-    mieru_replay_free(ngx_stream_mieru_replay);
-    ngx_stream_mieru_replay = NULL;
+    ngx_stream_mieru_replay_detach();
+    ngx_stream_mieru_replay_zone_cycle = NULL;
 }
 
 /* ---------------- 运行时 ---------------- */
@@ -656,10 +919,6 @@ ngx_stream_mieru_content_handler(ngx_stream_session_t *s)
     if (ngx_stream_get_module_ctx(s, ngx_stream_mieru_module) != NULL) {
         return NGX_DONE;   /* 防御：正常流程不会二次进入 */
     }
-    if (ngx_stream_mieru_replay == NULL) {
-        /* init_process 失败或尚未运行：fail-closed */
-        return NGX_ERROR;
-    }
 
     conn = calloc(1, sizeof(*conn));
     if (conn == NULL) {
@@ -670,7 +929,7 @@ ngx_stream_mieru_content_handler(ngx_stream_session_t *s)
         free(conn);
         return NGX_ERROR;
     }
-    conn->mux = mieru_mux_new(mscf->user_table, ngx_stream_mieru_replay,
+    conn->mux = mieru_mux_new(mscf->user_table,
                               mscf->user_hint_mandatory, (uint16_t) mscf->mtu);
     if (conn->mux == NULL) {
         free(conn->down_buf);

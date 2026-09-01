@@ -258,6 +258,47 @@ ngx_destroy_pool(ngx_pool_t *pool)
     free(pool);
 }
 
+/* ================= list ================= */
+
+ngx_int_t
+ngx_list_init(ngx_list_t *list, ngx_pool_t *pool, ngx_uint_t n, size_t size)
+{
+    list->part.elts = ngx_palloc(pool, n * size);
+    if (list->part.elts == NULL) {
+        return NGX_ERROR;
+    }
+    list->part.nelts = 0;
+    list->part.next = NULL;
+    list->last = &list->part;
+    list->size = size;
+    list->nalloc = n;
+    list->pool = pool;
+    return NGX_OK;
+}
+
+void *
+ngx_list_push(ngx_list_t *list)
+{
+    ngx_list_part_t *last = list->last;
+    void *elt;
+
+    if (last->nelts == list->nalloc) {
+        last = ngx_pcalloc(list->pool, sizeof(*last));
+        if (last == NULL) {
+            return NULL;
+        }
+        last->elts = ngx_palloc(list->pool, list->nalloc * list->size);
+        if (last->elts == NULL) {
+            return NULL;
+        }
+        list->last->next = last;
+        list->last = last;
+    }
+    elt = (u_char *) last->elts + list->size * last->nelts;
+    last->nelts++;
+    return elt;
+}
+
 /* ================= array ================= */
 
 ngx_array_t *
@@ -400,6 +441,7 @@ ngx_module_t ngx_stream_core_module = {
 ngx_cycle_t *ngx_cycle;
 ngx_queue_t ngx_posted_events;
 ngx_uint_t ngx_event_flags;
+ngx_pid_t ngx_pid = 1;
 
 long
 ngx_stub_random(void)
@@ -407,6 +449,171 @@ ngx_stub_random(void)
     static long counter = 0x1234abcd;
 
     return counter++;
+}
+
+/* ================= shared memory / atomic lock ================= */
+
+ngx_uint_t ngx_stub_atomic_cmp_set_calls;
+ngx_uint_t ngx_stub_cpu_pause_calls;
+ngx_uint_t ngx_stub_sched_yield_calls;
+
+void
+ngx_stub_atomic_reset(void)
+{
+    ngx_stub_atomic_cmp_set_calls = 0;
+    ngx_stub_cpu_pause_calls = 0;
+    ngx_stub_sched_yield_calls = 0;
+}
+
+ngx_uint_t
+ngx_stub_atomic_cmp_set(ngx_atomic_t *lock, ngx_atomic_t old,
+                        ngx_atomic_t set)
+{
+    uintptr_t expected = old;
+
+    ngx_stub_atomic_cmp_set_calls++;
+    return __atomic_compare_exchange_n(lock, &expected, set, 0,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+void
+ngx_stub_cpu_pause(void)
+{
+    ngx_stub_cpu_pause_calls++;
+}
+
+void
+ngx_stub_sched_yield(void)
+{
+    ngx_stub_sched_yield_calls++;
+}
+
+ngx_shm_zone_t *
+ngx_shared_memory_add(ngx_conf_t *cf, ngx_str_t *name, size_t size, void *tag)
+{
+    ngx_list_part_t *part;
+    ngx_shm_zone_t *zone;
+    ngx_uint_t i;
+
+    part = &cf->cycle->shared_memory.part;
+    zone = part->elts;
+    for (i = 0; /* void */ ; i++) {
+        if (i >= part->nelts) {
+            if (part->next == NULL) {
+                break;
+            }
+            part = part->next;
+            zone = part->elts;
+            i = 0;
+        }
+        if (zone[i].shm.name.len != name->len ||
+            ngx_strncmp(zone[i].shm.name.data, name->data, name->len) != 0)
+        {
+            continue;
+        }
+        if (zone[i].tag != tag ||
+            (size != 0 && zone[i].shm.size != size))
+        {
+            return NULL;
+        }
+        return &zone[i];
+    }
+
+    zone = ngx_list_push(&cf->cycle->shared_memory);
+    if (zone == NULL) {
+        return NULL;
+    }
+    ngx_memzero(zone, sizeof(*zone));
+    zone->shm.log = cf->cycle->log;
+    zone->shm.size = size;
+    zone->shm.name = *name;
+    zone->tag = tag;
+    return zone;
+}
+
+static ngx_shm_zone_t *
+ngx_stub_find_old_zone(ngx_cycle_t *old_cycle, ngx_shm_zone_t *want)
+{
+    ngx_list_part_t *part;
+    ngx_shm_zone_t *zone;
+    ngx_uint_t i;
+
+    if (old_cycle == NULL) {
+        return NULL;
+    }
+    part = &old_cycle->shared_memory.part;
+    zone = part->elts;
+    for (i = 0; /* void */ ; i++) {
+        if (i >= part->nelts) {
+            if (part->next == NULL) {
+                break;
+            }
+            part = part->next;
+            zone = part->elts;
+            i = 0;
+        }
+        if (zone[i].tag == want->tag &&
+            zone[i].shm.size == want->shm.size &&
+            zone[i].shm.name.len == want->shm.name.len &&
+            ngx_strncmp(zone[i].shm.name.data, want->shm.name.data,
+                        want->shm.name.len) == 0)
+        {
+            return &zone[i];
+        }
+    }
+    return NULL;
+}
+
+ngx_int_t
+ngx_stub_shared_memory_init(ngx_cycle_t *cycle, ngx_cycle_t *old_cycle)
+{
+    ngx_list_part_t *part = &cycle->shared_memory.part;
+    ngx_shm_zone_t *zone = part->elts;
+    ngx_uint_t i;
+
+    for (i = 0; /* void */ ; i++) {
+        ngx_shm_zone_t *old;
+
+        if (i >= part->nelts) {
+            if (part->next == NULL) {
+                break;
+            }
+            part = part->next;
+            zone = part->elts;
+            i = 0;
+        }
+        if (zone[i].init == NULL || zone[i].shm.size == 0) {
+            return NGX_ERROR;
+        }
+        old = ngx_stub_find_old_zone(old_cycle, &zone[i]);
+        if (old != NULL && old->shm.addr != NULL) {
+            zone[i].shm.addr = old->shm.addr;
+            zone[i].shm.exists = 1;
+            if (zone[i].init(&zone[i], old->data) != NGX_OK) {
+                return NGX_ERROR;
+            }
+            continue;
+        }
+        zone[i].shm.addr = ngx_pcalloc(cycle->pool, zone[i].shm.size);
+        if (zone[i].shm.addr == NULL) {
+            return NGX_ERROR;
+        }
+        {
+            ngx_slab_pool_t *sp = (ngx_slab_pool_t *) zone[i].shm.addr;
+            uintptr_t start = (uintptr_t) zone[i].shm.addr + 4096u;
+            uintptr_t end = (uintptr_t) zone[i].shm.addr + zone[i].shm.size;
+
+            start = (start + 4095u) & ~(uintptr_t) 4095u;
+            if (start >= end) {
+                return NGX_ERROR;
+            }
+            sp->start = (u_char *) start;
+        }
+        if (zone[i].init(&zone[i], NULL) != NGX_OK) {
+            return NGX_ERROR;
+        }
+    }
+    return NGX_OK;
 }
 
 /* ================= 事件 ================= */

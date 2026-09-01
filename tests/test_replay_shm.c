@@ -214,6 +214,34 @@ static void check_probes(const char *name, const mieru_replay_shm_t *t) {
     check_true(name, t->last_check_probes <= MAX_PROBES_PER_CHECK);
 }
 
+/* ---- D：worker 默认 facade ---- */
+
+static void test_default_facade(void) {
+    void *block = make_block(BPS_SMALL);
+    size_t sz = block_size_for(BPS_SMALL);
+    mieru_replay_shm_t *t = make_table(block, sz, 1);
+    uint8_t key[16];
+
+    make_key(0xface, key);
+    mieru_replay_shm_set_default(NULL);
+    check_int("D: NULL default first call passes",
+              mieru_replay_shm_is_dup(key, MIERU_REPLAY_EMPTY_TAG, 0), 0);
+    check_int("D: NULL default remains stateless",
+              mieru_replay_shm_is_dup(key, MIERU_REPLAY_EMPTY_TAG, 0), 0);
+
+    mieru_replay_shm_set_default(t);
+    check_int("D: installed default records fresh key",
+              mieru_replay_shm_is_dup(key, MIERU_REPLAY_EMPTY_TAG, 0), 0);
+    check_int("D: installed default rejects duplicate",
+              mieru_replay_shm_is_dup(key, MIERU_REPLAY_EMPTY_TAG, 0), 1);
+
+    mieru_replay_shm_set_default(NULL);
+    check_int("D: detached default passes again",
+              mieru_replay_shm_is_dup(key, MIERU_REPLAY_EMPTY_TAG, 0), 0);
+    mieru_replay_shm_close(t);
+    free(block);
+}
+
 /* ---- M：API 数学 ---- */
 
 static void test_api_math(void) {
@@ -1098,6 +1126,7 @@ int main(void) {
         g_locks2_real[i].unlock = noop_lock;
     }
 
+    test_default_facade();
     test_api_math();
     test_format_open_lifecycle();
     test_open_validation_and_tamper();

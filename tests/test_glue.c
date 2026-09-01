@@ -141,7 +141,10 @@ typedef struct {
     void *core_conf_ctx[1];
     ngx_stream_conf_ctx_t stream_ctx;
     void *main_confs[2];
+    void *srv_confs[2];
+    void *main_conf;
     ngx_stream_core_main_conf_t *cmcf;
+    ngx_stream_core_srv_conf_t config_cscf;
     ngx_stream_mieru_srv_conf_t *prev;
     ngx_stream_mieru_srv_conf_t *conf;
 } conf_fxt_t;
@@ -151,6 +154,7 @@ static ngx_stream_module_t *module_ctx(void) {
 }
 
 static void conf_fxt_init(conf_fxt_t *f) {
+    ngx_stream_core_srv_conf_t **cscfp;
     ngx_uint_t i;
 
     memset(f, 0, sizeof(*f));
@@ -162,21 +166,15 @@ static void conf_fxt_init(conf_fxt_t *f) {
     f->ccf.worker_processes = 1;
     f->core_conf_ctx[0] = &f->ccf;
     f->cycle.conf_ctx = (void ****) f->core_conf_ctx;
+    if (ngx_list_init(&f->cycle.shared_memory, f->pool, 1,
+                      sizeof(ngx_shm_zone_t)) != NGX_OK)
+    {
+        fprintf(stderr, "conf_fxt_init: shared memory list init failed\n");
+    }
     ngx_cycle = &f->cycle;
 
     ngx_stream_mieru_module.ctx_index = MOD_IDX;
     ngx_stream_core_module.ctx_index = CORE_IDX;
-
-    f->cmcf = ngx_pcalloc(f->pool, sizeof(*f->cmcf));
-    for (i = 0; i <= (ngx_uint_t) NGX_STREAM_LOG_PHASE; i++) {
-        ngx_array_t *a = ngx_array_create(f->pool, 1,
-                                          sizeof(ngx_stream_handler_pt));
-        f->cmcf->phases[i].handlers = *a;
-    }
-    f->main_confs[CORE_IDX] = f->cmcf;
-    f->main_confs[MOD_IDX] = NULL;
-    f->stream_ctx.main_conf = f->main_confs;
-    f->stream_ctx.srv_conf = NULL;
 
     f->cf.pool = f->pool;
     f->cf.cycle = &f->cycle;
@@ -184,8 +182,28 @@ static void conf_fxt_init(conf_fxt_t *f) {
     f->cf.ctx = &f->stream_ctx;
     f->cf.args = NULL;
 
+    f->cmcf = ngx_pcalloc(f->pool, sizeof(*f->cmcf));
+    f->cmcf->servers = *ngx_array_create(
+        f->pool, 1, sizeof(ngx_stream_core_srv_conf_t *));
+    for (i = 0; i <= (ngx_uint_t) NGX_STREAM_LOG_PHASE; i++) {
+        ngx_array_t *a = ngx_array_create(f->pool, 1,
+                                          sizeof(ngx_stream_handler_pt));
+        f->cmcf->phases[i].handlers = *a;
+    }
+
+    f->main_conf = module_ctx()->create_main_conf(&f->cf);
     f->prev = module_ctx()->create_srv_conf(&f->cf);
     f->conf = module_ctx()->create_srv_conf(&f->cf);
+
+    f->main_confs[CORE_IDX] = f->cmcf;
+    f->main_confs[MOD_IDX] = f->main_conf;
+    f->srv_confs[CORE_IDX] = &f->config_cscf;
+    f->srv_confs[MOD_IDX] = f->conf;
+    f->stream_ctx.main_conf = f->main_confs;
+    f->stream_ctx.srv_conf = f->srv_confs;
+    f->config_cscf.ctx = &f->stream_ctx;
+    cscfp = ngx_array_push(&f->cmcf->servers);
+    *cscfp = &f->config_cscf;
 }
 
 static void conf_fxt_destroy(conf_fxt_t *f) {
@@ -194,9 +212,8 @@ static void conf_fxt_destroy(conf_fxt_t *f) {
 }
 
 /* 以指令名查找并执行 handler。arg2 可为 NULL（单参数指令）。 */
-static char *conf_directive(conf_fxt_t *f, ngx_stream_mieru_srv_conf_t *conf,
-                            const char *name, const char *arg1,
-                            const char *arg2) {
+static char *conf_directive(conf_fxt_t *f, void *conf, const char *name,
+                            const char *arg1, const char *arg2) {
     ngx_command_t *cmds = ngx_stream_mieru_module.commands;
     ngx_command_t *cmd;
 
@@ -251,6 +268,38 @@ static char *conf_merge(conf_fxt_t *f) {
     return module_ctx()->merge_srv_conf(&f->cf, f->prev, f->conf);
 }
 
+static char *conf_init_main(conf_fxt_t *f) {
+    return module_ctx()->init_main_conf(&f->cf, f->main_conf);
+}
+
+static ngx_int_t conf_postconfiguration(conf_fxt_t *f,
+                                        ngx_cycle_t *old_cycle) {
+    ngx_int_t rc;
+
+    if (conf_init_main(f) != NGX_CONF_OK) {
+        return NGX_ERROR;
+    }
+    rc = module_ctx()->postconfiguration(&f->cf);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+    return ngx_stub_shared_memory_init(&f->cycle, old_cycle);
+}
+
+static size_t conf_replay_shm_size(conf_fxt_t *f) {
+    ngx_command_t *cmd;
+
+    for (cmd = ngx_stream_mieru_module.commands; cmd->name.len != 0; cmd++) {
+        if (cmd->name.len == sizeof("mieru_replay_shm_size") - 1 &&
+            ngx_memcmp(cmd->name.data, "mieru_replay_shm_size",
+                       sizeof("mieru_replay_shm_size") - 1) == 0)
+        {
+            return *(size_t *) ((u_char *) f->main_conf + cmd->offset);
+        }
+    }
+    return 0;
+}
+
 /* ---------------- 测试：指令与 merge ---------------- */
 
 static void test_conf_defaults(void) {
@@ -260,12 +309,39 @@ static void test_conf_defaults(void) {
     conf_fxt_init(&f);
     rc = conf_merge(&f);
     check_true("defaults: merge ok", rc == NGX_CONF_OK);
+    check_true("defaults: main init ok", conf_init_main(&f) == NGX_CONF_OK);
+    check_int("defaults: replay shm 64m", (long) conf_replay_shm_size(&f),
+              64L * 1024L * 1024L);
     check_int("defaults: enable off", f.conf->enable, 0);
     check_int("defaults: mtu 1400", (long) f.conf->mtu, 1400);
     check_int("defaults: hint off", f.conf->user_hint_mandatory, 0);
     check_int("defaults: egress allow", f.conf->egress_default, 0);
     check_true("defaults: no user table", f.conf->user_table == NULL);
     check_true("defaults: no egress", f.conf->egress == NULL);
+    conf_fxt_destroy(&f);
+}
+
+static void test_conf_replay_shm_size(void) {
+    conf_fxt_t f;
+
+    conf_fxt_init(&f);
+    check_true("replay shm: 1m directive accepted",
+               conf_directive(&f, f.main_conf, "mieru_replay_shm_size",
+                              "1m", NULL) == NGX_CONF_OK);
+    check_true("replay shm: 1m init accepted",
+               conf_init_main(&f) == NGX_CONF_OK);
+    check_int("replay shm: explicit 1m stored",
+              (long) conf_replay_shm_size(&f), 1024L * 1024L);
+    conf_fxt_destroy(&f);
+
+    conf_fxt_init(&f);
+    check_true("replay shm: sub-min directive parsed",
+               conf_directive(&f, f.main_conf, "mieru_replay_shm_size",
+                              "512k", NULL) == NGX_CONF_OK);
+    ngx_stub_log_clear();
+    check_true("replay shm: sub-min rejected",
+               conf_init_main(&f) == NGX_CONF_ERROR);
+    check_log_contains("replay shm: sub-min message", "at least 1m");
     conf_fxt_destroy(&f);
 }
 
@@ -834,21 +910,118 @@ static void test_conf_reload_cycles(void) {
 
 static void test_init_process(void) {
     conf_fxt_t f;
+    ngx_shm_zone_t *zone;
+    uint8_t key[16] = {0x42};
 
+    /* R1：模块已加载但没有任何 mieru on server，不注册 zone，worker
+     * init 必须直接成功（worker 数量无关）。 */
     conf_fxt_init(&f);
-    f.ccf.worker_processes = 1;
-    check_int("init_process: single worker ok",
+    f.ccf.worker_processes = 4;
+    check_true("init_process: disabled merge ok", conf_merge(&f) == NGX_CONF_OK);
+    check_int("init_process: disabled postconfiguration ok",
+              conf_postconfiguration(&f, NULL), NGX_OK);
+    check_int("init_process: disabled multi worker ok",
               ngx_stream_mieru_module.init_process(&f.cycle), NGX_OK);
+    check_int("init_process: disabled has no zone",
+              (long) f.cycle.shared_memory.part.nelts, 0);
+    conf_fxt_destroy(&f);
+
+    /* 启用时走 malloc 后备 zone + 64 个共享槽自旋锁；多 worker不再拒绝，
+     * facade 判重实际经过 gcc 原子 cmpxchg 镜像。 */
+    conf_fxt_init(&f);
+    f.ccf.worker_processes = 4;
+    conf_directive(&f, f.main_conf, "mieru_replay_shm_size", "1m", NULL);
+    conf_directive(&f, f.conf, "mieru", "on", NULL);
+    conf_directive(&f, f.conf, "mieru_user", "name=a", "password=b");
+    check_true("init_process: enabled merge ok", conf_merge(&f) == NGX_CONF_OK);
+    check_int("init_process: enabled postconfiguration ok",
+              conf_postconfiguration(&f, NULL), NGX_OK);
+    zone = f.cycle.shared_memory.part.elts;
+    check_true("init_process: replay block follows slab prefix",
+               (u_char *) zone->data > zone->shm.addr);
+    check_true("init_process: slab prefix reduces usable block",
+               (size_t) ((u_char *) zone->data - zone->shm.addr) > 0 &&
+               (size_t) (zone->shm.addr + zone->shm.size -
+                         (u_char *) zone->data) < zone->shm.size);
+    ngx_stub_atomic_reset();
+    check_int("init_process: multi worker succeeds",
+              ngx_stream_mieru_module.init_process(&f.cycle), NGX_OK);
+    check_int("init_process: shm facade fresh key",
+              mieru_replay_shm_is_dup(key, MIERU_REPLAY_EMPTY_TAG, 1), 0);
+    check_int("init_process: shm facade duplicate key",
+              mieru_replay_shm_is_dup(key, MIERU_REPLAY_EMPTY_TAG, 1), 1);
+    check_int("init_process: lock uses atomic cmpxchg",
+              (long) ngx_stub_atomic_cmp_set_calls, 2);
+    check_int("init_process: uncontended lock does not yield",
+              (long) ngx_stub_sched_yield_calls, 0);
     ngx_stream_mieru_module.exit_process(&f.cycle);
     conf_fxt_destroy(&f);
 
+    /* R1 fail-fast 对偶：postconfiguration 已置注册标志，但 zone 从 cycle
+     * 链表消失，必须 emerg + NGX_ERROR。 */
     conf_fxt_init(&f);
-    f.ccf.worker_processes = 4;
+    conf_directive(&f, f.main_conf, "mieru_replay_shm_size", "1m", NULL);
+    conf_directive(&f, f.conf, "mieru", "on", NULL);
+    conf_directive(&f, f.conf, "mieru_user", "name=a", "password=b");
+    check_true("init_process: missing-zone merge ok",
+               conf_merge(&f) == NGX_CONF_OK);
+    check_true("init_process: missing-zone main init ok",
+               conf_init_main(&f) == NGX_CONF_OK);
+    check_int("init_process: missing-zone registration ok",
+              module_ctx()->postconfiguration(&f.cf), NGX_OK);
+    f.cycle.shared_memory.part.nelts = 0;
     ngx_stub_log_clear();
-    check_int("init_process: multi worker rejected",
+    check_int("init_process: registered missing zone rejected",
               ngx_stream_mieru_module.init_process(&f.cycle), NGX_ERROR);
-    check_log_contains("init_process: emerg msg", "worker_processes");
+    check_log_contains("init_process: missing zone emerg", "zone is missing");
     conf_fxt_destroy(&f);
+}
+
+static void test_replay_zone_reload_inheritance(void) {
+    conf_fxt_t oldf;
+    conf_fxt_t newf;
+    ngx_shm_zone_t *old_zone;
+    ngx_shm_zone_t *new_zone;
+    uint8_t key[16] = {0};
+
+    conf_fxt_init(&oldf);
+    conf_directive(&oldf, oldf.main_conf, "mieru_replay_shm_size", "1m",
+                   NULL);
+    conf_directive(&oldf, oldf.conf, "mieru", "on", NULL);
+    conf_directive(&oldf, oldf.conf, "mieru_user", "name=a", "password=b");
+    check_true("replay reload: old merge ok", conf_merge(&oldf) == NGX_CONF_OK);
+    check_int("replay reload: old zone initialized",
+              conf_postconfiguration(&oldf, NULL), NGX_OK);
+    old_zone = oldf.cycle.shared_memory.part.elts;
+    check_int("replay reload: old worker attached",
+              ngx_stream_mieru_module.init_process(&oldf.cycle), NGX_OK);
+    check_int("replay reload: first key accepted",
+              mieru_replay_shm_is_dup(key, MIERU_REPLAY_EMPTY_TAG, 100), 0);
+    ngx_stream_mieru_module.exit_process(&oldf.cycle);
+
+    conf_fxt_init(&newf);
+    conf_directive(&newf, newf.main_conf, "mieru_replay_shm_size", "1m",
+                   NULL);
+    conf_directive(&newf, newf.conf, "mieru", "on", NULL);
+    conf_directive(&newf, newf.conf, "mieru_user", "name=a", "password=b");
+    check_true("replay reload: new merge ok", conf_merge(&newf) == NGX_CONF_OK);
+    ngx_stub_log_clear();
+    check_int("replay reload: matching zone inherited",
+              conf_postconfiguration(&newf, &oldf.cycle), NGX_OK);
+    new_zone = newf.cycle.shared_memory.part.elts;
+    check_true("replay reload: shm mapping reused",
+               new_zone->shm.addr == old_zone->shm.addr);
+    check_true("replay reload: replay block base reused",
+               new_zone->data == old_zone->data);
+    check_log_contains("replay reload: inherit notice", "inherited across reload");
+    check_int("replay reload: new worker attached",
+              ngx_stream_mieru_module.init_process(&newf.cycle), NGX_OK);
+    check_int("replay reload: inherited key rejected",
+              mieru_replay_shm_is_dup(key, MIERU_REPLAY_EMPTY_TAG, 101), 1);
+    ngx_stream_mieru_module.exit_process(&newf.cycle);
+
+    conf_fxt_destroy(&newf);
+    conf_fxt_destroy(&oldf);
 }
 
 /* ---------------- 数据面夹具 ---------------- */
@@ -883,6 +1056,8 @@ static void dp_fxt_init(dp_fxt_t *f, int with_resolver) {
     snprintf(pass_arg, sizeof(pass_arg), "password=%s",
              goldvec_stream_vector.password);
 
+    conf_directive(&f->cf, f->cf.main_conf, "mieru_replay_shm_size",
+                   "1m", NULL);
     conf_directive(&f->cf, f->cf.conf, "mieru", "on", NULL);
     conf_directive(&f->cf, f->cf.conf, "mieru_user", user_arg, pass_arg);
     if (conf_merge(&f->cf) != NGX_CONF_OK) {
@@ -890,7 +1065,7 @@ static void dp_fxt_init(dp_fxt_t *f, int with_resolver) {
                 ngx_stub_last_log);
     }
 
-    if (module_ctx()->postconfiguration(&f->cf.cf) != NGX_OK) {
+    if (conf_postconfiguration(&f->cf, NULL) != NGX_OK) {
         fprintf(stderr, "dp_fxt_init: postconfiguration failed\n");
     }
     handlers = f->cf.cmcf->phases[NGX_STREAM_PREREAD_PHASE].handlers.elts;
@@ -1119,7 +1294,7 @@ static void test_takeover_declined_when_off(void) {
     if (conf_merge(&f.cf) != NGX_CONF_OK) {
         fprintf(stderr, "takeover off: merge failed\n");
     }
-    module_ctx()->postconfiguration(&f.cf.cf);
+    conf_postconfiguration(&f.cf, NULL);
     {
         ngx_stream_handler_pt *handlers =
             f.cf.cmcf->phases[NGX_STREAM_PREREAD_PHASE].handlers.elts;
@@ -1630,6 +1805,8 @@ static void test_dp_egress_reject(void) {
 
     memset(&f, 0, sizeof(f));
     conf_fxt_init(&f.cf);
+    conf_directive(&f.cf, f.cf.main_conf, "mieru_replay_shm_size",
+                   "1m", NULL);
     conf_directive(&f.cf, f.cf.conf, "mieru", "on", NULL);
     {
         char user_arg[128];
@@ -1646,7 +1823,7 @@ static void test_dp_egress_reject(void) {
     if (conf_merge(&f.cf) != NGX_CONF_OK) {
         fprintf(stderr, "reject: merge failed\n");
     }
-    module_ctx()->postconfiguration(&f.cf.cf);
+    conf_postconfiguration(&f.cf, NULL);
     {
         ngx_stream_handler_pt *handlers =
             f.cf.cmcf->phases[NGX_STREAM_PREREAD_PHASE].handlers.elts;
@@ -2685,6 +2862,7 @@ int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
 
     test_conf_defaults();
+    test_conf_replay_shm_size();
     test_conf_users();
     test_conf_user_errors();
     test_conf_mtu();
@@ -2694,6 +2872,7 @@ int main(void) {
     test_conf_password_wiped_on_failure();
     test_conf_reload_cycles();
     test_init_process();
+    test_replay_zone_reload_inheritance();
     test_takeover_declined_when_off();
     test_takeover_done_when_on();
     test_takeover_event_registration();

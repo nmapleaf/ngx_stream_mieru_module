@@ -23,8 +23,9 @@
  * 本核心 nginx-free：显式注入锁操作表（mieru_replay_lock_t[64]）、显式
  * 传入 now_sec，不 include nginx 头——单测以 malloc 后备 + no-op 锁 +
  * 假时钟获得完整可测性（shm 本体是 mmap，ASan 管不到，malloc 后备路径
- * 保持全 sanitizer 覆盖）。nginx shm zone 的装配（ngx_shmtx 适配、
- * zone 注册/继承）是任务 3 的胶水层职责。
+ * 保持全 sanitizer 覆盖）。nginx shm zone 的装配（共享锁槽上的跨进程
+ * 自旋锁适配、zone 注册/继承）是任务 3 的胶水层职责；acquire/release
+ * 语义由 ngx_atomic_cmp_set/ngx_memory_barrier 提供。
  *
  * 布局（跨进程契约，改动即破坏 reload 继承与并发 worker 互认）：
  *
@@ -65,16 +66,17 @@
  * 起点任意大小亦自愈：首 check 走双过期路径重置）。
  *
  * 并发模型：所有 shard 状态（gen/fill/expire_sec/buckets）只在持对应
- * shard 锁的临界区内读写（含轮换的 eager memset）；锁实现（任务 3 为
- * ngx_shmtx）自带的原子操作构成 release/acquire 屏障，临界区内普通
+ * shard 锁的临界区内读写（含轮换的 eager memset）；任务 3 在 shm 锁槽
+ * 首个 ngx_atomic_t 上用 ngx_atomic_cmp_set 获取跨进程自旋锁，并在释放前
+ * 调 ngx_memory_barrier，构成 acquire/release 屏障。临界区内普通
  * store 的发布顺序（signature、tag_hash 先写，gen 标签最后写）在其它
  * worker 拿到锁后必然可见。header 在 format（master，单写者）后只读，
  * check 每次轻量复核 magic/version/参数，不一致即 fail-closed 返回 1
  * （对齐 v1：宁可误拒）。
  *
- * 时钟契约：now_sec 必须单调非递减、且与写入侧同域（生产侧为
- * ngx_current_msec 秒域，v1 同源）。注入墙钟（NTP 前跳）会使双过期
- * 提前触发、清空两代——调用方必须避免（v1 头注释同款约束）。
+ * 时钟契约：now_sec 必须单调非递减、且与写入侧同域（生产侧由
+ * mux_replay_now 传入 CLOCK_MONOTONIC 秒域）。注入墙钟（NTP 前跳）会使
+ * 双过期提前触发、清空两代——调用方必须避免（v1 头注释同款约束）。
  *
  * seed：format(initialize=1) 从 /dev/urandom 读 8 字节存入 header
  * （所有 worker 必须共用同一种子，否则跨 worker 判重失效）；读取失败
@@ -97,15 +99,16 @@
 #define MIERU_REPLAY_ENTRY_SIZE     16u
 #define MIERU_REPLAY_MAX_LOAD_PCT   75u
 #define MIERU_REPLAY_EMPTY_TAG      0u /* 真实 tag 哈希的 0 由调用方重映射为 1 */
-#define MIERU_REPLAY_LOCK_SHM_BYTES 16u /* 给 ngx_shmtx_sh_t 的保留槽 */
+#define MIERU_REPLAY_LOCK_SHM_BYTES 16u /* 首个 ngx_atomic_t 用作自旋锁 */
+#define MIERU_REPLAY_SHM_EXPIRE_SEC 360u
 
 /* 布局常量（跨进程契约的组成部分，勿改）。 */
 #define MIERU_REPLAY_SHM_HEADER_BYTES       40u
 #define MIERU_REPLAY_SHM_SHARD_HEADER_BYTES 64u
 #define MIERU_REPLAY_SHM_MIN_BUCKETS        64u /* 每 shard 最小桶数（偶数） */
 
-/* 注入的锁操作表：caller 装配 64 项（任务 3：ctx=shard 锁槽，
- * lock/unlock 转调 ngx_shmtx_lock/unlock；线程测试：进程内
+/* 注入的锁操作表：caller 装配 64 项（任务 3：ctx=shard 锁槽首个
+ * ngx_atomic_t，lock/unlock 转调跨进程自旋锁；线程测试：进程内
  * pthread mutex；单测与红绿变体：no-op）。 */
 typedef struct mieru_replay_lock {
     void *ctx;
@@ -139,13 +142,12 @@ int mieru_replay_shm_format(void *block, size_t shm_size,
  * 描述符线程归属契约：描述符不跨线程/进程共享——并发或跨 worker
  * 场景每线程/每进程对同一内存 block 各 open 一个独立描述符；共享
  * 的只是 block 与调用方注入的锁实现（锁实现自身必须可并发：
- * 线程测试使用进程内 pthread mutex；跨 worker 使用 ngx_shmtx
- * （或显式 PTHREAD_PROCESS_SHARED 的共享 mutex））。描述符内含
+ * 线程测试使用进程内 pthread mutex；跨 worker 使用 shm 槽上的
+ * ngx_atomic_t 自旋锁）。描述符内含
  * 每次 check 读写的诊断字段（last_check_probes），跨线程共享同一
  * 描述符构成数据竞争。
- * 跨进程共享 block 时锁的 ctx 不得依赖另一个进程地址空间中的指针
- * （可指向本进程装配的锁包装对象）——任务 3 按 shard 索引定址 shm
- * 内保留槽。 */
+ * 跨进程共享 block 时锁的 ctx 不得依赖另一个进程地址空间中的指针；
+ * 任务 3 按 shard 索引定址 shm 内保留槽，ctx 直接指向该共享槽。 */
 mieru_replay_shm_t *mieru_replay_shm_open(void *block, size_t shm_size,
                                           mieru_replay_lock_t *locks);
 
@@ -161,5 +163,11 @@ void mieru_replay_shm_close(mieru_replay_shm_t *t);
  * 的语义由任务 3 的模块静态 facade 负责，本核心不做该豁免。 */
 int mieru_replay_shm_check(mieru_replay_shm_t *t, const uint8_t key[16],
                            uint32_t tag_hash, uint64_t now_sec);
+
+/* worker 进程内 facade：nginx init_process 装配默认共享表，mux 不持有
+ * 描述符。默认表为 NULL 时恒返回 0（测试/未启用 mieru 的放行语义）。 */
+void mieru_replay_shm_set_default(mieru_replay_shm_t *t);
+int mieru_replay_shm_is_dup(const uint8_t key[16], uint32_t tag_hash,
+                            uint64_t now_sec);
 
 #endif /* MIERU_REPLAY_SHM_H */

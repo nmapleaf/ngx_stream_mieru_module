@@ -12,6 +12,8 @@ typedef intptr_t ngx_int_t;
 typedef uintptr_t ngx_uint_t;
 typedef intptr_t ngx_flag_t;
 typedef uintptr_t ngx_msec_t;
+typedef volatile uintptr_t ngx_atomic_t;
+typedef pid_t ngx_pid_t;
 typedef int ngx_err_t;
 typedef int ngx_socket_t;
 typedef unsigned char u_char;
@@ -80,6 +82,28 @@ void *ngx_palloc(ngx_pool_t *pool, size_t size);
 void *ngx_pnalloc(ngx_pool_t *pool, size_t size);
 void *ngx_pcalloc(ngx_pool_t *pool, size_t size);
 ngx_pool_cleanup_t *ngx_pool_cleanup_add(ngx_pool_t *p, size_t size);
+
+/* ---- ngx_list.h ---- */
+
+typedef struct ngx_list_part_s ngx_list_part_t;
+
+struct ngx_list_part_s {
+    void *elts;
+    ngx_uint_t nelts;
+    ngx_list_part_t *next;
+};
+
+typedef struct {
+    ngx_list_part_t *last;
+    ngx_list_part_t part;
+    size_t size;
+    ngx_uint_t nalloc;
+    ngx_pool_t *pool;
+} ngx_list_t;
+
+ngx_int_t ngx_list_init(ngx_list_t *list, ngx_pool_t *pool, ngx_uint_t n,
+                        size_t size);
+void *ngx_list_push(ngx_list_t *list);
 
 /* ---- ngx_log.h ---- */
 
@@ -186,6 +210,19 @@ struct ngx_connection_s {
 
 void ngx_close_connection(ngx_connection_t *c);
 
+/* ---- ngx_atomic.h / ngx_process.h ---- */
+
+extern ngx_pid_t ngx_pid;
+ngx_uint_t ngx_stub_atomic_cmp_set(ngx_atomic_t *lock, ngx_atomic_t old,
+                                   ngx_atomic_t set);
+void ngx_stub_cpu_pause(void);
+void ngx_stub_sched_yield(void);
+#define ngx_atomic_cmp_set(lock, old, set) \
+    ngx_stub_atomic_cmp_set(lock, old, set)
+#define ngx_cpu_pause() ngx_stub_cpu_pause()
+#define ngx_sched_yield() ngx_stub_sched_yield()
+#define ngx_memory_barrier() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+
 /* ---- ngx_event_connect.h ---- */
 
 typedef struct ngx_peer_connection_s ngx_peer_connection_t;
@@ -273,6 +310,32 @@ void ngx_resolve_name_done(ngx_resolver_ctx_t *ctx);
 
 typedef struct ngx_cycle_s ngx_cycle_t;
 typedef struct ngx_module_s ngx_module_t;
+typedef struct ngx_shm_zone_s ngx_shm_zone_t;
+typedef struct ngx_conf_s ngx_conf_t;
+
+typedef struct {
+    u_char *addr;
+    size_t size;
+    ngx_str_t name;
+    ngx_log_t *log;
+    ngx_uint_t exists;
+} ngx_shm_t;
+
+typedef ngx_int_t (*ngx_shm_zone_init_pt)(ngx_shm_zone_t *zone, void *data);
+
+struct ngx_shm_zone_s {
+    void *data;
+    ngx_shm_t shm;
+    ngx_shm_zone_init_pt init;
+    void *tag;
+    void *sync;
+    ngx_uint_t noreuse;
+};
+
+/* 模块只读取 core 初始化后的 start；其余 slab 字段无需在 stub 建模。 */
+typedef struct {
+    u_char *start;
+} ngx_slab_pool_t;
 
 struct ngx_module_s {
     ngx_uint_t ctx_index;
@@ -312,7 +375,11 @@ struct ngx_cycle_s {
     void ****conf_ctx;
     ngx_pool_t *pool;
     ngx_log_t *log;
+    ngx_list_t shared_memory;
 };
+
+ngx_shm_zone_t *ngx_shared_memory_add(ngx_conf_t *cf, ngx_str_t *name,
+                                      size_t size, void *tag);
 
 extern ngx_cycle_t *ngx_cycle;
 extern ngx_module_t ngx_core_module;
@@ -326,7 +393,6 @@ typedef struct {
 /* ---- ngx_conf_file.h ---- */
 
 typedef struct ngx_command_s ngx_command_t;
-typedef struct ngx_conf_s ngx_conf_t;
 
 struct ngx_command_s {
     ngx_str_t name;

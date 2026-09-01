@@ -46,7 +46,6 @@ typedef struct mieru_mux_wire_node {
 
 struct mieru_mux {
     mieru_user_table_t *users;
-    mieru_replay_cache_t *replay;
     int hint_mandatory;
     uint16_t mtu;
     mieru_mux_handler_t handler;
@@ -751,8 +750,9 @@ static int process_metadata(mieru_mux_t *m) {
     if (m->metadata_have != m->metadata_need) {
         return MIERU_MUX_ERR_STATE;
     }
-    if (mieru_replay_is_dup(m->replay, m->metadata_wire,
-                            mux_replay_now(m))) {
+    if (mieru_replay_shm_is_dup(m->metadata_wire,
+                                MIERU_REPLAY_EMPTY_TAG,
+                                mux_replay_now(m))) {
         return MIERU_MUX_ERR_PROTOCOL;
     }
 
@@ -890,8 +890,8 @@ static int process_payload(mieru_mux_t *m) {
         encrypted_len = reconstructed_len;
     }
 
-    if (mieru_replay_is_dup(m->replay, encrypted,
-                            mux_replay_now(m))) {
+    if (mieru_replay_shm_is_dup(encrypted, MIERU_REPLAY_EMPTY_TAG,
+                                mux_replay_now(m))) {
         free(reconstructed);
         return MIERU_MUX_ERR_PROTOCOL;
     }
@@ -954,7 +954,6 @@ static int advance_without_input(mieru_mux_t *m) {
 }
 
 mieru_mux_t *mieru_mux_new(mieru_user_table_t *users,
-                           mieru_replay_cache_t *replay,
                            int hint_mandatory, uint16_t mtu) {
     mieru_mux_t *m;
 
@@ -966,7 +965,6 @@ mieru_mux_t *mieru_mux_new(mieru_user_table_t *users,
         return NULL;
     }
     m->users = users;
-    m->replay = replay;
     m->hint_mandatory = hint_mandatory != 0;
     m->mtu = mtu;
     parser_reset(m);

@@ -8,7 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "mieru_replay.h"
+#include "mieru_replay_shm.h"
 #include "mieru_session.h"
 #include "mieru_user.h"
 
@@ -51,15 +51,13 @@ typedef struct {
     void *ctx;
 } mieru_mux_handler_t;
 
-/* users and replay are borrowed and must outlive the mux. A non-NULL replay
- * cache must be constructed with initial_now from CLOCK_MONOTONIC seconds;
- * the mux's default replay calls use that same domain. Protocol timestamps and
- * key derivation independently use the TIME_UTC wall clock. mtu is retained
- * for the nginx-facing connection descriptor; StreamTransport data fragments
- * are bounded by 32768 independently of MTU, matching Go
- * maxFragmentSizeInternal. */
+/* users is borrowed and must outlive the mux. Replay checks use the worker
+ * process default installed through mieru_replay_shm_set_default(); their
+ * timestamps remain in CLOCK_MONOTONIC seconds. Protocol timestamps and key
+ * derivation independently use the TIME_UTC wall clock. mtu is retained for
+ * the nginx-facing connection descriptor; StreamTransport data fragments are
+ * bounded by 32768 independently of MTU, matching Go maxFragmentSizeInternal. */
 mieru_mux_t *mieru_mux_new(mieru_user_table_t *users,
-                           mieru_replay_cache_t *replay,
                            int hint_mandatory, uint16_t mtu);
 void mieru_mux_free(mieru_mux_t *m);
 int mieru_mux_set_handler(mieru_mux_t *m,
