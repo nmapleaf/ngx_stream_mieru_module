@@ -6,8 +6,9 @@ content handler 形态接入，作为单一 worker 事件循环的一部分运�
 
 ## 状态
 
-**v1**：仅 TCP、单 worker。功能完整并与官方 mieru 客户端互操作验证通过。
-UDP/无状态模式、多 worker、QUOTA/配额、v2 协议扩展为后续计划。
+**v2a**：TCP（含多 worker）与跨 worker 共享内存防重放已实现，并完成
+官方 mieru 客户端互操作及 reload 语义验收。UDP/无状态模式仍在 v2b 计划；
+QUOTA/配额与其他 v2 协议扩展为后续计划。
 
 ## 许可证
 
@@ -70,11 +71,13 @@ MIERU_SODIUM_INCS=/path/to/include \
 ```nginx
 load_module /opt/ngx_stream_mieru_module/ngx_stream_mieru_module.so;
 
-worker_processes 1;          # 模块强制单 worker，否则启动失败
+worker_processes auto;       # TCP 支持多 worker
 
 events {}
 
 stream {
+    mieru_replay_shm_size 64m;  # 可选，默认 64m
+
     server {
         listen 9000;
         mieru on;
@@ -95,6 +98,7 @@ stream {
 
 | 指令 | 上下文 | 默认 | 说明 |
 |------|--------|------|------|
+| `mieru_replay_shm_size <size>` | stream | `64m` | 防重放共享内存 zone 总大小，最小 `1m`；仅在至少一个 server 配置 `mieru on` 时分配 |
 | `mieru on\|off` | stream server | `off` | 启用 mieru 代理接入；`off` 时该 server 退回普通 stream 代理 |
 | `mieru_user name=<u> password=<p>` | stream server | —（`on` 时必填） | 用户凭证，可重复声明多对，按声明顺序匹配 |
 | `mieru_mtu <size>` | stream server | `1400` | 配置时校验并保留，当前版本未用于段大小限制（StreamTransport 不受 MTU 约束） |
@@ -110,21 +114,43 @@ stream {
 配置结构中仅保存哈希。但 **nginx 配置文件本身仍包含明文口令**——请确保
 配置文件权限仅限管理员可读（`chmod 600 nginx.conf`）。
 
-## v1 限制
+## 限制与运维语义
 
-- **仅 TCP**：StreamUnderlay 隐式 nonce 模式；UDP/无状态 nonce 模式为 v2 计划。
-- **单 worker（强制）**：`init_process` 在启动时检查 `worker_processes`，
-  若不为 1 则以 `NGX_LOG_EMERG` 拒绝启动（非“建议设为 1”）。协议状态机、
-  防重放缓存与会话表均按单线程事件循环设计，多 worker 无法工作。
+- **多 worker TCP**：TCP 数据面已支持多个 nginx worker；各 worker 共享同一
+  防重放表，不再要求 `worker_processes 1`。
+- **UDP 仍不支持**：StreamUnderlay 隐式 nonce 的 TCP 路径已实现；
+  UDP/无状态 nonce 模式仍属 v2b。`SOCK_DGRAM` 连接继续返回 `NGX_DECLINED`。
+- **防重放共享内存与容量**：`mieru_replay_shm_size` 配置 stream 级共享内存
+  zone 的总大小，固定 zone 名为 `mieru_replay`。新旧两半区同时处于记忆窗口，
+  每半区最大装载率为 75%，因此条目数可按
+  `size × 0.75 / 16B` 保守估算。默认 `64m` 约为 310 万条，约等于 Go 端
+  4M 容量的 78%；需要至少 4M 条目的严格对齐时使用 `96m`。实际可用 replay
+  block 会因 nginx slab 元数据前缀和表头而略小于指令值，所以上式只是保守
+  近似。若没有任何 `mieru on` server，则完全不注册该 zone，不分配 replay
+  共享内存。
+- **reload 语义**：zone 名与 size 均不变时继承原防重放表；修改 size 会重建
+  zone 并清空历史。后者从防重放记忆看等价于重启，旧窗口内已见条目不再保留，
+  不应把容量调整当作无状态热变更。
+- **锁崩溃暴露面**：每个 shard 使用 shm 槽上的跨进程自旋锁。worker 若在
+  持锁时崩溃，对应 shard 会卡住直至 reload；不做 stale-lock 恢复，与 nginx
+  官方共享内存模块的暴露面一致。
 - **无 idle 超时 / 无 ACK 段 / 无窗口门控**：对齐 Go stream 路径事实。
 - **CONNECT only**：SOCKS 命令仅 `CONNECT` 被会话层接受。
 - **黑洞语义**：错误密码/畸形数据/上游失败均静默丢弃，不回显错误
   （对齐 v1 裁定）。
-- **防重放缓存**：replay 缓存为 **worker 级全局单例**（非单连接），
-  容量 `MIERU_REPLAY_SERVER_CAPACITY = 4,194,304` 条目（16 字节/条），
-  双 map 轮换 + 渐进 rehash 期间内存高水位约 400 MiB。
 - **egress**：DNS hosts map 与规则决策支持，私网/环回预检
   （`rejectPrivateAndLoopbackIPAction`）待引入 per-user 配置后启用。
+
+### 延后项与 e2e 复查结论
+
+- **V2b.2**：评估把防重放条目中的 `tag_hash` 从 32-bit 升为 64-bit。
+- **容量统计口径**：补充 64 个 shard 独立装载/轮换与 Go 全局容量之间的统计
+  等价说明，包括分布偏斜时的有效容量口径。
+- **任务 13 e2e 遗留项复查**：UDP/BIND、low-entropy 与人为慢上游仍是既有
+  未覆盖维度，失败响应差异仍遵循当前黑洞裁定；它们不影响任务 4 的 TCP
+  dump、绝对期限 `replay_probe` 和三次 reload 场景。dump 长度门槛与异 size
+  fresh-zone 正对照防止无效输入假绿，reload 分代/端口归属闭环失败时会跳过
+  probe，因此本轮多 worker 判重与继承/重建结论不受这些遗留项影响。
 
 ## 测试
 
