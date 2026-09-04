@@ -2,7 +2,8 @@
 
 [mieru](https://github.com/enfein/mieru) v3.36 代理协议服务端的 nginx stream
 动态模块实现。服务端协议逻辑用 C 重写（libc + libsodium），以 nginx stream
-content handler 形态接入，作为单一 worker 事件循环的一部分运行。
+content handler 形态接入；每条连接在其所属 worker 的单线程事件循环中处理，
+部署支持多个 worker。
 
 ## 状态
 
@@ -131,9 +132,11 @@ stream {
 - **reload 语义**：zone 名与 size 均不变时继承原防重放表；修改 size 会重建
   zone 并清空历史。后者从防重放记忆看等价于重启，旧窗口内已见条目不再保留，
   不应把容量调整当作无状态热变更。
-- **锁崩溃暴露面**：每个 shard 使用 shm 槽上的跨进程自旋锁。worker 若在
-  持锁时崩溃，对应 shard 会卡住直至 reload；不做 stale-lock 恢复，与 nginx
-  官方共享内存模块的暴露面一致。
+- **锁崩溃暴露面**：每个 shard 使用 replay block 内 shm 槽上的跨进程
+  自旋锁。worker 若在持锁时崩溃，对应 shard 会卡住；同 size reload 会继承
+  原 block 和锁字，不能恢复。需变更 `mieru_replay_shm_size` 后 reload 以创建
+  fresh zone（同时清空防重放历史），或完整 stop/start。该自定义锁不属于 nginx
+  slab mutex，master 不会对它执行 force-unlock，也不做 stale-lock 恢复。
 - **无 idle 超时 / 无 ACK 段 / 无窗口门控**：对齐 Go stream 路径事实。
 - **CONNECT only**：SOCKS 命令仅 `CONNECT` 被会话层接受。
 - **黑洞语义**：错误密码/畸形数据/上游失败均静默丢弃，不回显错误
@@ -157,13 +160,19 @@ stream {
 ### 单元测试
 
 ```bash
-make test          # 编译并运行全部单测（12 个 C 二进制）
+make test          # 编译并运行默认单测（11 个 C 二进制）
 ```
 
 默认编译参数为 `-Wall -Wextra -Werror -std=c11 -g`，不含 sanitizer。
-单测覆盖 12 个二进制：`test_sha256`、`test_key`、`test_cipher`、
-`test_segment`、`test_mux`、`test_session`、`test_replay`、`test_socks`、
-`test_user`、`test_egress`、`test_replay_security`、`test_glue`。
+默认单测覆盖 11 个二进制：`test_sha256`、`test_key`、`test_cipher`、
+`test_segment`、`test_mux`、`test_session`、`test_replay_shm`、`test_socks`、
+`test_user`、`test_egress`、`test_glue`。TSAN 并发测试
+`test_replay_shm_concurrent` 独立运行：
+
+```bash
+make -C tests tsan
+```
+
 黄金向量由 `tools/goldvec` 从上游真实 Go 实现生成。
 
 ### ASan/UBSan 验证（独立命令）
@@ -183,7 +192,7 @@ cd tests/e2e && ./run_e2e.sh
 
 使用官方 mieru 客户端经 nginx 模块代理访问本地 HTTP 目标，覆盖正常代理、
 大文件分片、50 并发、错误密码黑洞、畸形数据静默断开、reload 换密码、
-优雅退出等 9 类场景，53 项断言。
+优雅退出等 9 类场景，默认路径 54 项断言。
 
 ## Fuzz
 
