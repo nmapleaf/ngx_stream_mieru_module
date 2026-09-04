@@ -158,11 +158,10 @@ ngx_module_t ngx_stream_mieru_module = {
     NGX_MODULE_V1_PADDING
 };
 
-/* zone 名/注册标志由 master 配置阶段写入，fork 后 worker 继承；锁描述符
- * 则由每个 worker 在 init_process 内指向共享槽上的 ngx_atomic_t。 */
+/* zone 名固定；worker 只按传入 cycle 的 shared_memory 链表判定是否启用。
+ * 锁描述符由每个 worker 在 init_process 内指向共享槽上的 ngx_atomic_t。 */
 static ngx_str_t ngx_stream_mieru_replay_zone_name =
     ngx_string("mieru_replay");
-static ngx_cycle_t *ngx_stream_mieru_replay_zone_cycle;
 static mieru_replay_shm_t *ngx_stream_mieru_replay;
 static mieru_replay_lock_t
     ngx_stream_mieru_replay_locks[MIERU_REPLAY_SHM_SHARDS];
@@ -601,10 +600,6 @@ ngx_stream_mieru_postconfiguration(ngx_conf_t *cf)
     ngx_shm_zone_t *zone;
     ngx_uint_t i;
 
-    /* 同一 master 解析新 cycle 时先清除旧标志；仅当前 cycle 确实注册
-     * zone 后才置位，fork 后 worker 由指针身份识别“未启用 mieru”。 */
-    ngx_stream_mieru_replay_zone_cycle = NULL;
-
     cmcf = ngx_stream_conf_get_module_main_conf(cf, ngx_stream_core_module);
     h = ngx_array_push(&cmcf->phases[NGX_STREAM_PREREAD_PHASE].handlers);
     if (h == NULL) {
@@ -645,7 +640,6 @@ ngx_stream_mieru_postconfiguration(ngx_conf_t *cf)
         return NGX_ERROR;
     }
     zone->init = ngx_stream_mieru_replay_zone_init;
-    ngx_stream_mieru_replay_zone_cycle = cf->cycle;
     return NGX_OK;
 }
 
@@ -785,15 +779,9 @@ ngx_stream_mieru_init_process(ngx_cycle_t *cycle)
     size_t shard_stride;
     ngx_uint_t i;
 
-    if (ngx_stream_mieru_replay_zone_cycle != cycle) {
-        return NGX_OK;
-    }
-
     zone = ngx_stream_mieru_replay_find_zone(cycle);
     if (zone == NULL) {
-        ngx_log_error(NGX_LOG_EMERG, cycle->log, 0,
-                      "mieru replay shared memory zone is missing");
-        return NGX_ERROR;
+        return NGX_OK;
     }
     block = zone->data;
     block_size = ngx_stream_mieru_replay_block_size(zone);
@@ -843,7 +831,6 @@ ngx_stream_mieru_exit_process(ngx_cycle_t *cycle)
 {
     (void) cycle;
     ngx_stream_mieru_replay_detach();
-    ngx_stream_mieru_replay_zone_cycle = NULL;
 }
 
 /* ---------------- 运行时 ---------------- */

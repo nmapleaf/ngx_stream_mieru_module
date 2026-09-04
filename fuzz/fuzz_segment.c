@@ -15,8 +15,8 @@
  * The harness is libc + libsodium only; it never touches sockets or nginx.
  *
  * Invariant policy (Major 5 fix): harness infrastructure failures (user table
- * / replay / mux allocation, handler/time setup) are bugs in the test harness,
- * not protocol errors — they abort immediately. Only mieru_mux_input protocol
+ * / mux allocation, handler/time setup) are bugs in the test harness, not
+ * protocol errors — they abort immediately. Only mieru_mux_input protocol
  * errors (decrypt failure, malformed metadata, etc.) are treated as normal
  * fuzz outcomes (return 0 so the fuzzer continues).
  *
@@ -156,12 +156,10 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
 }
 
 /* One fuzz execution: build a fresh mux, feed the bytes, drain any queued
- * response, tear down. A fresh replay cache per call keeps repeated identical
- * seed inputs from being rejected as replays (we want the decrypt-success
- * path reachable on seeds, not bounced by replay protection). */
+ * response, tear down. Replay is outside this segment-parser target, so the
+ * process-default shm facade remains NULL and deterministically allows seeds. */
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
-    mieru_replay_cache_t *replay;
     mieru_mux_t *mux;
     mieru_mux_handler_t handler;
     size_t drain_len;
@@ -178,17 +176,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         size = 70000;
     }
 
-    replay = mieru_replay_new(256, 360, 123456, 0xDEADBEEFULL);
-    if (replay == NULL) {
-        /* Harness invariant: replay alloc failure is a harness bug, not a
-         * protocol error. Abort so we don't silently skip all fuzz work. */
-        fprintf(stderr, "fuzz: replay alloc failed — harness bug\n");
-        abort();
-    }
-
-    mux = mieru_mux_new(g_users, replay, 1, goldvec_stream_vector.mtu);
+    mux = mieru_mux_new(g_users, 1, goldvec_stream_vector.mtu);
     if (mux == NULL) {
-        mieru_replay_free(replay);
         fprintf(stderr, "fuzz: mux alloc failed — harness bug\n");
         abort();
     }
@@ -198,7 +187,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
      * the handlers NULL is supported by the mux (callbacks are optional). */
     if (mieru_mux_set_handler(mux, &handler) != MIERU_MUX_OK) {
         mieru_mux_free(mux);
-        mieru_replay_free(replay);
         fprintf(stderr, "fuzz: set_handler failed — harness bug\n");
         abort();
     }
@@ -207,7 +195,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (mieru_mux_set_time(mux, goldvec_stream_vector.unix_sec,
                            123456ULL * 1000ULL) != MIERU_MUX_OK) {
         mieru_mux_free(mux);
-        mieru_replay_free(replay);
         fprintf(stderr, "fuzz: set_time failed — harness bug\n");
         abort();
     }
@@ -221,7 +208,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     mieru_mux_drain_output(mux, g_drain, &drain_len);
 
     mieru_mux_free(mux);
-    mieru_replay_free(replay);
     return 0;
 }
 

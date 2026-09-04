@@ -20,7 +20,7 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 FUZZ_DIR="$ROOT/fuzz"
 CORE_SRCS="$ROOT/src/mieru_cipher.c $ROOT/src/mieru_egress.c $ROOT/src/mieru_key.c \
-$ROOT/src/mieru_mux.c $ROOT/src/mieru_replay.c $ROOT/src/mieru_segment.c \
+$ROOT/src/mieru_mux.c $ROOT/src/mieru_replay_shm.c $ROOT/src/mieru_segment.c \
 $ROOT/src/mieru_session.c $ROOT/src/mieru_sha256.c $ROOT/src/mieru_socks.c \
 $ROOT/src/mieru_user.c"
 SODIUM_PREFIX="$ROOT/build/deps"

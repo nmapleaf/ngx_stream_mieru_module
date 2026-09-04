@@ -957,23 +957,23 @@ static void test_init_process(void) {
     ngx_stream_mieru_module.exit_process(&f.cycle);
     conf_fxt_destroy(&f);
 
-    /* R1 fail-fast 对偶：postconfiguration 已置注册标志，但 zone 从 cycle
-     * 链表消失，必须 emerg + NGX_ERROR。 */
+    /* cycle 链表中存在模块 zone，但 replay block 已损坏时必须
+     * fail-fast；无 zone 则天然表示该 cycle 未启用 mieru。 */
     conf_fxt_init(&f);
     conf_directive(&f, f.main_conf, "mieru_replay_shm_size", "1m", NULL);
     conf_directive(&f, f.conf, "mieru", "on", NULL);
     conf_directive(&f, f.conf, "mieru_user", "name=a", "password=b");
-    check_true("init_process: missing-zone merge ok",
+    check_true("init_process: corrupt-zone merge ok",
                conf_merge(&f) == NGX_CONF_OK);
-    check_true("init_process: missing-zone main init ok",
-               conf_init_main(&f) == NGX_CONF_OK);
-    check_int("init_process: missing-zone registration ok",
-              module_ctx()->postconfiguration(&f.cf), NGX_OK);
-    f.cycle.shared_memory.part.nelts = 0;
+    check_int("init_process: corrupt-zone initialized",
+              conf_postconfiguration(&f, NULL), NGX_OK);
+    zone = f.cycle.shared_memory.part.elts;
+    ((uint8_t *) zone->data)[0] ^= 0xffu;
     ngx_stub_log_clear();
-    check_int("init_process: registered missing zone rejected",
+    check_int("init_process: corrupt zone rejected",
               ngx_stream_mieru_module.init_process(&f.cycle), NGX_ERROR);
-    check_log_contains("init_process: missing zone emerg", "zone is missing");
+    check_log_contains("init_process: corrupt zone emerg",
+                       "zone validation failed");
     conf_fxt_destroy(&f);
 }
 
@@ -1021,6 +1021,53 @@ static void test_replay_zone_reload_inheritance(void) {
     ngx_stream_mieru_module.exit_process(&newf.cycle);
 
     conf_fxt_destroy(&newf);
+    conf_fxt_destroy(&oldf);
+}
+
+static void test_replay_old_cycle_respawn_after_discarded_reload(void) {
+    conf_fxt_t oldf;
+    conf_fxt_t candidate;
+    uint8_t key[16] = {0x7a};
+
+    /* 候选 cycle 已走完 postconfiguration/shared-memory inherit，但在
+     * 后续阶段被丢弃。它不得改写旧 cycle 后续 respawn 的 attach 判定。 */
+    conf_fxt_init(&oldf);
+    conf_directive(&oldf, oldf.main_conf, "mieru_replay_shm_size", "1m",
+                   NULL);
+    conf_directive(&oldf, oldf.conf, "mieru", "on", NULL);
+    conf_directive(&oldf, oldf.conf, "mieru_user", "name=a", "password=b");
+    check_true("discarded reload: old merge ok",
+               conf_merge(&oldf) == NGX_CONF_OK);
+    check_int("discarded reload: old zone initialized",
+              conf_postconfiguration(&oldf, NULL), NGX_OK);
+
+    conf_fxt_init(&candidate);
+    conf_directive(&candidate, candidate.main_conf,
+                   "mieru_replay_shm_size", "1m", NULL);
+    conf_directive(&candidate, candidate.conf, "mieru", "on", NULL);
+    conf_directive(&candidate, candidate.conf, "mieru_user", "name=a",
+                   "password=b");
+    check_true("discarded reload: candidate merge ok",
+               conf_merge(&candidate) == NGX_CONF_OK);
+    check_int("discarded reload: candidate reached postconfiguration",
+              conf_postconfiguration(&candidate, &oldf.cycle), NGX_OK);
+    conf_fxt_destroy(&candidate);
+
+    /* 模拟旧 cycle 后续 respawn：进程起始 facade 为 NULL，init_process
+     * 必须仅凭传入 old cycle 的 zone 链表重新 attach。修复前的跨-cycle
+     * 静态指针会在这里把旧 cycle 误判成未注册，第二次查询仍返回 0。 */
+    ngx_cycle = &oldf.cycle;
+    mieru_replay_shm_set_default(NULL);
+    ngx_stub_atomic_reset();
+    check_int("discarded reload: old respawn attaches",
+              ngx_stream_mieru_module.init_process(&oldf.cycle), NGX_OK);
+    check_int("discarded reload: respawn fresh key accepted",
+              mieru_replay_shm_is_dup(key, MIERU_REPLAY_EMPTY_TAG, 200), 0);
+    check_int("discarded reload: respawn duplicate rejected",
+              mieru_replay_shm_is_dup(key, MIERU_REPLAY_EMPTY_TAG, 200), 1);
+    check_int("discarded reload: respawn uses shared lock",
+              (long) ngx_stub_atomic_cmp_set_calls, 2);
+    ngx_stream_mieru_module.exit_process(&oldf.cycle);
     conf_fxt_destroy(&oldf);
 }
 
@@ -2873,6 +2920,7 @@ int main(void) {
     test_conf_reload_cycles();
     test_init_process();
     test_replay_zone_reload_inheritance();
+    test_replay_old_cycle_respawn_after_discarded_reload();
     test_takeover_declined_when_off();
     test_takeover_done_when_on();
     test_takeover_event_registration();
