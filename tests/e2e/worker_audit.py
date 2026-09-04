@@ -23,9 +23,15 @@ asserted NOT to be currently alive (proc starttime match defeats PID-reuse
 false-alive), and "must-include" pids (pgrep-sighted workers) warn if no
 birth record is found in the audited range.
 
+Reload-boundary mode locates the authoritative master-side pair after a
+signal was sent: "signal 1 (SIGHUP) received" followed by the plural
+"start worker processes" batch marker. Singular "start worker process P"
+lines before that batch marker remain part of the old generation.
+
 usage:
   worker_audit.py --log FILE [--born-in FROM[:TO]] [--require-exit] \\
                   [--alive PID:STARTTIME ...] [--must-include PID ...]
+  worker_audit.py --log FILE --master-pid PID --reload-boundary-after LINE
 
   --born-in FROM[:TO]   audit births in log line range [FROM, TO];
                         TO omitted or empty = through EOF
@@ -49,6 +55,23 @@ import sys
 
 BIRTH_RE = re.compile(r"start worker process (\d+)")
 EXIT_RE = re.compile(r"worker process (\d+) exited with code (\d+)")
+
+
+def find_reload_boundary(log_path, master_pid, after_line):
+    """Return (hup_line, batch_line), or None until both markers exist."""
+    hup_line = None
+    master_re = re.compile(rf"(?<![0-9]){master_pid}#[0-9]+:")
+    with open(log_path, encoding="utf-8", errors="replace") as f:
+        for i, line in enumerate(f, 1):
+            if i <= after_line or master_re.search(line) is None:
+                continue
+            if hup_line is None:
+                if "signal 1 (SIGHUP) received" in line:
+                    hup_line = i
+                continue
+            if "start worker processes" in line:
+                return hup_line, i
+    return None
 
 
 def proc_starttime(pid):
@@ -113,7 +136,21 @@ def main():
                     help="PID:STARTTIME — assert not currently alive")
     ap.add_argument("--must-include", action="append", default=[],
                     help="PID — warn if no birth in range")
+    ap.add_argument("--master-pid", type=int,
+                    help="nginx master PID（reload boundary mode）")
+    ap.add_argument("--reload-boundary-after", type=int,
+                    help="只在该日志行之后查找 HUP + plural batch marker")
     args = ap.parse_args()
+
+    if args.reload_boundary_after is not None:
+        if args.master_pid is None:
+            ap.error("--reload-boundary-after 需要 --master-pid")
+        boundary = find_reload_boundary(
+            args.log, args.master_pid, args.reload_boundary_after)
+        if boundary is None:
+            return 1
+        print(f"hup_line={boundary[0]} batch_line={boundary[1]}")
+        return 0
 
     spec = args.born_in.split(":", 1)
     from_line = int(spec[0]) if spec[0] else 1

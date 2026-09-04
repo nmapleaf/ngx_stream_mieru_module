@@ -25,6 +25,8 @@
 #                  已退出识别；--trace 验证 pidfd_send_signal 路径；核对后退出
 #                  返回 gone。
 #   6. partial-send —— 部分发送后失败，forwarded 计入部分发送、recv 全计。
+#   7. reload-boundary —— HUP 后、plural batch marker 前的 singular worker
+#                  birth 仍归旧代；只有 batch marker 后 birth 才归新代。
 #
 # run_e2e.sh 每轮开头自动调用本脚本（E2E_SKIP_SELFCHECK=1 可跳过），
 # 也可独立执行：tests/e2e/selfcheck.sh
@@ -663,6 +665,46 @@ if normal_gen=$(mini_log_workers 1 "" "$SC_DIR/workers.log" 2>/dev/null); then
     fi
 else
     bad "log_workers 正常路径：日志存在却返回失败"
+fi
+
+# ---------------- 11. reload 权威边界：HUP + plural batch marker ----------------
+# 信号发送前行号不能作为新旧代边界：master 实际处理 HUP 前可能出现旧配置
+# worker 的 singular birth。只有 master 的 SIGHUP received 后出现 plural
+# "start worker processes" 才开启新代。夹具把 pid=101 放在 HUP 后、batch
+# 前；权威边界必须返回 batch_line=7，使 101 仍归旧代、201/202 归新代。
+
+cat > "$SC_DIR/reload-boundary.log" <<'LOGEOF'
+2026/01/01 00:00:00 [notice] 900#0: start worker process 100
+2026/01/01 00:00:01 [notice] 1900#0: signal 1 (SIGHUP) received from 901, reconfiguring
+2026/01/01 00:00:02 [notice] 1900#0: start worker processes
+2026/01/01 00:00:03 [notice] 900#0: signal 1 (SIGHUP) received from 901, reconfiguring
+2026/01/01 00:00:04 [notice] 900#0: start worker process 101
+2026/01/01 00:00:05 [notice] 900#0: reconfiguring
+2026/01/01 00:00:06 [notice] 900#0: start worker processes
+2026/01/01 00:00:07 [notice] 900#0: start worker process 201
+2026/01/01 00:00:08 [notice] 900#0: start worker process 202
+LOGEOF
+boundary_out=$(python3 "$SCRIPT_DIR/worker_audit.py" \
+    --log "$SC_DIR/reload-boundary.log" --master-pid 900 \
+    --reload-boundary-after 1) && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && [ "$boundary_out" = "hup_line=4 batch_line=7" ]; then
+    ok "reload boundary：精确 master PID + HUP/plural batch 划界（HUP 后 singular birth 仍属旧代）"
+else
+    bad "reload boundary：期望 hup_line=4 batch_line=7，实得 rc=$rc out=$boundary_out"
+fi
+
+# marker 不完整必须返回非零，helper 才会继续有界等待而非提前放行 probe。
+cat > "$SC_DIR/reload-boundary-incomplete.log" <<'LOGEOF'
+2026/01/01 00:00:00 [notice] 900#0: signal 1 (SIGHUP) received from 901, reconfiguring
+2026/01/01 00:00:01 [notice] 900#0: start worker process 101
+LOGEOF
+rc=0
+python3 "$SCRIPT_DIR/worker_audit.py" --log "$SC_DIR/reload-boundary-incomplete.log" \
+    --master-pid 900 --reload-boundary-after 0 > /dev/null 2>&1 || rc=$?
+if [ "$rc" -eq 1 ]; then
+    ok "reload boundary：plural batch marker 缺失时拒绝完成（rc=1）"
+else
+    bad "reload boundary：marker 缺失期望 rc=1，实得 rc=$rc"
 fi
 
 # ---------------- 汇总 ----------------

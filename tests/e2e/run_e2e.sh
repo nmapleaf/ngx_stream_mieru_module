@@ -647,9 +647,14 @@ pid_is_nginx() { # <pid>
 
 # record_worker_st（Major 4）：首次见到存活的 nginx worker 时钉住其
 # /proc starttime，后续 pid_is_nginx 复核未变即排除 PID 复用假存活。
+# 已有同 PID 记录若不再匹配当前实例，拒绝静默覆盖；调用者必须把失败
+# 纳入 FAIL 并重新取得稳定快照。
 record_worker_st() { # <pid>
     local st
-    [ -n "${WORKER_ST[$1]:-}" ] && return 0
+    if [ -n "${WORKER_ST[$1]:-}" ]; then
+        pid_instance_is_nginx "$1" "${WORKER_ST[$1]}"
+        return $?
+    fi
     pid_is_nginx "$1" || return 1
     st=$(proc_starttime "$1") || return 1
     WORKER_ST[$1]=$st
@@ -711,6 +716,20 @@ pid_instance_is_nginx() { # <pid> <starttime>
     [ "$(proc_starttime "$1")" = "$2" ]
 }
 
+# 原子化读取当前 nginx 实例身份：starttime 前后两读一致且 exe 匹配本轮
+# nginx，才返回 pid:starttime。reload 期间可同时保留同 PID 的多个实例，
+# 不受 WORKER_ST 这个“当前实例快照”按 PID 唯一键的限制。
+lock_nginx_instance() { # <pid>
+    local pid=$1 st1 st2 exe
+    st1=$(proc_starttime "$pid") || return 1
+    exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || return 1
+    { [ "$exe" = "$NGINX_BIN_PHYS" ] || [ "$exe" = "$NGINX_BIN_PHYS (deleted)" ]; } \
+        || return 1
+    st2=$(proc_starttime "$pid") || return 1
+    [ "$st1" = "$st2" ] || return 1
+    printf '%s:%s\n' "$pid" "$st1"
+}
+
 # replay_probe 内层使用 monotonic 绝对期限与严格 max-bytes；这里再加进程级
 # timeout 兜底。rc=124 是探测器挂死，必须记 FAIL，绝不折算成零字节。
 run_replay_probe() { # <name> <dump-file>
@@ -737,41 +756,82 @@ run_replay_probe() { # <name> <dump-file>
     return 0
 }
 
-# 复用既有 reload 纪律：边界前记录全部旧 worker；error_log 的 birth 记录
-# 按行号边界分代并由 worker_audit 逐实例核对 exit code 0；等待旧身份全部
-# 消失时用 /proc/exe+starttime 防 PID 复用；最后核对新代数量与端口归属。
+# reload 返回前的严格闭环（R5）：
+#   1. 发送 HUP 后有界等待 master 权威的 "SIGHUP received" + plural
+#      "start worker processes"，以 batch marker 划分新旧代；
+#   2. 信号前后每次 pgrep 观察到的 worker 都立即锁定 pid/starttime/exe；
+#   3. 每个 observed 实例要么有 post-batch birth（新代），要么归旧代并
+#      等待退出、要求 code 0；
+#   4. 返回前取得两个连续相同的稳定快照，恰有 WORKERS 个 worker，全部
+#      有 post-batch birth、身份锁定成功，且与旧实例集合不相交。
+# 只有该 helper 返回后，调用点才允许运行 replay probe。
 reload_nginx_checked() { # <name> <password> <replay-shm-size>
     local name=$1 password=$2 replay_size=$3
-    local fail_before=$FAIL boundary meta inode bytes old_workers old_log_workers
-    local old_instances="" seen_workers old_gone=0 gone pair w st i
-    local audit_alive_args="" audit_include_args="" audit audit_summary audit_fail
-    local current_workers current_count
+    local fail_before=$FAIL signal_line meta inode bytes boundary_out hup_line batch_line
+    local observed_instances="" pre_workers="" pair pid st i
+    local cur_workers cur_instances new_workers new_instances stable_instances=""
+    local snapshot_ok=0 stable_rounds=0 old_instances=""
+    local new_birth_pids new_birth_count new_birth_audit new_birth_instance_count
+    local pair_count old_gone=0 gone observed_count classified_count
+    local audit_alive_args="" audit_include_args="" audit audit_summary audit_fail audit_rc
+    local current_count assigned identity_failed final_workers final_instances
+    local final_birth_pids final_birth_audit final_birth_count final_birth_instance_count
 
-    boundary=$(wc -l < "$RUN_DIR/nginx-error.log")
+    signal_line=$(wc -l < "$RUN_DIR/nginx-error.log")
     meta=$(log_inode_size)
     inode=${meta%% *}
     bytes=${meta##* }
-    old_workers=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
-    old_workers=${old_workers% }
-    if ! old_log_workers=$(log_workers "$NGINX_GENERATION_START" "$boundary"); then
-        bad "$name：reload 前读取 worker 权威清单失败"
-        old_log_workers=""
-    fi
-    if [ -z "$old_workers" ]; then
-        bad "$name：reload 前未找到 worker（master=$NGINX_MASTER_PID 无子进程）"
-    else
-        for w in $old_workers; do
-            if record_worker_st "$w"; then
-                st=${WORKER_ST[$w]}
-                old_instances="$old_instances $w:$st"
-                audit_alive_args="$audit_alive_args --alive $w:$st"
-                audit_include_args="$audit_include_args --must-include $w"
-            else
-                bad "$name：无法锁定旧 worker $w 的 nginx 身份"
+
+    # 每次观察都立即锁定具体实例；同 PID 不同 starttime 作为两个实例保留。
+    observe_reload_workers() { # <space-separated-pids>
+        local observed_pid observed_pair known_pair known_pid known_st
+        local seen_pid known_current
+        for observed_pid in $1; do
+            seen_pid=0
+            known_current=0
+            for known_pair in $observed_instances; do
+                known_pid=${known_pair%%:*}
+                [ "$known_pid" = "$observed_pid" ] || continue
+                seen_pid=1
+                known_st=${known_pair#*:}
+                if pid_instance_is_nginx "$known_pid" "$known_st"; then
+                    known_current=1
+                    break
+                fi
+            done
+            # 该数值 PID 当前仍是已经锁定的同一实例，无需重复读取 /proc。
+            [ "$known_current" -eq 1 ] && continue
+
+            if ! observed_pair=$(lock_nginx_instance "$observed_pid"); then
+                if pgrep -P "$NGINX_MASTER_PID" 2>/dev/null \
+                    | grep -qx "$observed_pid"; then
+                    bad "$name：worker $observed_pid 持续可见但无法锁定 pid/starttime/exe"
+                    identity_failed=1
+                elif [ "$seen_pid" -eq 0 ]; then
+                    # 首次 pgrep 后就在锁定前消失，没有实例 identity，不能
+                    # 只靠数值 PID 猜测归宿。
+                    bad "$name：首次观察 worker $observed_pid 后在身份锁定前消失"
+                    identity_failed=1
+                else
+                    log "$name：已锁定实例 pid=$observed_pid 在重复观察时退出"
+                fi
+                continue
             fi
+            case " $observed_instances " in
+                *" $observed_pair "*) ;;
+                *) observed_instances="$observed_instances $observed_pair" ;;
+            esac
         done
-        log "$name：reload 前旧 worker=$old_workers；日志权威清单=$(echo ${old_log_workers:-空} | tr '\n' ' ')（born-in $NGINX_GENERATION_START:$boundary inode=$inode bytes=$bytes）"
+    }
+
+    pre_workers=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
+    pre_workers=${pre_workers% }
+    identity_failed=0
+    observe_reload_workers "$pre_workers"
+    if [ -z "$pre_workers" ]; then
+        bad "$name：reload 前未找到 worker（master=$NGINX_MASTER_PID 无子进程）"
     fi
+    log "$name：发送 HUP 前 worker=$pre_workers（搜索起点行 $signal_line inode=$inode bytes=$bytes）"
 
     render_nginx_conf "$password" "$WORKERS" "$replay_size"
     if ! nginx_ctl -s reload >> "$LOG_DIR/nginx-reload.log" 2>&1; then
@@ -779,74 +839,276 @@ reload_nginx_checked() { # <name> <password> <replay-shm-size>
         return 1
     fi
 
-    seen_workers=" $old_workers "
+    # 等 master 实际处理 HUP 以及新代 plural batch marker。等待期间仍持续
+    # 锁定实例；最终代际归类由 birth 日志相对 batch marker 的行号决定，
+    # 因而不受 master 日志对读取方的可见性延迟影响。
+    boundary_out=""
     for i in $(seq 1 50); do
-        for w in $(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null); do
-            case "$seen_workers" in
-                *" $w "*) ;;
-                *) seen_workers="$seen_workers$w " ;;
-            esac
-        done
-        gone=1
-        for pair in $old_instances; do
-            w=${pair%%:*}
-            st=${pair#*:}
-            if pid_instance_is_nginx "$w" "$st"; then gone=0; break; fi
-        done
-        [ "$gone" -eq 1 ] && { old_gone=1; break; }
+        boundary_out=$(python3 "$SCRIPT_DIR/worker_audit.py" \
+            --log "$RUN_DIR/nginx-error.log" --master-pid "$NGINX_MASTER_PID" \
+            --reload-boundary-after "$signal_line" 2>/dev/null) && {
+                cur_workers=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
+                cur_workers=${cur_workers% }
+                observe_reload_workers "$cur_workers"
+                break
+            }
+        cur_workers=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
+        cur_workers=${cur_workers% }
+        observe_reload_workers "$cur_workers"
         sleep 0.2
     done
-    sleep 0.5
-    for w in $(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null); do
-        case "$seen_workers" in
-            *" $w "*) ;;
-            *) seen_workers="$seen_workers$w " ;;
+    if [ -z "$boundary_out" ]; then
+        bad "$name：10s 内未见 master HUP + start worker processes 权威标记"
+        return 1
+    fi
+    hup_line=$(printf '%s' "$boundary_out" | grep -oE 'hup_line=[0-9]+' | cut -d= -f2)
+    batch_line=$(printf '%s' "$boundary_out" | grep -oE 'batch_line=[0-9]+' | cut -d= -f2)
+    if [ -z "$hup_line" ] || [ -z "$batch_line" ] || [ "$batch_line" -le "$hup_line" ]; then
+        bad "$name：reload 权威边界输出无效（$boundary_out）"
+        return 1
+    fi
+    check_log_integrity "$name 权威边界日志完整性" "$inode" "$bytes" || true
+    log "$name：master 权威边界 hup_line=$hup_line batch_line=$batch_line"
+
+    # 等当前快照连续两轮稳定且其中每个实例都身份锁定；同时持续收集并集。
+    # 稳定快照仍须在分类后通过 post-batch birth 与 old-set 不相交校验。
+    for i in $(seq 1 50); do
+        cur_workers=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
+        cur_workers=${cur_workers% }
+        observe_reload_workers "$cur_workers"
+        cur_instances=""
+        snapshot_ok=1
+        for pid in $cur_workers; do
+            if ! pair=$(lock_nginx_instance "$pid"); then
+                # pgrep→/proc 之间退出说明本轮快照不稳定；重取快照。若 PID
+                # 持续可见却锁不住，observe_reload_workers 已记 FAIL。
+                snapshot_ok=0
+                continue
+            fi
+            cur_instances="$cur_instances $pair"
+        done
+        pair_count=$(printf '%s\n' $cur_instances | sed '/^$/d' | wc -l)
+        if [ "$pair_count" -ne "$WORKERS" ]; then snapshot_ok=0; fi
+        if [ "$snapshot_ok" -eq 1 ] && [ "$cur_instances" = "$stable_instances" ]; then
+            stable_rounds=$((stable_rounds + 1))
+        elif [ "$snapshot_ok" -eq 1 ]; then
+            stable_instances=$cur_instances
+            stable_rounds=1
+        else
+            stable_instances=""
+            stable_rounds=0
+        fi
+        [ "$stable_rounds" -ge 2 ] && break
+        sleep 0.2
+    done
+    if [ "$stable_rounds" -lt 2 ]; then
+        bad "$name：未取得连续两轮相同且恰含 $WORKERS 个已锁定 worker 的稳定快照"
+    fi
+
+    new_birth_pids=$(log_workers $((batch_line + 1)) "") || {
+        bad "$name：读取 post-HUP birth 权威清单失败"
+        new_birth_pids=""
+    }
+    new_birth_pids=$(printf '%s\n' "$new_birth_pids" | tr '\n' ' ')
+    new_birth_pids=${new_birth_pids% }
+    # 再取一次进程快照并立即锁定，闭合“第二个稳定快照 → 读取日志”窗口。
+    # 此后出现的任何额外实例都会在旧代等待期间触发未归宿 FAIL。
+    cur_workers=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
+    cur_workers=${cur_workers% }
+    observe_reload_workers "$cur_workers"
+    new_birth_count=$(printf '%s\n' $new_birth_pids | sed '/^$/d' | wc -l)
+    new_birth_audit=$(python3 "$SCRIPT_DIR/worker_audit.py" \
+        --log "$RUN_DIR/nginx-error.log" --born-in "$((batch_line + 1)):" 2>&1) || {
+        bad "$name：读取 post-HUP birth 实例失败"
+        new_birth_audit=""
+    }
+    new_birth_instance_count=$(printf '%s\n' "$new_birth_audit" | grep -c '^pid=')
+    new_instances=""
+    for pair in $observed_instances; do
+        pid=${pair%%:*}
+        assigned=0
+        # 只有最终稳定 serving 集合中的具体实例，且其 PID 有权威的
+        # post-batch birth，才归新代。所有过渡/退出实例一律归旧代审计；
+        # 这也能在数值 PID 复用时按 (pid,starttime) 区分实例。
+        case " $stable_instances " in
+            *" $pair "*)
+                case " $new_birth_pids " in
+                    *" $pid "*)
+                        new_instances="$new_instances $pair"
+                        assigned=1
+                        ;;
+                esac
+                ;;
         esac
+        if [ "$assigned" -eq 0 ]; then
+            old_instances="$old_instances $pair"
+        fi
     done
 
-    log "$name：信号前后 pgrep worker 并集=$(echo $seen_workers)"
-    if [ "$old_gone" -eq 1 ]; then
-        ok "$name：旧代 worker（$old_workers）全部退出"
-    else
-        bad "$name：旧代 worker（$old_workers）10s 内未全部退出"
+    # 当前稳定实例必须逐个有 post-batch birth，且不得与旧实例集合相交。
+    for pair in $stable_instances; do
+        pid=${pair%%:*}
+        case " $new_birth_pids " in
+            *" $pid "*) ;;
+            *) bad "$name：当前实例 $pair 无 post-HUP birth，拒绝完成 reload" ;;
+        esac
+        case " $old_instances " in
+            *" $pair "*) bad "$name：当前实例 $pair 与旧实例集合相交" ;;
+        esac
+    done
+    current_count=$(printf '%s\n' $stable_instances | sed '/^$/d' | wc -l)
+    if [ "$new_birth_count" -ne "$WORKERS" ] \
+        || [ "$new_birth_instance_count" -ne "$WORKERS" ]; then
+        bad "$name：post-HUP birth PID=$new_birth_count/实例=$new_birth_instance_count，期望均为 WORKERS=$WORKERS"
     fi
-    # 权威清单中的所有旧代 birth 都由审计器一对一关联退出记录；短命 worker
-    # 即使未落入 pgrep 快照也不会漏核。
-    check_log_integrity "$name 日志完整性" "$inode" "$bytes" || true
-    log "$name：旧代 worker 审计（born-in $NGINX_GENERATION_START:$boundary，逐实例退出码）"
-    audit=$(python3 "$SCRIPT_DIR/worker_audit.py" --log "$RUN_DIR/nginx-error.log" \
-        --born-in "$NGINX_GENERATION_START:$boundary" --require-exit \
-        $audit_alive_args $audit_include_args 2>&1) || true
+    if [ "$identity_failed" -ne 0 ]; then
+        bad "$name：存在未锁定身份的 observed worker，reload 闭环失败"
+    fi
+    # 分类总数必须等于 observed 实例总数；不允许第三类归宿。
+    observed_count=$(printf '%s\n' $observed_instances | sed '/^$/d' | wc -l)
+    classified_count=$(printf '%s\n' $old_instances $new_instances | sed '/^$/d' | wc -l)
+    if [ "$observed_count" -ne "$classified_count" ]; then
+        bad "$name：observed=$observed_count 但 old+new=$classified_count，存在未归宿实例"
+    fi
+
+    # observed 并集中不属于 post-batch birth 的每个具体实例全部归旧代；
+    # 先将本轮完整分类固化，再等待并审计。此后若又观察到任何不在稳定
+    # current set 的实例，闭环直接 FAIL，避免动态扩集后漏加 audit 参数。
+    for pair in $old_instances; do
+        pid=${pair%%:*}
+        st=${pair#*:}
+        audit_alive_args="$audit_alive_args --alive $pid:$st"
+        audit_include_args="$audit_include_args --must-include $pid"
+    done
+    for i in $(seq 1 50); do
+        gone=1
+        for pair in $old_instances; do
+            pid=${pair%%:*}
+            st=${pair#*:}
+            if pid_instance_is_nginx "$pid" "$st"; then gone=0; break; fi
+        done
+        [ "$gone" -eq 1 ] && { old_gone=1; break; }
+        cur_workers=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
+        cur_workers=${cur_workers% }
+        cur_instances=""
+        for pid in $cur_workers; do
+            if ! pair=$(lock_nginx_instance "$pid"); then
+                bad "$name：旧代等待期间 worker $pid 身份锁定失败"
+                identity_failed=1
+                continue
+            fi
+            cur_instances="$cur_instances $pair"
+            case " $stable_instances " in
+                *" $pair "*) ;;
+                *)
+                    case " $old_instances " in
+                        *" $pair "*) ;;  # 已归类旧实例，等待其自然退出
+                        *) bad "$name：分类完成后出现未归宿实例 $pair"
+                           identity_failed=1 ;;
+                    esac
+                    ;;
+            esac
+        done
+        sleep 0.2
+    done
+    log "$name：observed instances=$(echo $observed_instances)"
+    log "$name：归类 old=$(echo $old_instances) new=$(echo $new_instances)"
+    if [ "$old_gone" -eq 1 ]; then
+        ok "$name：所有未获 post-HUP birth 证明的旧实例全部退出（$old_instances）"
+    else
+        bad "$name：旧实例 10s 内未全部退出（$old_instances）"
+    fi
+
+    check_log_integrity "$name 完成日志完整性" "$inode" "$bytes" || true
+    log "$name：旧代 worker 审计（born-in $NGINX_GENERATION_START:$batch_line，逐实例退出码）"
+    audit=""
+    audit_rc=1
+    # /proc 身份消失可能略早于 master 写出 SIGCHLD/exit 行；有界等待日志
+    # 落盘，避免把正常 code-0 退出的日志时序误判为 missing-exit。
+    for i in $(seq 1 25); do
+        audit=$(python3 "$SCRIPT_DIR/worker_audit.py" --log "$RUN_DIR/nginx-error.log" \
+            --born-in "$NGINX_GENERATION_START:$batch_line" --require-exit \
+            $audit_alive_args $audit_include_args 2>&1)
+        audit_rc=$?
+        [ "$audit_rc" -eq 0 ] && break
+        sleep 0.2
+    done
     printf '%s\n' "$audit" | sed 's/^/[e2e]   worker_audit: /'
     audit_summary=$(printf '%s' "$audit" | grep -oE 'summary PASS=[0-9]+ FAIL=[0-9]+')
     audit_fail=$(printf '%s' "$audit_summary" | grep -oE 'FAIL=[0-9]+' | cut -d= -f2)
-    if [ "${audit_fail:-1}" -eq 0 ]; then
+    if [ "$audit_rc" -eq 0 ] && [ "${audit_fail:-1}" -eq 0 ]; then
         ok "$name：旧代 worker 逐实例退出码核验通过（$audit_summary）"
     else
         bad "$name：旧代 worker 逐实例退出码核验失败（$audit_summary）"
     fi
 
-    current_workers=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
-    current_workers=${current_workers% }
-    set -- $current_workers
-    current_count=$#
-    if ss -tlnH "sport = :$PORT_MIERU" | grep -q . \
-        && pid_is_nginx "$NGINX_MASTER_PID" && [ "$current_count" -eq "$WORKERS" ]; then
-        ok "$name：reload 后 master 存活、监听正常且新代 worker=$current_count"
-    else
-        bad "$name：reload 后 nginx 异常（新代 worker=$current_count，期望 $WORKERS）"
+    # 最终再读取一次实际 serving 集合；它必须逐实例等于此前的稳定新代
+    # 快照。这样 old-gone / audit 期间的退出或 respawn 不会被漏过。
+    final_workers=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
+    final_workers=${final_workers% }
+    final_instances=""
+    for pid in $final_workers; do
+        if ! pair=$(lock_nginx_instance "$pid"); then
+            bad "$name：返回前 worker $pid 身份锁定失败"
+            identity_failed=1
+            continue
+        fi
+        final_instances="$final_instances $pair"
+    done
+    if [ "$final_instances" != "$stable_instances" ]; then
+        bad "$name：返回前 serving 实例变化（stable=[$stable_instances] final=[$final_instances]）"
     fi
-    require_port_owned_by "$name-nginx(mieru)" "$PORT_MIERU" "$NGINX_MASTER_PID" \
-        $current_workers
+    final_birth_pids=$(log_workers $((batch_line + 1)) "") || {
+        bad "$name：返回前重读 post-HUP birth PID 失败"
+        final_birth_pids=""
+    }
+    final_birth_pids=$(printf '%s\n' "$final_birth_pids" | tr '\n' ' ')
+    final_birth_pids=${final_birth_pids% }
+    final_birth_audit=$(python3 "$SCRIPT_DIR/worker_audit.py" \
+        --log "$RUN_DIR/nginx-error.log" --born-in "$((batch_line + 1)):" 2>&1) || {
+        bad "$name：返回前重读 post-HUP birth 实例失败"
+        final_birth_audit=""
+    }
+    final_birth_count=$(printf '%s\n' $final_birth_pids | sed '/^$/d' | wc -l)
+    final_birth_instance_count=$(printf '%s\n' "$final_birth_audit" | grep -c '^pid=')
+    if [ "$final_birth_count" -ne "$WORKERS" ] \
+        || [ "$final_birth_instance_count" -ne "$WORKERS" ]; then
+        bad "$name：返回前 post-HUP birth PID=$final_birth_count/实例=$final_birth_instance_count，期望均为 $WORKERS"
+    fi
+    for pair in $final_instances; do
+        pid=${pair%%:*}
+        case " $final_birth_pids " in
+            *" $pid "*) ;;
+            *) bad "$name：返回前 serving 实例 $pair 无 post-HUP birth" ;;
+        esac
+    done
 
-    # 下一次 reload/quit 只钉住当前代实例；旧 PID 即使被复用也不会继承旧
-    # starttime 快照。
+    if [ "$stable_rounds" -ge 2 ] && [ "$current_count" -eq "$WORKERS" ] \
+        && [ "$final_instances" = "$stable_instances" ] \
+        && [ "$identity_failed" -eq 0 ] \
+        && [ "$FAIL" -eq "$fail_before" ] \
+        && ss -tlnH "sport = :$PORT_MIERU" | grep -q . \
+        && pid_is_nginx "$NGINX_MASTER_PID"; then
+        ok "$name：当前恰有 $current_count 个 post-HUP、身份锁定的新代实例"
+    else
+        bad "$name：reload 后新代闭环失败（stable=$stable_rounds current=$current_count expected=$WORKERS）"
+    fi
+    new_workers=""
+    for pair in $final_instances; do new_workers="$new_workers ${pair%%:*}"; done
+    require_port_owned_by "$name-nginx(mieru)" "$PORT_MIERU" "$NGINX_MASTER_PID" \
+        $new_workers
+
+    # 下一次 reload/quit 仅保留已闭环证明的当前代 identity。
     WORKER_ST=()
-    for w in $current_workers; do record_worker_st "$w" || true; done
-    RELOAD_BOUNDARY=$boundary
+    for pair in $final_instances; do
+        pid=${pair%%:*}
+        st=${pair#*:}
+        WORKER_ST[$pid]=$st
+    done
+    RELOAD_BOUNDARY=$batch_line
     RELOAD_BOUNDARY_INODE=$inode
     RELOAD_BOUNDARY_BYTES=$bytes
-    NGINX_GENERATION_START=$((boundary + 1))
+    NGINX_GENERATION_START=$((batch_line + 1))
     [ "$FAIL" -eq "$fail_before" ]
 }
 
@@ -909,7 +1171,9 @@ else
     bad "nginx worker 数量异常（实得 $START_WORKER_COUNT，期望 $WORKERS）"
 fi
 WORKER_ST=()
-for w in $START_WORKERS; do record_worker_st "$w" || true; done
+for w in $START_WORKERS; do
+    record_worker_st "$w" || bad "nginx 启动 worker $w 身份锁定失败"
+done
 
 # ---------------- 步骤 4：官方客户端（正确密码） ----------------
 
@@ -1209,23 +1473,29 @@ if [ "$WORKERS" -eq 2 ]; then
         wait_port_free "$PORT_SOCKS5" 5 || die "存活对照客户端停止后 socks5 端口未释放"
 
         # 3a：同 size reload 必须继承 zone；旧代 2 workers 全部退出且 code 0。
-        reload_nginx_checked "防重放同 size reload(64m)" "$PASS2" "64m"
-        if run_replay_probe "同 size reload 后 replay" "$REPLAY_DUMP"; then
-            recv_same=$(printf '%s' "$REPLAY_PROBE_OUT" \
-                | grep -oE 'RECV_BYTES=[0-9]+' | cut -d= -f2)
-            [ "$recv_same" -eq 0 ] \
-                && ok "同 size reload：RECV_BYTES=0（zone 继承）" \
-                || bad "同 size reload：RECV_BYTES=$recv_same（期望 0）"
+        if reload_nginx_checked "防重放同 size reload(64m)" "$PASS2" "64m"; then
+            if run_replay_probe "同 size reload 后 replay" "$REPLAY_DUMP"; then
+                recv_same=$(printf '%s' "$REPLAY_PROBE_OUT" \
+                    | grep -oE 'RECV_BYTES=[0-9]+' | cut -d= -f2)
+                [ "$recv_same" -eq 0 ] \
+                    && ok "同 size reload：RECV_BYTES=0（zone 继承）" \
+                    || bad "同 size reload：RECV_BYTES=$recv_same（期望 0）"
+            fi
+        else
+            log "同 size reload 未完成实例闭环：跳过 replay probe（已有 FAIL）"
         fi
 
         # 3b：64m→32m 产生 fresh zone；同段应解密并回 openSessionResponse。
-        reload_nginx_checked "防重放异 size reload(64m→32m)" "$PASS2" "32m"
-        if run_replay_probe "异 size reload 后 replay" "$REPLAY_DUMP"; then
-            recv_fresh=$(printf '%s' "$REPLAY_PROBE_OUT" \
-                | grep -oE 'RECV_BYTES=[0-9]+' | cut -d= -f2)
-            [ "$recv_fresh" -gt 0 ] \
-                && ok "异 size reload：RECV_BYTES=$recv_fresh >0（fresh zone 真穿透）" \
-                || bad "异 size reload：RECV_BYTES=$recv_fresh（期望 >0；dump/密钥窗对照失败）"
+        if reload_nginx_checked "防重放异 size reload(64m→32m)" "$PASS2" "32m"; then
+            if run_replay_probe "异 size reload 后 replay" "$REPLAY_DUMP"; then
+                recv_fresh=$(printf '%s' "$REPLAY_PROBE_OUT" \
+                    | grep -oE 'RECV_BYTES=[0-9]+' | cut -d= -f2)
+                [ "$recv_fresh" -gt 0 ] \
+                    && ok "异 size reload：RECV_BYTES=$recv_fresh >0（fresh zone 真穿透）" \
+                    || bad "异 size reload：RECV_BYTES=$recv_fresh（期望 >0；dump/密钥窗对照失败）"
+            fi
+        else
+            log "异 size reload 未完成实例闭环：跳过 replay probe（已有 FAIL）"
         fi
         sleep 0.5
 
@@ -1270,7 +1540,9 @@ fi
 QUIT_WORKERS=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
 # 钉住退出前存活 worker 的 starttime（Major 4）：后续 pid_is_nginx 复核防
 # PID 复用假存活。
-for w in $QUIT_WORKERS; do record_worker_st "$w" || true; done
+for w in $QUIT_WORKERS; do
+    record_worker_st "$w" || bad "SIGQUIT 前 worker $w 身份锁定失败"
+done
 # SIGQUIT 前读一次新代清单（快照）；master 退出、日志落稳后会再次解析至
 # 最终 EOF 与清单取并集（Major 4：快照后短命 worker 漏核）。
 # 定向修复轮 2（Bug 1 调用点忽略状态）：log_workers 返回 sed 非零状态时
@@ -1306,7 +1578,7 @@ for i in $(seq 1 50); do
             *" $w "*) ;;
             *) QUIT_ALL="$QUIT_ALL $w" ;;
         esac
-        record_worker_st "$w" || true
+        record_worker_st "$w" || bad "SIGQUIT 等待期间 worker $w 身份锁定失败"
     done
     pid_is_nginx "$NGINX_MASTER_PID" || master_gone=1
     workers_gone=1
