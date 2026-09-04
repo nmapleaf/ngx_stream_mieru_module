@@ -19,7 +19,8 @@
 #   3. stuck     —— 对端永不响应/关闭时 relay 排空失败，exit=3 且落盘
 #                  "stop":"stuck"（观测截断不得被当干净停止）。
 #   4. clean     —— 正常 echo 对端下 relay 排空成功，exit=0、
-#                  "stop":"clean"，recv/forwarded 双向计数对称。
+#                  "stop":"clean"，recv/forwarded 双向计数对称；dump
+#                  精确记录首条连接实际转发的 c2s 前缀且不影响 echo。
 #   5. pidfd_sig —— 身份核对（starttime+exe）通过/复用拒绝/信号发送/
 #                  已退出识别；--trace 验证 pidfd_send_signal 路径；核对后退出
 #                  返回 gone。
@@ -288,7 +289,8 @@ wait_ready "$SC_DIR/echo.ready" || die "echo fixture 未就绪"
 P_RELAY_CLEAN=$(pick_port)
 python3 "$SCRIPT_DIR/tcp_relay.py" --listen "127.0.0.1:$P_RELAY_CLEAN" \
     --target "127.0.0.1:$P_ECHO" --counts-file "$SC_DIR/clean-counts.json" \
-    --drain-timeout 3 > "$SC_DIR/relay-clean.log" 2>&1 &
+    --dump-first-bytes "$SC_DIR/clean-dump.bin" 1400 --drain-timeout 3 \
+    > "$SC_DIR/relay-clean.log" 2>&1 &
 RELAY_SC=$!
 PIDS="$PIDS $RELAY_SC"
 for i in $(seq 1 50); do
@@ -316,6 +318,13 @@ if [ "$rc" -eq 0 ] && [ "$(json_stop_state "$CC")" = "clean" ] \
     ok "clean：relay 排空成功 exit=0，recv/forwarded 双向计数对称（均=5）"
 else
     bad "clean：rc=$rc $(cat "$CC" 2> /dev/null)"
+fi
+if [ "$(stat -c %s "$SC_DIR/clean-dump.bin" 2>/dev/null)" = "5" ] \
+    && [ "$(python3 -c 'import sys; print(open(sys.argv[1], "rb").read().decode())' \
+        "$SC_DIR/clean-dump.bin")" = "hello" ]; then
+    ok "clean dump：精确落盘首连接实际转发的 c2s 前缀（hello，5 字节）"
+else
+    bad "clean dump：期望 hello/5B，实得 size=$(stat -c %s "$SC_DIR/clean-dump.bin" 2>/dev/null || echo missing)"
 fi
 
 # ---------------- 5. pidfd_sig：身份核对后原子发信号 ----------------

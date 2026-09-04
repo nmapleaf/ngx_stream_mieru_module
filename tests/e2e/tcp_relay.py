@@ -37,8 +37,17 @@ Hardening (fix round 4):
     stop. A start() failure records a "setup-error" event and closes both
     sockets so the running peer thread exits promptly.
 
+Replay capture (V2a task 4):
+  * --dump-first-bytes FILE [N] atomically records up to N bytes (default
+    1400, matching the e2e mieru_mtu) that were actually forwarded on the
+    client-to-server direction of the first data-bearing connection. It
+    never concatenates bytes from different TCP streams and never changes
+    forwarding or EOF behavior.
+
 The counts file is written atomically at startup (zero counts, so readers
 can distinguish "relay not up" from "zero bytes") and again after drain.
+When capture is enabled, the dump file is likewise initialized atomically
+and refreshed after each captured send.
 
 Exit 0 on clean drain; exit 2 on fatal setup errors (bind failure etc.);
 exit 3 when any tracked thread failed to drain in time.
@@ -60,6 +69,10 @@ handler_threads = []
 pipe_threads = []
 lock = threading.Lock()
 counts_file = None
+dump_file = None
+dump_limit = 1400
+dump_conn_id = None
+dump_data = bytearray()
 srv = None
 stopping = threading.Event()
 
@@ -81,6 +94,39 @@ def write_counts(stop_state):
     os.replace(tmp, counts_file)
 
 
+def write_dump_locked():
+    """Write dump_data atomically. Caller must hold lock."""
+    if dump_file is None:
+        return
+    tmp = dump_file + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(dump_data)
+    os.replace(tmp, dump_file)
+
+
+def capture_forwarded(conn_id, data):
+    """Capture one c2s stream only; never splice independent connections."""
+    global dump_conn_id, dump_file
+    if dump_file is None or not data:
+        return
+    with lock:
+        if dump_conn_id is None:
+            dump_conn_id = conn_id
+        if conn_id != dump_conn_id or len(dump_data) >= dump_limit:
+            return
+        remaining = dump_limit - len(dump_data)
+        dump_data.extend(data[:remaining])
+        try:
+            write_dump_locked()
+        except OSError as e:
+            # Capture is observational: a disk failure must not terminate a
+            # forwarding pipe or manufacture EOF. Disable further writes;
+            # the shell's minimum-size assertion will fail the scenario.
+            events.append({"conn": conn_id, "dir": "c2s",
+                           "event": f"dump-error:{e.errno}"})
+            dump_file = None
+
+
 def pipe(src, dst, key, conn_id):
     # 全程阻塞 I/O：对端静默不得被 relay 自身的超时伪装成 EOF。
     try:
@@ -98,6 +144,10 @@ def pipe(src, dst, key, conn_id):
                 n = dst.send(mv)
                 if n <= 0:
                     raise BrokenPipeError("send() returned 0")
+                # Capture only bytes whose send() succeeded, preserving the
+                # exact c2s prefix observed by the mieru server.
+                if key == "c2s":
+                    capture_forwarded(conn_id, bytes(mv[:n]))
                 with lock:
                     counts[key] += n
                 mv = mv[n:]
@@ -159,15 +209,34 @@ def handle(client_sock, target, conn_id):
 
 
 def main():
-    global counts_file, srv
+    global counts_file, dump_file, dump_limit, srv
     ap = argparse.ArgumentParser()
     ap.add_argument("--listen", required=True, help="host:port")
     ap.add_argument("--target", required=True, help="host:port")
     ap.add_argument("--counts-file", required=True)
+    ap.add_argument("--dump-first-bytes", nargs="+", metavar="ARG",
+                    help="FILE [N]：落盘首条有数据连接实际转发的前 N 个 c2s 字节（默认 1400）")
     ap.add_argument("--drain-timeout", type=float, default=7.0,
                     help="停止时等待 handler/pipe 线程排空的最长秒数")
     args = ap.parse_args()
     counts_file = args.counts_file
+    if args.dump_first_bytes is not None:
+        if len(args.dump_first_bytes) not in (1, 2):
+            ap.error("--dump-first-bytes 需要 FILE [N]")
+        dump_file = args.dump_first_bytes[0]
+        if len(args.dump_first_bytes) == 2:
+            try:
+                dump_limit = int(args.dump_first_bytes[1])
+            except ValueError:
+                ap.error("--dump-first-bytes 的 N 必须为正整数")
+        if dump_limit <= 0:
+            ap.error("--dump-first-bytes 的 N 必须为正整数")
+        try:
+            with lock:
+                write_dump_locked()
+        except OSError as e:
+            print(f"initialize dump {dump_file} failed: {e}", file=sys.stderr)
+            return 2
     lh, lp = args.listen.rsplit(":", 1)
     th, tp = args.target.rsplit(":", 1)
     target = (th, int(tp))

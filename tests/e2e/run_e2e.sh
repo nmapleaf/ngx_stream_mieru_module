@@ -12,10 +12,13 @@
 #   6. 畸形数据 → 静默断开：零字节响应且连接被关闭（eof/reset），
 #      显式区分 timeout（非静默断开，判 FAIL），无 crash
 #   7. nginx -s reload 换密码 → 新密码通；旧密码经 relay 实测黑洞
-#   8. nginx -s quit 干净退出：轮询 master 与预记录 worker PID 均退出，
+#   8. WORKERS=2 时追加共享防重放验收：真实首段录制、30 个异源端口
+#      连接全拒、同 size reload 继承、64m→32m reload 清空、恢复 64m；
+#      每次 reload 都沿用 worker 分代/退出码/身份核验纪律。
+#   9. 无残留进程/连接；error_log 无异常
+#  10. nginx -s quit 干净退出：轮询 master 与预记录 worker PID 均退出，
 #      核对 error_log 中 SIGQUIT 与 worker "exited with code 0"；
 #      -s stop 仅作失败后的 trap 清理
-#   9. 无残留进程/连接；error_log 无异常
 #
 # 加固说明（修复轮 1）：
 #   - 验收模式无条件 make module 重建，并输出被测 .so 的 sha256，
@@ -86,7 +89,10 @@
 #   MIERU_BIN    客户端二进制      (default: $E2E_ROOT/bin/mieru，缺失或过旧时自动 go build)
 #   MIERU_EXPECT_REV  固定客户端 git revision（可选；设置后强校验）
 #   PORT_MIERU=18999 PORT_HTTP=18080 PORT_SOCKS5=11080 PORT_RPC=18964 PORT_RELAY=18998
+#   WORKERS=1    nginx worker 数；WORKERS=2 时启用共享防重放/reload 场景
+#   REPLAY_SHM_SIZE=64m  初始/常规 reload 的共享防重放 zone 大小
 #   BIG_FILE_MB=100  CONCURRENCY=50
+#   E2E_SKIP_BIG_FILE=0  设为 1 跳过 100MB 大文件项（WORKERS=2 精简冒烟用）
 #   KEEP_E2E=1   测试结束后不清理（保留进程与日志供排查）
 
 set -u
@@ -106,9 +112,13 @@ PORT_HTTP=${PORT_HTTP:-18080}
 PORT_SOCKS5=${PORT_SOCKS5:-11080}
 PORT_RPC=${PORT_RPC:-18964}
 PORT_RELAY=${PORT_RELAY:-18998}
+WORKERS=${WORKERS:-1}
+REPLAY_SHM_SIZE=${REPLAY_SHM_SIZE:-64m}
 BIG_FILE_MB=${BIG_FILE_MB:-100}
 CONCURRENCY=${CONCURRENCY:-50}
+E2E_SKIP_BIG_FILE=${E2E_SKIP_BIG_FILE:-0}
 KEEP_E2E=${KEEP_E2E:-0}
+REPLAY_DUMP_BYTES=1400
 
 # 每轮独立运行目录：日志不跨轮追加，grep 只读本轮内容（Minor 1）。
 RUN_ID=$(date +%Y%m%d-%H%M%S).$$
@@ -131,6 +141,11 @@ declare -A WORKER_ST       # nginx worker pid -> starttime（活体记录，防 
 MIERU_BIN_PHYS=""            # readlink -f 后的客户端二进制（版本校验后设置）
 NGINX_BIN_PHYS=""
 NGINX_MASTER_PID=""
+NGINX_GENERATION_START=1
+RELOAD_BOUNDARY=""
+RELOAD_BOUNDARY_INODE=""
+RELOAD_BOUNDARY_BYTES=""
+REPLAY_PROBE_OUT=""
 
 log() { printf '[e2e %s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 
@@ -198,12 +213,15 @@ wait_port_free() { # <port> <timeout_sec>
     return 1
 }
 
-render_nginx_conf() { # <password>
+render_nginx_conf() { # <password> [workers] [replay-shm-size]
+    local password=$1 workers=${2:-$WORKERS} replay_size=${3:-$REPLAY_SHM_SIZE}
     sed -e "s|@MODULE_SO@|$MODULE_SO|g" \
         -e "s|@RUN_DIR@|$RUN_DIR|g" \
         -e "s|@PORT_MIERU@|$PORT_MIERU|g" \
         -e "s|@MIERU_USER@|$MIERU_USER|g" \
-        -e "s|@MIERU_PASSWORD@|$1|g" \
+        -e "s|@MIERU_PASSWORD@|$password|g" \
+        -e "s|@WORKERS@|$workers|g" \
+        -e "s|@REPLAY_SHM_SIZE@|$replay_size|g" \
         "$SCRIPT_DIR/nginx.conf.tpl" > "$RUN_DIR/nginx.conf"
 }
 
@@ -354,12 +372,19 @@ nginx_ctl() { # <args...>
     "$NGINX_BIN" -p "$RUN_DIR" -c "$RUN_DIR/nginx.conf" "$@"
 }
 
-relay_start() { # <counts-file>
+relay_start() { # <counts-file> [dump-file] [dump-bytes]
     RELAY_COUNTS=$1
+    local dump_file=${2:-} dump_bytes=${3:-$REPLAY_DUMP_BYTES}
+    local dump_args=()
     rm -f "$RELAY_COUNTS"
+    if [ -n "$dump_file" ]; then
+        rm -f "$dump_file"
+        dump_args=(--dump-first-bytes "$dump_file" "$dump_bytes")
+    fi
     nohup python3 "$SCRIPT_DIR/tcp_relay.py" \
         --listen "127.0.0.1:$PORT_RELAY" --target "127.0.0.1:$PORT_MIERU" \
-        --counts-file "$RELAY_COUNTS" --drain-timeout 7 >> "$LOG_DIR/relay.log" 2>&1 &
+        --counts-file "$RELAY_COUNTS" "${dump_args[@]}" --drain-timeout 7 \
+        >> "$LOG_DIR/relay.log" 2>&1 &
     RELAY_PID=$!
     wait_listen "$PORT_RELAY" 5 || die "计数 relay 未监听 $PORT_RELAY（见 $LOG_DIR/relay.log）"
     require_port_owned_by "计数relay" "$PORT_RELAY" "$RELAY_PID"
@@ -442,6 +467,7 @@ cleanup() {
     client_stop "$RUN_DIR/client2.json" "$LOG_DIR/client2.log" 2>/dev/null
     client_stop "$RUN_DIR/client_bad.json" "$LOG_DIR/client_bad.log" 2>/dev/null
     client_stop "$RUN_DIR/client1-old.json" "$LOG_DIR/client1-old.log" 2>/dev/null
+    client_stop "$RUN_DIR/client-replay.json" "$LOG_DIR/client-replay.log" 2>/dev/null
     sleep 0.5
     # kill 前经 pidfd 复核 exe+starttime 三元组（无 check-to-kill 窗口），
     # 并等待退出。
@@ -495,6 +521,16 @@ trap cleanup EXIT
 for cmd in curl python3 sha256sum ss go pgrep nohup make timeout readlink awk setsid; do
     command -v "$cmd" > /dev/null || die "缺少命令：$cmd"
 done
+case "$WORKERS" in
+    ''|*[!0-9]*|0) die "WORKERS 必须为正整数（got $WORKERS）" ;;
+esac
+case "$E2E_SKIP_BIG_FILE" in
+    0|1) ;;
+    *) die "E2E_SKIP_BIG_FILE 必须为 0 或 1（got $E2E_SKIP_BIG_FILE）" ;;
+esac
+if [ "$WORKERS" -eq 2 ] && [ "$REPLAY_SHM_SIZE" != "64m" ]; then
+    die "WORKERS=2 防重放语义场景要求 REPLAY_SHM_SIZE=64m（got $REPLAY_SHM_SIZE）"
+fi
 
 # 自检子命令：run_e2e.sh selfcheck 只跑加固机制自检；完整运行每轮开头
 # 自动执行自检（修复轮 3 Minor 2，E2E_SKIP_SELFCHECK=1 可跳过）。
@@ -665,6 +701,155 @@ check_log_integrity() { # <name> <inode> <bytes>
     return 0
 }
 
+# 钉住一个具体 nginx 进程实例；PID 被复用后 starttime 不同即视为旧实例
+# 已退出。多次 reload 的旧代等待不能只依赖按 PID 键控的全局快照。
+pid_instance_is_nginx() { # <pid> <starttime>
+    local exe
+    exe=$(readlink "/proc/$1/exe" 2>/dev/null) || return 1
+    { [ "$exe" = "$NGINX_BIN_PHYS" ] || [ "$exe" = "$NGINX_BIN_PHYS (deleted)" ]; } \
+        || return 1
+    [ "$(proc_starttime "$1")" = "$2" ]
+}
+
+# replay_probe 内层使用 monotonic 绝对期限与严格 max-bytes；这里再加进程级
+# timeout 兜底。rc=124 是探测器挂死，必须记 FAIL，绝不折算成零字节。
+run_replay_probe() { # <name> <dump-file>
+    local name=$1 dump_file=$2 rc=0 recv source
+    REPLAY_PROBE_OUT=""
+    REPLAY_PROBE_OUT=$(timeout 20 python3 "$SCRIPT_DIR/replay_probe.py" \
+        --host 127.0.0.1 --port "$PORT_MIERU" --dump-file "$dump_file" \
+        --read-timeout 3 --max-bytes 1048576) || rc=$?
+    if [ "$rc" -eq 124 ]; then
+        bad "$name：replay_probe 整体挂起超 20s（外层兜底触发）"
+        return 1
+    fi
+    if [ "$rc" -ne 0 ]; then
+        bad "$name：replay_probe 自身失败（rc=$rc）"
+        return 1
+    fi
+    recv=$(printf '%s' "$REPLAY_PROBE_OUT" | grep -oE 'RECV_BYTES=[0-9]+' | cut -d= -f2)
+    source=$(printf '%s' "$REPLAY_PROBE_OUT" | grep -oE 'SOURCE_PORT=[0-9]+' | cut -d= -f2)
+    if [ -z "$recv" ] || [ -z "$source" ]; then
+        bad "$name：replay_probe 输出格式无效（$REPLAY_PROBE_OUT）"
+        return 1
+    fi
+    log "$name：$REPLAY_PROBE_OUT"
+    return 0
+}
+
+# 复用既有 reload 纪律：边界前记录全部旧 worker；error_log 的 birth 记录
+# 按行号边界分代并由 worker_audit 逐实例核对 exit code 0；等待旧身份全部
+# 消失时用 /proc/exe+starttime 防 PID 复用；最后核对新代数量与端口归属。
+reload_nginx_checked() { # <name> <password> <replay-shm-size>
+    local name=$1 password=$2 replay_size=$3
+    local fail_before=$FAIL boundary meta inode bytes old_workers old_log_workers
+    local old_instances="" seen_workers old_gone=0 gone pair w st i
+    local audit_alive_args="" audit_include_args="" audit audit_summary audit_fail
+    local current_workers current_count
+
+    boundary=$(wc -l < "$RUN_DIR/nginx-error.log")
+    meta=$(log_inode_size)
+    inode=${meta%% *}
+    bytes=${meta##* }
+    old_workers=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
+    old_workers=${old_workers% }
+    if ! old_log_workers=$(log_workers "$NGINX_GENERATION_START" "$boundary"); then
+        bad "$name：reload 前读取 worker 权威清单失败"
+        old_log_workers=""
+    fi
+    if [ -z "$old_workers" ]; then
+        bad "$name：reload 前未找到 worker（master=$NGINX_MASTER_PID 无子进程）"
+    else
+        for w in $old_workers; do
+            if record_worker_st "$w"; then
+                st=${WORKER_ST[$w]}
+                old_instances="$old_instances $w:$st"
+                audit_alive_args="$audit_alive_args --alive $w:$st"
+                audit_include_args="$audit_include_args --must-include $w"
+            else
+                bad "$name：无法锁定旧 worker $w 的 nginx 身份"
+            fi
+        done
+        log "$name：reload 前旧 worker=$old_workers；日志权威清单=$(echo ${old_log_workers:-空} | tr '\n' ' ')（born-in $NGINX_GENERATION_START:$boundary inode=$inode bytes=$bytes）"
+    fi
+
+    render_nginx_conf "$password" "$WORKERS" "$replay_size"
+    if ! nginx_ctl -s reload >> "$LOG_DIR/nginx-reload.log" 2>&1; then
+        bad "$name：nginx -s reload 发送失败"
+        return 1
+    fi
+
+    seen_workers=" $old_workers "
+    for i in $(seq 1 50); do
+        for w in $(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null); do
+            case "$seen_workers" in
+                *" $w "*) ;;
+                *) seen_workers="$seen_workers$w " ;;
+            esac
+        done
+        gone=1
+        for pair in $old_instances; do
+            w=${pair%%:*}
+            st=${pair#*:}
+            if pid_instance_is_nginx "$w" "$st"; then gone=0; break; fi
+        done
+        [ "$gone" -eq 1 ] && { old_gone=1; break; }
+        sleep 0.2
+    done
+    sleep 0.5
+    for w in $(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null); do
+        case "$seen_workers" in
+            *" $w "*) ;;
+            *) seen_workers="$seen_workers$w " ;;
+        esac
+    done
+
+    log "$name：信号前后 pgrep worker 并集=$(echo $seen_workers)"
+    if [ "$old_gone" -eq 1 ]; then
+        ok "$name：旧代 worker（$old_workers）全部退出"
+    else
+        bad "$name：旧代 worker（$old_workers）10s 内未全部退出"
+    fi
+    # 权威清单中的所有旧代 birth 都由审计器一对一关联退出记录；短命 worker
+    # 即使未落入 pgrep 快照也不会漏核。
+    check_log_integrity "$name 日志完整性" "$inode" "$bytes" || true
+    log "$name：旧代 worker 审计（born-in $NGINX_GENERATION_START:$boundary，逐实例退出码）"
+    audit=$(python3 "$SCRIPT_DIR/worker_audit.py" --log "$RUN_DIR/nginx-error.log" \
+        --born-in "$NGINX_GENERATION_START:$boundary" --require-exit \
+        $audit_alive_args $audit_include_args 2>&1) || true
+    printf '%s\n' "$audit" | sed 's/^/[e2e]   worker_audit: /'
+    audit_summary=$(printf '%s' "$audit" | grep -oE 'summary PASS=[0-9]+ FAIL=[0-9]+')
+    audit_fail=$(printf '%s' "$audit_summary" | grep -oE 'FAIL=[0-9]+' | cut -d= -f2)
+    if [ "${audit_fail:-1}" -eq 0 ]; then
+        ok "$name：旧代 worker 逐实例退出码核验通过（$audit_summary）"
+    else
+        bad "$name：旧代 worker 逐实例退出码核验失败（$audit_summary）"
+    fi
+
+    current_workers=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
+    current_workers=${current_workers% }
+    set -- $current_workers
+    current_count=$#
+    if ss -tlnH "sport = :$PORT_MIERU" | grep -q . \
+        && pid_is_nginx "$NGINX_MASTER_PID" && [ "$current_count" -eq "$WORKERS" ]; then
+        ok "$name：reload 后 master 存活、监听正常且新代 worker=$current_count"
+    else
+        bad "$name：reload 后 nginx 异常（新代 worker=$current_count，期望 $WORKERS）"
+    fi
+    require_port_owned_by "$name-nginx(mieru)" "$PORT_MIERU" "$NGINX_MASTER_PID" \
+        $current_workers
+
+    # 下一次 reload/quit 只钉住当前代实例；旧 PID 即使被复用也不会继承旧
+    # starttime 快照。
+    WORKER_ST=()
+    for w in $current_workers; do record_worker_st "$w" || true; done
+    RELOAD_BOUNDARY=$boundary
+    RELOAD_BOUNDARY_INODE=$inode
+    RELOAD_BOUNDARY_BYTES=$bytes
+    NGINX_GENERATION_START=$((boundary + 1))
+    [ "$FAIL" -eq "$fail_before" ]
+}
+
 # ---- 端口预检：不做全局清场，只报占用者并退出（Important 4） ----
 for p in "$PORT_MIERU" "$PORT_HTTP" "$PORT_SOCKS5" "$PORT_RPC" "$PORT_RELAY"; do
     if ! port_free "$p"; then
@@ -674,10 +859,16 @@ for p in "$PORT_MIERU" "$PORT_HTTP" "$PORT_SOCKS5" "$PORT_RPC" "$PORT_RELAY"; do
 done
 
 # 测试内容：小固定文件（仓库内）+ 大随机文件（每轮重新生成）。
+# WORKERS=2 精简冒烟可用 E2E_SKIP_BIG_FILE=1 跳过 100MB 项；默认 0 的
+# 单 worker 全量回归仍生成并校验完整大文件，行为不变。
 cp "$SCRIPT_DIR/www/known.txt" "$RUN_DIR/www/known.txt"
 BIG=$RUN_DIR/www/big.bin
-log "生成 ${BIG_FILE_MB}MB 随机文件"
-head -c $((BIG_FILE_MB * 1048576)) /dev/urandom > "$BIG"
+if [ "$E2E_SKIP_BIG_FILE" -eq 0 ]; then
+    log "生成 ${BIG_FILE_MB}MB 随机文件"
+    head -c $((BIG_FILE_MB * 1048576)) /dev/urandom > "$BIG"
+else
+    log "E2E_SKIP_BIG_FILE=1：跳过 ${BIG_FILE_MB}MB 大文件生成/下载项"
+fi
 
 render_nginx_conf "$PASS1"
 render_client_conf "$RUN_DIR/client1.json" "$PASS1" "$PORT_MIERU"
@@ -707,9 +898,18 @@ ok "本地目标 HTTP 就绪（127.0.0.1:$PORT_HTTP）"
 nginx_ctl >> "$LOG_DIR/nginx-start.log" 2>&1 || die "nginx 启动失败"
 wait_listen "$PORT_MIERU" 5 || die "nginx 未监听 $PORT_MIERU"
 NGINX_MASTER_PID=$(cat "$RUN_DIR/nginx.pid")
+START_WORKERS=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
+START_WORKERS=${START_WORKERS% }
 require_port_owned_by "nginx(mieru)" "$PORT_MIERU" "$NGINX_MASTER_PID" \
-    $(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null)
-ok "nginx 已启动（单 worker，mieru 监听 127.0.0.1:$PORT_MIERU）"
+    $START_WORKERS
+START_WORKER_COUNT=$(printf '%s\n' $START_WORKERS | sed '/^$/d' | wc -l)
+if [ "$START_WORKER_COUNT" -eq "$WORKERS" ]; then
+    ok "nginx 已启动（worker=$START_WORKER_COUNT，mieru 监听 127.0.0.1:$PORT_MIERU）"
+else
+    bad "nginx worker 数量异常（实得 $START_WORKER_COUNT，期望 $WORKERS）"
+fi
+WORKER_ST=()
+for w in $START_WORKERS; do record_worker_st "$w" || true; done
 
 # ---------------- 步骤 4：官方客户端（正确密码） ----------------
 
@@ -736,17 +936,19 @@ fi
 
 # ---------------- 步骤 5b：大文件分片/流控 ----------------
 
-rc=0; curl -sS --max-time 300 -x "socks5h://127.0.0.1:$PORT_SOCKS5" \
-    -o "$RUN_DIR/big.dl" "http://127.0.0.1:$PORT_HTTP/big.bin" 2> /dev/null || rc=$?
-assert_exit "下载 ${BIG_FILE_MB}MB 大文件" 0 "$rc"
-h1=$(sha256sum "$BIG" | cut -d' ' -f1)
-h2=$(sha256sum "$RUN_DIR/big.dl" 2> /dev/null | cut -d' ' -f1)
-if [ -n "$h2" ] && [ "$h1" = "$h2" ]; then
-    ok "大文件 sha256 一致（$h1）"
-else
-    bad "大文件 sha256 不一致（$h1 != $h2）"
+if [ "$E2E_SKIP_BIG_FILE" -eq 0 ]; then
+    rc=0; curl -sS --max-time 300 -x "socks5h://127.0.0.1:$PORT_SOCKS5" \
+        -o "$RUN_DIR/big.dl" "http://127.0.0.1:$PORT_HTTP/big.bin" 2> /dev/null || rc=$?
+    assert_exit "下载 ${BIG_FILE_MB}MB 大文件" 0 "$rc"
+    h1=$(sha256sum "$BIG" | cut -d' ' -f1)
+    h2=$(sha256sum "$RUN_DIR/big.dl" 2> /dev/null | cut -d' ' -f1)
+    if [ -n "$h2" ] && [ "$h1" = "$h2" ]; then
+        ok "大文件 sha256 一致（$h1）"
+    else
+        bad "大文件 sha256 不一致（$h1 != $h2）"
+    fi
+    rm -f "$RUN_DIR/big.dl"
 fi
-rm -f "$RUN_DIR/big.dl"
 
 # ---------------- 步骤 5c：并发 ----------------
 
@@ -864,110 +1066,9 @@ else
 fi
 
 # ---------------- 步骤 7：reload 换密码 ----------------
-# worker 权威清单（Major 5，修复轮 3）：不再依赖信号前一次 pgrep 快照——
-# 快照后旧 worker 退出并被重新 fork 的新 worker 不在集合内，退出状态会被
-# 漏核。改为三重保障：
-#   ① error_log 的 "start worker process <pid>" 是 worker 诞生的权威记录，
-#      以 reload 边界行号划分旧/新两代（短命 worker 也不会漏）；
-#   ② 信号前后持续 pgrep 收集取并集，覆盖日志尚未落盘的尾巴；
-#   ③ 存活性以 /proc/exe 比对（pid_is_nginx），防 PID 复用假存活。
-# 最终逐一核对所有出现过且应退出的 worker 的 "exited with code 0"。
-
-RELOAD_BOUNDARY=$(wc -l < "$RUN_DIR/nginx-error.log")
-# 日志边界绑定 inode + 字节偏移（Major 4）：边界后若 inode 变化（轮转）
-# 或字节偏移缩小（截断）直接判 FAIL——权威清单失效。
-RELOAD_LOG_META=$(log_inode_size)
-RELOAD_BOUNDARY_INODE=${RELOAD_LOG_META%% *}
-RELOAD_BOUNDARY_BYTES=${RELOAD_LOG_META##* }
-OLD_WORKERS=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
-OLD_WORKERS=${OLD_WORKERS% }
-if [ -z "$OLD_WORKERS" ]; then
-    bad "reload 前未找到 worker（master=$NGINX_MASTER_PID 无子进程）"
-else
-    # 钉住旧 worker 的 starttime（Major 4）：后续 pid_is_nginx 复核防 PID 复用假存活。
-    for w in $OLD_WORKERS; do record_worker_st "$w" || true; done
-    log "reload 前记录 worker：$OLD_WORKERS（日志边界行 $RELOAD_BOUNDARY inode=$RELOAD_BOUNDARY_INODE bytes=$RELOAD_BOUNDARY_BYTES）"
-fi
-
-render_nginx_conf "$PASS2"
-nginx_ctl -s reload >> "$LOG_DIR/nginx-reload.log" 2>&1 || bad "nginx -s reload 发送失败"
-
-# 信号后持续收集并集 + 等旧代退出（exe + starttime 核对防 PID 复用假存活）。
-SEEN_WORKERS=" $OLD_WORKERS "
-old_gone=0
-for i in $(seq 1 50); do
-    for w in $(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null); do
-        case "$SEEN_WORKERS" in
-            *" $w "*) ;;
-            *) SEEN_WORKERS="$SEEN_WORKERS$w " ;;
-        esac
-        record_worker_st "$w" || true  # 新见到的 worker 也钉住 starttime
-    done
-    gone=1
-    for w in $OLD_WORKERS; do
-        if pid_is_nginx "$w"; then gone=0; break; fi
-    done
-    [ "$gone" -eq 1 ] && { old_gone=1; break; }
-    sleep 0.2
-done
-sleep 0.5  # 等日志落盘/并集收尾
-for w in $(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null); do
-    case "$SEEN_WORKERS" in
-        *" $w "*) ;;
-        *) SEEN_WORKERS="$SEEN_WORKERS$w " ;;
-    esac
-    record_worker_st "$w" || true
-done
-CUR_WORKERS=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
-
-if [ "$old_gone" -eq 1 ]; then
-    ok "reload：旧 worker（$OLD_WORKERS）全部退出"
-else
-    bad "reload：旧 worker（$OLD_WORKERS）10s 内未全部退出"
-fi
-# 按权威清单再补等有界时间，确保旧代全退出后再审计日志。
-for i in $(seq 1 25); do
-    alldead=1
-    for w in $OLD_WORKERS; do
-        if pid_is_nginx "$w"; then alldead=0; break; fi
-    done
-    [ "$alldead" -eq 1 ] && break
-    sleep 0.2
-done
-
-# 日志完整性（Major 4）：边界后未轮转/截断，否则权威清单失效。
-check_log_integrity "reload日志完整性" "$RELOAD_BOUNDARY_INODE" "$RELOAD_BOUNDARY_BYTES" || true
-
-# 退出码逐实例核验（Major 4，修复轮 4）：按"诞生日志行号+PID"保留实例，
-# 关联各自退出记录——sort -u 按 PID 去重会丢失 PID 复用实例（worker A
-# 退出后 PID 被新 worker B 复用，grep 只命中 A 的 code 0，B 的坏码被隐藏）。
-# 旧代 worker（pgrep 发现的）作为 --alive 断言"已不存活"（starttime 复核
-# 防 PID 复用假存活），并 --must-include 确保日志有对应诞生记录。
-reload_alive_args=""
-reload_include_args=""
-for w in $OLD_WORKERS; do
-    st=${WORKER_ST[$w]:-}
-    [ -n "$st" ] && reload_alive_args="$reload_alive_args --alive $w:$st"
-    reload_include_args="$reload_include_args --must-include $w"
-done
-log "reload 旧代 worker 审计（born-in 1:$RELOAD_BOUNDARY，逐实例退出码）"
-reload_audit=$(python3 "$SCRIPT_DIR/worker_audit.py" --log "$RUN_DIR/nginx-error.log"     --born-in "1:$RELOAD_BOUNDARY" --require-exit     $reload_alive_args $reload_include_args 2>&1) || true
-printf '%s\n' "$reload_audit" | sed 's/^/[e2e]   worker_audit: /'
-reload_audit_summary=$(printf '%s' "$reload_audit" | grep -oE 'summary PASS=[0-9]+ FAIL=[0-9]+')
-reload_fail=$(printf '%s' "$reload_audit_summary" | grep -oE 'FAIL=[0-9]+' | cut -d= -f2)
-if [ "${reload_fail:-1}" -eq 0 ]; then
-    ok "reload：旧代 worker 逐实例退出码核验通过（$reload_audit_summary）"
-else
-    bad "reload：旧代 worker 逐实例退出码核验失败（$reload_audit_summary）"
-fi
-
-if ss -tlnH "sport = :$PORT_MIERU" | grep -q . && pid_is_nginx "$NGINX_MASTER_PID"; then
-    ok "reload 后 master 存活且监听正常"
-else
-    bad "reload 后 nginx 异常"
-fi
-require_port_owned_by "nginx(mieru)-reload后" "$PORT_MIERU" "$NGINX_MASTER_PID" \
-    $(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null)
+# reload_nginx_checked 复用同一套日志边界分代、旧身份等待、逐实例 exit 0
+# 审计、/proc/exe 防 PID 复用与端口所有权核验；后续 V2a 三次 reload 同路。
+reload_nginx_checked "换密码 reload" "$PASS2" "$REPLAY_SHM_SIZE"
 
 render_client_conf "$RUN_DIR/client2.json" "$PASS2" "$PORT_MIERU"
 client_start_checked "$RUN_DIR/client2.json" "$LOG_DIR/client2.log" "新密码客户端"
@@ -1021,7 +1122,131 @@ else
     bad "旧密码：目标 HTTP 新增 $((http_lines_after - http_lines_before)) 条请求"
 fi
 
-# ---------------- 步骤 8：会话/连接无残留 ----------------
+# ---------------- V2a：多 worker 共享判重 + reload 语义 ----------------
+# 只在明确的 WORKERS=2 验收轮启用；WORKERS=1 默认全量路径的场景与计数
+# 不变。录制到 30 次重放、同 size/diff size 重放结束必须落在 PBKDF2 密钥
+# 时间窗（±4min）内；实测为秒级。若意外跨窗，3b 的 RECV_BYTES>0 会假红，
+# 不会让“全拒”假绿。
+#
+# dump 上限固定 1400（与 tpl mieru_mtu 相同），且必须实得 >=96B，避免首段
+# metadata 单元不完整造成全拒假绿。场景 3b 的 fresh-zone RECV_BYTES>0 同时
+# 是充分性对照：dump 不足/不可解密会让 3b 假红，因此整体不会假绿。HTTP
+# 目标从步骤 2 至此始终在线，fresh zone 下 openSessionRequest 可真实穿透并
+# 收到加密 openSessionResponse。
+if [ "$WORKERS" -eq 2 ]; then
+    wait_port_free "$PORT_SOCKS5" 5 || die "防重放录制前 socks5 端口仍被占用"
+    REPLAY_DUMP=$RUN_DIR/replay-first.bin
+    relay_start "$RUN_DIR/relay-replay-counts.json" "$REPLAY_DUMP" "$REPLAY_DUMP_BYTES"
+    render_client_conf "$RUN_DIR/client-replay.json" "$PASS2" "$PORT_RELAY"
+    client_start_checked "$RUN_DIR/client-replay.json" "$LOG_DIR/client-replay.log" \
+        "防重放录制客户端"
+    rc=0
+    curl -sS --max-time 15 -x "socks5h://127.0.0.1:$PORT_SOCKS5" \
+        "http://127.0.0.1:$PORT_HTTP/known.txt" > "$RUN_DIR/replay-record.out" \
+        2> /dev/null || rc=$?
+    assert_exit "多 worker：经 relay 录制真实正常会话" 0 "$rc"
+    if cmp -s "$RUN_DIR/replay-record.out" "$RUN_DIR/www/known.txt"; then
+        ok "多 worker：录制会话内容逐字节一致"
+    else
+        bad "多 worker：录制会话内容不一致"
+    fi
+    rm -f "$RUN_DIR/replay-record.out"
+    client_stop "$RUN_DIR/client-replay.json" "$LOG_DIR/client-replay.log"
+    wait_port_free "$PORT_SOCKS5" 5 || die "防重放录制客户端停止后 socks5 端口未释放"
+    sleep 0.5
+    relay_stop
+
+    replay_dump_size=$(stat -c %s "$REPLAY_DUMP" 2>/dev/null || echo 0)
+    replay_valid=0
+    if [ "$replay_dump_size" -ge 96 ]; then
+        replay_valid=1
+        ok "多 worker：dump 充分（$replay_dump_size 字节，要求 >=96，上限 $REPLAY_DUMP_BYTES）"
+    else
+        bad "多 worker：dump 仅 $replay_dump_size 字节（要求 >=96，判重结论无效）"
+    fi
+
+    if [ "$replay_valid" -eq 1 ]; then
+        rejected=0
+        unique_sources=0
+        probe_errors=0
+        source_ports=""
+        for i in $(seq 1 30); do
+            if run_replay_probe "多 worker replay $i/30" "$REPLAY_DUMP"; then
+                recv_bytes=$(printf '%s' "$REPLAY_PROBE_OUT" \
+                    | grep -oE 'RECV_BYTES=[0-9]+' | cut -d= -f2)
+                source_port=$(printf '%s' "$REPLAY_PROBE_OUT" \
+                    | grep -oE 'SOURCE_PORT=[0-9]+' | cut -d= -f2)
+                if [ "$recv_bytes" -eq 0 ]; then rejected=$((rejected + 1)); fi
+                case " $source_ports " in
+                    *" $source_port "*) log "多 worker replay：源端口重复 $source_port" ;;
+                    *) source_ports="$source_ports $source_port"
+                       unique_sources=$((unique_sources + 1)) ;;
+                esac
+            else
+                probe_errors=$((probe_errors + 1))
+            fi
+        done
+        if [ "$rejected" -eq 30 ] && [ "$unique_sources" -eq 30 ] \
+            && [ "$probe_errors" -eq 0 ]; then
+            ok "多 worker 共享判重：30/30 个异源端口新连接均 RECV_BYTES=0（per-worker 假实现全拒概率 <1e-9）"
+        else
+            bad "多 worker 共享判重：拒绝 $rejected/30、异源端口 $unique_sources/30、探测错误 $probe_errors"
+        fi
+
+        # 同轮真流量对照：排除 nginx/HTTP 已死导致 30/30 全拒的假绿。
+        client_start_checked "$RUN_DIR/client2.json" "$LOG_DIR/client2.log" \
+            "多 worker 存活对照客户端"
+        rc=0
+        curl -sS --max-time 15 -x "socks5h://127.0.0.1:$PORT_SOCKS5" \
+            "http://127.0.0.1:$PORT_HTTP/known.txt" > "$RUN_DIR/replay-live.out" \
+            2> /dev/null || rc=$?
+        assert_exit "多 worker：30 次重放后真实客户端仍成功" 0 "$rc"
+        cmp -s "$RUN_DIR/replay-live.out" "$RUN_DIR/www/known.txt" \
+            && ok "多 worker：存活对照内容一致" \
+            || bad "多 worker：存活对照内容不一致"
+        rm -f "$RUN_DIR/replay-live.out"
+        client_stop "$RUN_DIR/client2.json" "$LOG_DIR/client2.log"
+        wait_port_free "$PORT_SOCKS5" 5 || die "存活对照客户端停止后 socks5 端口未释放"
+
+        # 3a：同 size reload 必须继承 zone；旧代 2 workers 全部退出且 code 0。
+        reload_nginx_checked "防重放同 size reload(64m)" "$PASS2" "64m"
+        if run_replay_probe "同 size reload 后 replay" "$REPLAY_DUMP"; then
+            recv_same=$(printf '%s' "$REPLAY_PROBE_OUT" \
+                | grep -oE 'RECV_BYTES=[0-9]+' | cut -d= -f2)
+            [ "$recv_same" -eq 0 ] \
+                && ok "同 size reload：RECV_BYTES=0（zone 继承）" \
+                || bad "同 size reload：RECV_BYTES=$recv_same（期望 0）"
+        fi
+
+        # 3b：64m→32m 产生 fresh zone；同段应解密并回 openSessionResponse。
+        reload_nginx_checked "防重放异 size reload(64m→32m)" "$PASS2" "32m"
+        if run_replay_probe "异 size reload 后 replay" "$REPLAY_DUMP"; then
+            recv_fresh=$(printf '%s' "$REPLAY_PROBE_OUT" \
+                | grep -oE 'RECV_BYTES=[0-9]+' | cut -d= -f2)
+            [ "$recv_fresh" -gt 0 ] \
+                && ok "异 size reload：RECV_BYTES=$recv_fresh >0（fresh zone 真穿透）" \
+                || bad "异 size reload：RECV_BYTES=$recv_fresh（期望 >0；dump/密钥窗对照失败）"
+        fi
+        sleep 0.5
+
+        # 3c：恢复 64m 后不再复用旧 dump；后续只有残留检查与优雅退出。
+        # 3b 已把旧签名写入 32m zone，而本次 size 变化会再次重建空 64m zone。
+        reload_nginx_checked "防重放恢复 size reload(32m→64m)" "$PASS2" "64m"
+
+        # fresh-zone 穿透会真实建立到 HTTP 的上游连接；探测 socket 关闭与
+        # 旧 worker 排干后的 TCP 状态收敛是异步的。仅做有界等待，不放宽
+        # 后面的“必须为零”断言，避免把正常 teardown 竞态误报成泄漏。
+        for i in $(seq 1 50); do
+            replay_estab=$(ss -tnH state established \
+                "( dport = :$PORT_HTTP or sport = :$PORT_HTTP )" 2>/dev/null | wc -l)
+            [ "$replay_estab" -eq 0 ] && break
+            sleep 0.1
+        done
+        log "fresh-zone 穿透连接排干后 HTTP established=${replay_estab:-0}"
+    fi
+fi
+
+# ---------------- 步骤 9：会话/连接无残留 ----------------
 
 estab=$(ss -tnH state established "( dport = :$PORT_HTTP or sport = :$PORT_HTTP )" 2>/dev/null | wc -l)
 if [ "$estab" -eq 0 ]; then
@@ -1035,7 +1260,7 @@ else
     ok "全流程后 nginx error_log 无异常"
 fi
 
-# ---------------- 步骤 9：干净停止（Important 3 / Major 5） ----------------
+# ---------------- 步骤 10：干净停止（Important 3 / Major 5） ---------------
 # quit 是唯一验收通道：发送失败立即记 FAIL，不再回退 -s stop（stop 只用于
 # trap 兜底）。worker 权威清单（Major 5）= pgrep 并集 ∪ reload 边界后日志
 # 诞生的全部 worker（重生 worker 也在清单内），逐 PID 轮询退出（exe 核对
