@@ -28,7 +28,8 @@
 #   7. reload-boundary —— HUP 后、plural batch marker 前的 singular worker
 #                  birth 仍归旧代；只有 batch marker 后 birth 才归新代。
 #   8. reload-state-commit —— 闭环失败分支必须 return 1，且不能执行
-#                  WORKER_ST / generation state 提交（结构化负验证）。
+#                  WORKER_ST / generation state 提交；从未成功提交 reload
+#                  日志基线时，quit 必须安全跳过完整性检查并继续审计。
 #   9. worker-distribution-retry —— 实际调用共享重试函数，验证延迟日志最终
 #                  成功及 50 次耗尽后的失败返回码。
 #
@@ -730,7 +731,8 @@ fi
 # 竞态会把 selfcheck 变成环境相关且成本很高的 e2e。这里采用确定性的
 # 结构化负验证：确认失败分支先 bad（bad 必增 FAIL）再 return 1，且 ownership
 # 硬校验位于失败 return 之前并在成功 guard 外；各项 generation state 赋值
-# 全部位于成功分支 return 0 之前、失败 return 1 之后不再出现。
+# 全部位于成功分支 return 0 之前、失败 return 1 之后不再出现。另验证全局
+# bytes 基线初始化，以及从未成功提交 reload 基线时 quit 只记 skip、不记 FAIL。
 state_check=$(python3 - "$SCRIPT_DIR/run_e2e.sh" <<'PYEOF'
 import sys
 
@@ -772,7 +774,44 @@ if "bad() { FAIL=$((FAIL + 1));" not in text:
     raise SystemExit("bad() no longer increments FAIL")
 if body[failure_bad:failure_end].count("return 1") != 1:
     raise SystemExit("reload failure path has no unique return 1")
-print("closure-failure: bad=>FAIL+1, return=1, state-commit=success-only")
+
+# A failed first reload leaves all proven log-boundary fields empty. With
+# `set -u`, quit must still reach worker exit auditing without expanding an
+# unbound variable or converting the intentional skip into a FAIL.
+globals_text = text[:start]
+global_lines = [line.strip() for line in globals_text.splitlines()]
+if global_lines.count('RELOAD_BOUNDARY_BYTES=""') != 1:
+    raise SystemExit("global RELOAD_BOUNDARY_BYTES initialization is missing or duplicated")
+quit_start = text.index(
+    "# 日志完整性（Major 4）：只有成功 reload 提交过 inode/bytes 基线时才校验。"
+)
+quit_end = text.index("\n\n# 退出码逐实例核验", quit_start)
+quit_block = text[quit_start:quit_end]
+quit_guard = (
+    'if [ -n "$RELOAD_BOUNDARY_INODE" ] && '
+    '[ -n "$RELOAD_BOUNDARY_BYTES" ]; then'
+)
+quit_call = (
+    'check_log_integrity "quit日志完整性" '
+    '"$RELOAD_BOUNDARY_INODE" "$RELOAD_BOUNDARY_BYTES" || true'
+)
+skip_log = 'log "quit日志完整性：无成功 reload 基线，跳过"'
+if quit_block.count(quit_guard) != 1:
+    raise SystemExit("quit log-integrity nonempty guard is missing or duplicated")
+guard_pos = quit_block.index(quit_guard)
+call_pos = quit_block.index(quit_call)
+else_pos = quit_block.index("\nelse\n", call_pos)
+skip_pos = quit_block.index(skip_log, else_pos)
+fi_pos = quit_block.index("\nfi", skip_pos)
+if not (guard_pos < call_pos < else_pos < skip_pos < fi_pos):
+    raise SystemExit("quit log-integrity guard/call/skip order is invalid")
+skip_branch = quit_block[else_pos:fi_pos]
+skip_lines = [line.lstrip() for line in skip_branch.splitlines()]
+if "check_log_integrity" in skip_branch or any(
+        line.startswith(("bad ", "bad(")) for line in skip_lines):
+    raise SystemExit("quit missing-baseline skip branch can increment FAIL")
+print("closure-failure: bad=>FAIL+1, return=1, state-commit=success-only; "
+      "quit-baseline=guarded-skip-without-fail")
 PYEOF
 ) && rc=0 || rc=$?
 if [ "$rc" -eq 0 ]; then

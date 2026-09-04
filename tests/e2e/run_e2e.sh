@@ -144,6 +144,7 @@ NGINX_MASTER_PID=""
 NGINX_GENERATION_START=1
 RELOAD_BOUNDARY=""
 RELOAD_BOUNDARY_INODE=""
+RELOAD_BOUNDARY_BYTES=""
 REPLAY_PROBE_OUT=""
 
 # Shared bounded retry wrapper; selfcheck invokes the same implementation.
@@ -1670,8 +1671,13 @@ else
     bad "error_log 未见 SIGQUIT 记录"
 fi
 
-# 日志完整性（Major 4）：边界后未轮转/截断。
-check_log_integrity "quit日志完整性" "$RELOAD_BOUNDARY_INODE" "$RELOAD_BOUNDARY_BYTES" || true
+# 日志完整性（Major 4）：只有成功 reload 提交过 inode/bytes 基线时才校验。
+# 首次 reload 闭环失败时保留空的 proven state，quit 仍须继续 worker 审计。
+if [ -n "$RELOAD_BOUNDARY_INODE" ] && [ -n "$RELOAD_BOUNDARY_BYTES" ]; then
+    check_log_integrity "quit日志完整性" "$RELOAD_BOUNDARY_INODE" "$RELOAD_BOUNDARY_BYTES" || true
+else
+    log "quit日志完整性：无成功 reload 基线，跳过"
+fi
 
 # 退出码逐实例核验（Major 4，修复轮 4）：按"诞生日志行号+PID"保留实例，
 # 关联各自退出记录——sort -u 按 PID 去重丢失 PID 复用实例。审计新代
