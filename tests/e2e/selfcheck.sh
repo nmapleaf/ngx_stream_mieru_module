@@ -712,9 +712,9 @@ fi
 # ---------------- 12. reload state commit-on-success 负验证 ----------------
 # reload_nginx_checked 会真实触碰 nginx/master、日志和 worker，直接注入进程
 # 竞态会把 selfcheck 变成环境相关且成本很高的 e2e。这里采用确定性的
-# 结构化负验证：确认失败分支先 bad（bad 必增 FAIL）再 return 1，且各项
-# generation state 赋值全部位于成功分支 return 0 之前、失败 return 1 之后
-# 不再出现。真实 helper 的 3a/3b 调用点另有 probe gate 覆盖。
+# 结构化负验证：确认失败分支先 bad（bad 必增 FAIL）再 return 1，且 ownership
+# 硬校验位于失败 return 之前并在成功 guard 外；各项 generation state 赋值
+# 全部位于成功分支 return 0 之前、失败 return 1 之后不再出现。
 state_check=$(python3 - "$SCRIPT_DIR/run_e2e.sh" <<'PYEOF'
 import sys
 
@@ -728,6 +728,14 @@ if body.count(success_guard) != 1:
     raise SystemExit("reload success guard is missing or duplicated")
 then = body.index(success_guard)
 success_return = body.index("\n        return 0", then)
+require_call = body.index('require_port_owned_by "$name-nginx(mieru)"')
+new_workers_pos = body.index("new_workers=$(pgrep -P \"$NGINX_MASTER_PID\"")
+if not (new_workers_pos < then < success_return):
+    raise SystemExit("new_workers construction is not outside success guard")
+if "new_workers=${new_workers% }" not in body:
+    raise SystemExit("new_workers output normalization is missing")
+if not (require_call < then and require_call < success_return):
+    raise SystemExit("require_port_owned_by is not outside success guard")
 failure_bad = body.index('bad "$name：reload 后新代闭环失败', success_return)
 failure_return = body.index("\n    return 1", failure_bad)
 failure_end = failure_return + len("\n    return 1")

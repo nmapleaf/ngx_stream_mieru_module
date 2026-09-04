@@ -1083,6 +1083,14 @@ reload_nginx_checked() { # <name> <password> <replay-shm-size>
         esac
     done
 
+    # ownership 校验无论闭环成功与否都必须执行。只采用调用时 master 的当前
+    # 子进程作为 worker 白名单，不把可能已退出/被复用的 final_instances PID
+    # 留在失败路径白名单中；失败时自然退化为 master + 可观察子进程。
+    new_workers=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
+    new_workers=${new_workers% }
+    require_port_owned_by "$name-nginx(mieru)" "$PORT_MIERU" "$NGINX_MASTER_PID" \
+        $new_workers
+
     if [ "$stable_rounds" -ge 2 ] && [ "$current_count" -eq "$WORKERS" ] \
         && [ "$final_instances" = "$stable_instances" ] \
         && [ "$identity_failed" -eq 0 ] \
@@ -1093,10 +1101,6 @@ reload_nginx_checked() { # <name> <password> <replay-shm-size>
 
         # 只有完整闭环成功时才提交下一轮依赖的 generation state。失败路径
         # 必须保留上一份 proven state，避免后续 reload/quit 基于未证明代际。
-        new_workers=""
-        for pair in $final_instances; do new_workers="$new_workers ${pair%%:*}"; done
-        require_port_owned_by "$name-nginx(mieru)" "$PORT_MIERU" "$NGINX_MASTER_PID" \
-            $new_workers
         WORKER_ST=()
         for pair in $final_instances; do
             pid=${pair%%:*}
