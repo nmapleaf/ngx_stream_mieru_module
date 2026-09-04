@@ -1090,26 +1090,28 @@ reload_nginx_checked() { # <name> <password> <replay-shm-size>
         && ss -tlnH "sport = :$PORT_MIERU" | grep -q . \
         && pid_is_nginx "$NGINX_MASTER_PID"; then
         ok "$name：当前恰有 $current_count 个 post-HUP、身份锁定的新代实例"
-    else
-        bad "$name：reload 后新代闭环失败（stable=$stable_rounds current=$current_count expected=$WORKERS）"
-    fi
-    new_workers=""
-    for pair in $final_instances; do new_workers="$new_workers ${pair%%:*}"; done
-    require_port_owned_by "$name-nginx(mieru)" "$PORT_MIERU" "$NGINX_MASTER_PID" \
-        $new_workers
 
-    # 下一次 reload/quit 仅保留已闭环证明的当前代 identity。
-    WORKER_ST=()
-    for pair in $final_instances; do
-        pid=${pair%%:*}
-        st=${pair#*:}
-        WORKER_ST[$pid]=$st
-    done
-    RELOAD_BOUNDARY=$batch_line
-    RELOAD_BOUNDARY_INODE=$inode
-    RELOAD_BOUNDARY_BYTES=$bytes
-    NGINX_GENERATION_START=$((batch_line + 1))
-    [ "$FAIL" -eq "$fail_before" ]
+        # 只有完整闭环成功时才提交下一轮依赖的 generation state。失败路径
+        # 必须保留上一份 proven state，避免后续 reload/quit 基于未证明代际。
+        new_workers=""
+        for pair in $final_instances; do new_workers="$new_workers ${pair%%:*}"; done
+        require_port_owned_by "$name-nginx(mieru)" "$PORT_MIERU" "$NGINX_MASTER_PID" \
+            $new_workers
+        WORKER_ST=()
+        for pair in $final_instances; do
+            pid=${pair%%:*}
+            st=${pair#*:}
+            WORKER_ST[$pid]=$st
+        done
+        RELOAD_BOUNDARY=$batch_line
+        RELOAD_BOUNDARY_INODE=$inode
+        RELOAD_BOUNDARY_BYTES=$bytes
+        NGINX_GENERATION_START=$((batch_line + 1))
+        return 0
+    fi
+
+    bad "$name：reload 后新代闭环失败（stable=$stable_rounds current=$current_count expected=$WORKERS）"
+    return 1
 }
 
 # ---- 端口预检：不做全局清场，只报占用者并退出（Important 4） ----

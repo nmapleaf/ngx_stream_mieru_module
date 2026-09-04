@@ -27,6 +27,8 @@
 #   6. partial-send —— 部分发送后失败，forwarded 计入部分发送、recv 全计。
 #   7. reload-boundary —— HUP 后、plural batch marker 前的 singular worker
 #                  birth 仍归旧代；只有 batch marker 后 birth 才归新代。
+#   8. reload-state-commit —— 闭环失败分支必须 return 1，且不能执行
+#                  WORKER_ST / generation state 提交（结构化负验证）。
 #
 # run_e2e.sh 每轮开头自动调用本脚本（E2E_SKIP_SELFCHECK=1 可跳过），
 # 也可独立执行：tests/e2e/selfcheck.sh
@@ -705,6 +707,54 @@ if [ "$rc" -eq 1 ]; then
     ok "reload boundary：plural batch marker 缺失时拒绝完成（rc=1）"
 else
     bad "reload boundary：marker 缺失期望 rc=1，实得 rc=$rc"
+fi
+
+# ---------------- 12. reload state commit-on-success 负验证 ----------------
+# reload_nginx_checked 会真实触碰 nginx/master、日志和 worker，直接注入进程
+# 竞态会把 selfcheck 变成环境相关且成本很高的 e2e。这里采用确定性的
+# 结构化负验证：确认失败分支先 bad（bad 必增 FAIL）再 return 1，且各项
+# generation state 赋值全部位于成功分支 return 0 之前、失败 return 1 之后
+# 不再出现。真实 helper 的 3a/3b 调用点另有 probe gate 覆盖。
+state_check=$(python3 - "$SCRIPT_DIR/run_e2e.sh" <<'PYEOF'
+import sys
+
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+start = text.index("reload_nginx_checked() {")
+end = text.index("\n}\n\n# ---- 端口预检", start) + 2
+body = text[start:end]
+success_guard = '&& pid_is_nginx "$NGINX_MASTER_PID"; then'
+if body.count(success_guard) != 1:
+    raise SystemExit("reload success guard is missing or duplicated")
+then = body.index(success_guard)
+success_return = body.index("\n        return 0", then)
+failure_bad = body.index('bad "$name：reload 后新代闭环失败', success_return)
+failure_return = body.index("\n    return 1", failure_bad)
+failure_end = failure_return + len("\n    return 1")
+state_tokens = (
+    "WORKER_ST=()",
+    "RELOAD_BOUNDARY=$batch_line",
+    "RELOAD_BOUNDARY_INODE=$inode",
+    "RELOAD_BOUNDARY_BYTES=$bytes",
+    "NGINX_GENERATION_START=$((batch_line + 1))",
+)
+for token in state_tokens:
+    pos = body.index(token)
+    if not (then < pos < success_return):
+        raise SystemExit(f"state token outside success branch: {token}")
+    if body.find(token, failure_end) >= 0:
+        raise SystemExit(f"state token after failure return: {token}")
+if "bad() { FAIL=$((FAIL + 1));" not in text:
+    raise SystemExit("bad() no longer increments FAIL")
+if body[failure_bad:failure_end].count("return 1") != 1:
+    raise SystemExit("reload failure path has no unique return 1")
+print("closure-failure: bad=>FAIL+1, return=1, state-commit=success-only")
+PYEOF
+) && rc=0 || rc=$?
+if [ "$rc" -eq 0 ]; then
+    ok "reload state 负验证：$state_check"
+else
+    bad "reload state 负验证失败（$state_check）"
 fi
 
 # ---------------- 汇总 ----------------
