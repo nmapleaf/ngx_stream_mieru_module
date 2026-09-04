@@ -29,6 +29,8 @@
 #                  birth 仍归旧代；只有 batch marker 后 birth 才归新代。
 #   8. reload-state-commit —— 闭环失败分支必须 return 1，且不能执行
 #                  WORKER_ST / generation state 提交（结构化负验证）。
+#   9. worker-distribution-retry —— 实际调用共享重试函数，验证延迟日志最终
+#                  成功及 50 次耗尽后的失败返回码。
 #
 # run_e2e.sh 每轮开头自动调用本脚本（E2E_SKIP_SELFCHECK=1 可跳过），
 # 也可独立执行：tests/e2e/selfcheck.sh
@@ -49,6 +51,7 @@ bad() { FAIL=$((FAIL + 1)); printf '[selfcheck] FAIL %s\n' "$1"; }
 die() { printf '[selfcheck] FATAL %s\n' "$1" >&2; exit 2; }
 
 command -v python3 > /dev/null || die "缺少命令：python3"
+command -v timeout > /dev/null || die "缺少命令：timeout"
 
 # 进程存在且非僵尸（僵尸 kill -0 仍成功，会误判为存活）。
 pid_alive() { # <pid>
@@ -330,6 +333,19 @@ if [ "$(stat -c %s "$SC_DIR/clean-dump.bin" 2>/dev/null)" = "5" ] \
 else
     bad "clean dump：期望 hello/5B，实得 size=$(stat -c %s "$SC_DIR/clean-dump.bin" 2>/dev/null || echo missing)"
 fi
+clean_source_port=$(python3 - "$CC" <<'PYEOF'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="ascii"))
+conn = data.get("connections", {}).get(str(data.get("dump_conn_id")), {})
+port = data.get("dump_upstream_source_port")
+if isinstance(port, int) and conn.get("upstream_source_port") == port and 1 <= port <= 65535:
+    print(port)
+PYEOF
+) || clean_source_port=""
+case "$clean_source_port" in
+    ''|*[!0-9]*) bad "clean relay metadata：缺少 data-bearing upstream source port" ;;
+    *) ok "clean relay metadata：记录 data-bearing upstream source port=$clean_source_port" ;;
+esac
 
 # ---------------- 5. pidfd_sig：身份核对后原子发信号 ----------------
 
@@ -763,6 +779,164 @@ if [ "$rc" -eq 0 ]; then
     ok "reload state 负验证：$state_check"
 else
     bad "reload state 负验证失败（$state_check）"
+fi
+
+# ---------------- 13. worker 分布证据：access log/source-port join ----------------
+# 先检查运行时接线：多 worker 才启用 reuseport，日志路径按 RUN_DIR 隔离，
+# 且共享重试函数拥有固定次数的异步 access-log flush 重试，并在耗尽后
+# 保留 validator 的非零返回码。
+worker_wiring=$(python3 - "$SCRIPT_DIR/nginx.conf.tpl" "$SCRIPT_DIR/run_e2e.sh" \
+    "$SCRIPT_DIR/tcp_relay.py" "$SCRIPT_DIR/worker_distribution_retry.sh" <<'PYEOF'
+import sys
+
+template, runner, relay, retry = [open(path, encoding="utf-8").read()
+                                   for path in sys.argv[1:]]
+checks = {
+    "log_format": "log_format mieru_pid '$pid $remote_port';" in template,
+    "access_log": "access_log @RUN_DIR@/mieru-access.log mieru_pid;" in template,
+    "reuseport_placeholder": "@REUSEPORT_OPT@" in template,
+    "conditional_reuseport": 'if [ "$workers" -gt 1 ]' in runner and
+                              'reuseport_opt=" reuseport"' in runner,
+    "retry_shared": 'source "$SCRIPT_DIR/worker_distribution_retry.sh"' in runner and
+                     "check_replay_worker_distribution" in runner,
+    "bounded_flush_retry": 'for i in $(seq 1 50)' in retry and
+                           'sleep 0.1' in retry,
+    "retry_status_capture": "else\n            rc=$?" in retry,
+    "relay_source_port": 'upstream_source_port' in relay and
+                          'dump_upstream_source_port' in relay and
+                          'MAX_DUMP_BYTES = 1400' in relay,
+}
+missing = [name for name, present in checks.items() if not present]
+if missing:
+    raise SystemExit("missing " + ",".join(missing))
+print("wiring: access-log pid/port + conditional reuseport + shared bounded retry + relay port")
+PYEOF
+) && rc=0 || rc=$?
+if [ "$rc" -eq 0 ]; then
+    ok "worker 分布接线：$worker_wiring"
+else
+    bad "worker 分布接线检查失败（$worker_wiring）"
+fi
+
+# 夹具覆盖实际校验器的正面路径，以及 malformed log、重复源端口和缺失
+# worker 的 fail-closed 路径；不以 source-port 唯一性单独推断 worker 分布。
+python3 - "$SC_DIR/worker-access.log" "$SC_DIR/worker-relay.json" \
+    "$SC_DIR/worker-probes.tsv" <<'PYEOF'
+import json
+import sys
+
+access_path, relay_path, probes_path = sys.argv[1:]
+access = ["9999 6500", "1001 5000"]
+probes = []
+for i in range(1, 31):
+    port = 6000 + i
+    worker = 1001 if i % 2 else 1002
+    access.append(f"{worker} {port}")
+    probes.append(f"{i}\t0\t{port}")
+with open(access_path, "w", encoding="ascii") as stream:
+    stream.write("\n".join(access) + "\n")
+with open(probes_path, "w", encoding="ascii") as stream:
+    stream.write("\n".join(probes) + "\n")
+with open(relay_path, "w", encoding="ascii") as stream:
+    json.dump({
+        "dump_conn_id": 1,
+        "dump_upstream_source_port": 5000,
+        "connections": {"1": {"upstream_source_port": 5000}},
+    }, stream)
+    stream.write("\n")
+PYEOF
+worker_dist_out=$(python3 "$SCRIPT_DIR/worker_distribution.py" \
+    --access-log "$SC_DIR/worker-access.log" \
+    --relay-counts "$SC_DIR/worker-relay.json" \
+    --probes "$SC_DIR/worker-probes.tsv" --workers "1001 1002" \
+    --expected-probes 30 --min-cross-worker 5) && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$worker_dist_out" | grep -q \
+    'worker-distribution PASS.*cross_worker=15.*unique_source_ports=30'; then
+    ok "worker 分布正面夹具：30 个唯一源端口映射到两个 worker（跨 recording worker=15）"
+else
+    bad "worker 分布正面夹具：期望 PASS/cross_worker=15，实得 rc=$rc out=$worker_dist_out"
+fi
+
+# 行为验证实际调用 run_e2e.sh 使用的同一个重试函数：先保持日志为空，
+# 延迟写入完整记录，要求函数在有限重试内成功；随后保持空日志，要求
+# 50 次耗尽后保留 validator 的 rc=1，而不是被 if compound status 吞掉。
+: > "$SC_DIR/worker-access-delayed.log"
+(
+    sleep 0.3
+    cp "$SC_DIR/worker-access.log" "$SC_DIR/worker-access-delayed.log"
+) &
+retry_writer=$!
+retry_out=$(timeout 8 "$SCRIPT_DIR/worker_distribution_retry.sh" \
+    "$SC_DIR/worker-access-delayed.log" "$SC_DIR/worker-relay.json" \
+    "$SC_DIR/worker-probes.tsv" "1001 1002") && rc=0 || rc=$?
+wait "$retry_writer" 2>/dev/null || true
+if [ "$rc" -eq 0 ] && printf '%s' "$retry_out" | grep -q 'worker-distribution PASS'; then
+    ok "worker 分布重试行为：延迟 access log 在有界窗口内成功"
+else
+    bad "worker 分布重试行为：延迟日志期望 rc=0，实得 rc=$rc out=$retry_out"
+fi
+
+: > "$SC_DIR/worker-access-never.log"
+retry_out=$(timeout 8 "$SCRIPT_DIR/worker_distribution_retry.sh" \
+    "$SC_DIR/worker-access-never.log" "$SC_DIR/worker-relay.json" \
+    "$SC_DIR/worker-probes.tsv" "1001 1002") && rc=0 || rc=$?
+if [ "$rc" -eq 1 ] && printf '%s' "$retry_out" | grep -q 'no records for relevant source ports'; then
+    ok "worker 分布重试行为：耗尽 50 次后 fail-closed（rc=1）"
+else
+    bad "worker 分布重试行为：耗尽路径期望 rc=1，实得 rc=$rc out=$retry_out"
+fi
+
+cp "$SC_DIR/worker-probes.tsv" "$SC_DIR/worker-probes-duplicate.tsv"
+sed -i 's/^30\t0\t6030$/30\t0\t6029/' "$SC_DIR/worker-probes-duplicate.tsv"
+rc=0
+worker_dist_out=$(python3 "$SCRIPT_DIR/worker_distribution.py" \
+    --access-log "$SC_DIR/worker-access.log" \
+    --relay-counts "$SC_DIR/worker-relay.json" \
+    --probes "$SC_DIR/worker-probes-duplicate.tsv" --workers "1001 1002" \
+    --expected-probes 30 --min-cross-worker 5) || rc=$?
+if [ "$rc" -eq 1 ] && printf '%s' "$worker_dist_out" | grep -q 'source port .*duplicated'; then
+    ok "worker 分布负面夹具：重复源端口 fail-closed（rc=1）"
+else
+    bad "worker 分布负面夹具：重复端口期望 rc=1，实得 rc=$rc out=$worker_dist_out"
+fi
+
+printf 'malformed access record\n' > "$SC_DIR/worker-access-malformed.log"
+rc=0
+worker_dist_out=$(python3 "$SCRIPT_DIR/worker_distribution.py" \
+    --access-log "$SC_DIR/worker-access-malformed.log" \
+    --relay-counts "$SC_DIR/worker-relay.json" \
+    --probes "$SC_DIR/worker-probes.tsv" --workers "1001 1002" \
+    --expected-probes 30 --min-cross-worker 5) || rc=$?
+if [ "$rc" -eq 1 ] && printf '%s' "$worker_dist_out" | grep -q 'not'; then
+    ok "worker 分布负面夹具：malformed access log fail-closed（rc=1）"
+else
+    bad "worker 分布负面夹具：坏日志期望 rc=1，实得 rc=$rc out=$worker_dist_out"
+fi
+
+cp "$SC_DIR/worker-access.log" "$SC_DIR/worker-access-stale.log"
+printf '9999 6001\n' >> "$SC_DIR/worker-access-stale.log"
+rc=0
+worker_dist_out=$(python3 "$SCRIPT_DIR/worker_distribution.py" \
+    --access-log "$SC_DIR/worker-access-stale.log" \
+    --relay-counts "$SC_DIR/worker-relay.json" \
+    --probes "$SC_DIR/worker-probes.tsv" --workers "1001 1002" \
+    --expected-probes 30 --min-cross-worker 5) || rc=$?
+if [ "$rc" -eq 1 ] && printf '%s' "$worker_dist_out" | grep -q 'non-live worker'; then
+    ok "worker 分布负面夹具：stale/non-live access worker fail-closed（rc=1）"
+else
+    bad "worker 分布负面夹具：stale worker 期望 rc=1，实得 rc=$rc out=$worker_dist_out"
+fi
+
+rc=0
+worker_dist_out=$(python3 "$SCRIPT_DIR/worker_distribution.py" \
+    --access-log "$SC_DIR/worker-access.log" \
+    --relay-counts "$SC_DIR/worker-relay.json" \
+    --probes "$SC_DIR/worker-probes.tsv" --workers "1001 1002 1003" \
+    --expected-probes 30 --min-cross-worker 5) || rc=$?
+if [ "$rc" -eq 1 ] && printf '%s' "$worker_dist_out" | grep -q 'no replay probe'; then
+    ok "worker 分布负面夹具：未命中 live worker fail-closed（rc=1）"
+else
+    bad "worker 分布负面夹具：缺失 worker 期望 rc=1，实得 rc=$rc out=$worker_dist_out"
 fi
 
 # ---------------- 汇总 ----------------

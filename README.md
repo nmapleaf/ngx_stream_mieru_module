@@ -122,13 +122,14 @@ stream {
 - **UDP 仍不支持**：StreamUnderlay 隐式 nonce 的 TCP 路径已实现；
   UDP/无状态 nonce 模式仍属 v2b。`SOCK_DGRAM` 连接继续返回 `NGX_DECLINED`。
 - **防重放共享内存与容量**：`mieru_replay_shm_size` 配置 stream 级共享内存
-  zone 的总大小，固定 zone 名为 `mieru_replay`。新旧两半区同时处于记忆窗口，
-  每半区最大装载率为 75%，因此条目数可按
-  `size × 0.75 / 16B` 保守估算。默认 `64m` 约为 310 万条，约等于 Go 端
-  4M 容量的 78%；需要至少 4M 条目的严格对齐时使用 `96m`。实际可用 replay
-  block 会因 nginx slab 元数据前缀和表头而略小于指令值，所以上式只是保守
-  近似。若没有任何 `mieru on` server，则完全不注册该 zone，不分配 replay
-  共享内存。
+  zone 的总大小，固定 zone 名为 `mieru_replay`。两半区分别承载 current 和
+  previous generation；容量对照 Go 的单一 current generation，按每半区 75%
+  装载率保守估算为 `size × 0.375 / 16B`（扣除固定 4136B 头部后实际略低）。
+  默认 `64m` 约可容纳 157 万条 current-generation 条目，约为 Go 4M 的 39%。
+  需要保守接近 Go 单代 4M 容量时使用约 `192m` 档位（名义约 472 万条）。该
+  换算是容量近似，64 个 shard 的独立轮换和热点偏斜可能使单个 shard 更早轮换；
+  nginx slab 元数据前缀也会进一步减少可用空间。若没有任何 `mieru on` server，
+  则完全不注册该 zone，不分配 replay 共享内存。
 - **reload 语义**：zone 名与 size 均不变时继承原防重放表；修改 size 会重建
   zone 并清空历史。后者从防重放记忆看等价于重启，旧窗口内已见条目不再保留，
   不应把容量调整当作无状态热变更。
@@ -147,8 +148,6 @@ stream {
 ### 延后项与 e2e 复查结论
 
 - **V2b.2**：评估把防重放条目中的 `tag_hash` 从 32-bit 升为 64-bit。
-- **容量统计口径**：补充 64 个 shard 独立装载/轮换与 Go 全局容量之间的统计
-  等价说明，包括分布偏斜时的有效容量口径。
 - **任务 13 e2e 遗留项复查**：UDP/BIND、low-entropy 与人为慢上游仍是既有
   未覆盖维度，失败响应差异仍遵循当前黑洞裁定；它们不影响任务 4 的 TCP
   dump、绝对期限 `replay_probe` 和三次 reload 场景。dump 长度门槛与异 size

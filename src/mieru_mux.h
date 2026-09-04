@@ -65,10 +65,11 @@ int mieru_mux_set_handler(mieru_mux_t *m,
 
 /* Test/vector two-clock override. unix_sec is TIME_UTC wall time and is used
  * only for protocol timestamps/key windows. now_ms is monotonic time for
- * session deadlines and replay; it must be nondecreasing and share the replay
- * cache's initial_now domain after division by 1000. Never derive now_ms from
- * unix_sec. Production callers normally leave this unset: the mux samples
- * timespec_get(TIME_UTC) and clock_gettime(CLOCK_MONOTONIC) separately. */
+ * session deadlines and replay; replay checks receive the derived
+ * now_sec = now_ms / 1000 value and both values must be nondecreasing in their
+ * respective domains. Never derive now_ms from unix_sec. Production callers
+ * normally leave this unset: the mux samples timespec_get(TIME_UTC) and
+ * clock_gettime(CLOCK_MONOTONIC) separately. */
 int mieru_mux_set_time(mieru_mux_t *m, uint64_t unix_sec,
                        uint64_t now_ms);
 

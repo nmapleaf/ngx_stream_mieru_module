@@ -144,8 +144,10 @@ NGINX_MASTER_PID=""
 NGINX_GENERATION_START=1
 RELOAD_BOUNDARY=""
 RELOAD_BOUNDARY_INODE=""
-RELOAD_BOUNDARY_BYTES=""
 REPLAY_PROBE_OUT=""
+
+# Shared bounded retry wrapper; selfcheck invokes the same implementation.
+source "$SCRIPT_DIR/worker_distribution_retry.sh"
 
 log() { printf '[e2e %s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 
@@ -215,6 +217,13 @@ wait_port_free() { # <port> <timeout_sec>
 
 render_nginx_conf() { # <password> [workers] [replay-shm-size]
     local password=$1 workers=${2:-$WORKERS} replay_size=${3:-$REPLAY_SHM_SIZE}
+    local reuseport_opt=""
+    if [ "$workers" -gt 1 ]; then
+        # Kernel-level reuseport hashing makes worker ownership observable in
+        # the multi-worker replay evidence; the one-worker listener keeps the
+        # ordinary listen option.
+        reuseport_opt=" reuseport"
+    fi
     sed -e "s|@MODULE_SO@|$MODULE_SO|g" \
         -e "s|@RUN_DIR@|$RUN_DIR|g" \
         -e "s|@PORT_MIERU@|$PORT_MIERU|g" \
@@ -222,6 +231,7 @@ render_nginx_conf() { # <password> [workers] [replay-shm-size]
         -e "s|@MIERU_PASSWORD@|$password|g" \
         -e "s|@WORKERS@|$workers|g" \
         -e "s|@REPLAY_SHM_SIZE@|$replay_size|g" \
+        -e "s|@REUSEPORT_OPT@|$reuseport_opt|g" \
         "$SCRIPT_DIR/nginx.conf.tpl" > "$RUN_DIR/nginx.conf"
 }
 
@@ -752,11 +762,21 @@ run_replay_probe() { # <name> <dump-file>
         bad "$name：replay_probe 输出格式无效（$REPLAY_PROBE_OUT）"
         return 1
     fi
+    case "$recv" in
+        *[!0-9]*) bad "$name：RECV_BYTES 非十进制（$REPLAY_PROBE_OUT）"; return 1 ;;
+    esac
+    case "$source" in
+        *[!0-9]*) bad "$name：SOURCE_PORT 非十进制（$REPLAY_PROBE_OUT）"; return 1 ;;
+    esac
+    if [ "$source" -lt 1 ] || [ "$source" -gt 65535 ]; then
+        bad "$name：SOURCE_PORT 超出 TCP 端口范围（$REPLAY_PROBE_OUT）"
+        return 1
+    fi
     log "$name：$REPLAY_PROBE_OUT"
     return 0
 }
 
-# reload 返回前的严格闭环（R5）：
+# Reload 返回前的严格闭环（R5）：
 #   1. 发送 HUP 后有界等待 master 权威的 "SIGHUP received" + plural
 #      "start worker processes"，以 batch marker 划分新旧代；
 #   2. 信号前后每次 pgrep 观察到的 worker 都立即锁定 pid/starttime/exe；
@@ -1426,13 +1446,16 @@ if [ "$WORKERS" -eq 2 ]; then
     sleep 0.5
     relay_stop
 
+    REPLAY_ACCESS_LOG=$RUN_DIR/mieru-access.log
+    REPLAY_PROBES=$RUN_DIR/replay-probes.tsv
+    : > "$REPLAY_PROBES"
     replay_dump_size=$(stat -c %s "$REPLAY_DUMP" 2>/dev/null || echo 0)
     replay_valid=0
-    if [ "$replay_dump_size" -ge 96 ]; then
+    if [ "$replay_dump_size" -ge 96 ] && [ "$replay_dump_size" -le "$REPLAY_DUMP_BYTES" ]; then
         replay_valid=1
-        ok "多 worker：dump 充分（$replay_dump_size 字节，要求 >=96，上限 $REPLAY_DUMP_BYTES）"
+        ok "多 worker：dump 充分且有界（$replay_dump_size 字节，要求 96..$REPLAY_DUMP_BYTES）"
     else
-        bad "多 worker：dump 仅 $replay_dump_size 字节（要求 >=96，判重结论无效）"
+        bad "多 worker：dump 为 $replay_dump_size 字节（要求 96..$REPLAY_DUMP_BYTES，判重结论无效）"
     fi
 
     if [ "$replay_valid" -eq 1 ]; then
@@ -1446,6 +1469,8 @@ if [ "$WORKERS" -eq 2 ]; then
                     | grep -oE 'RECV_BYTES=[0-9]+' | cut -d= -f2)
                 source_port=$(printf '%s' "$REPLAY_PROBE_OUT" \
                     | grep -oE 'SOURCE_PORT=[0-9]+' | cut -d= -f2)
+                printf '%s\t%s\t%s\n' "$i" "$recv_bytes" "$source_port" \
+                    >> "$REPLAY_PROBES"
                 if [ "$recv_bytes" -eq 0 ]; then rejected=$((rejected + 1)); fi
                 case " $source_ports " in
                     *" $source_port "*) log "多 worker replay：源端口重复 $source_port" ;;
@@ -1453,14 +1478,31 @@ if [ "$WORKERS" -eq 2 ]; then
                        unique_sources=$((unique_sources + 1)) ;;
                 esac
             else
+                printf '%s\tERROR\t-\n' "$i" >> "$REPLAY_PROBES"
                 probe_errors=$((probe_errors + 1))
             fi
         done
         if [ "$rejected" -eq 30 ] && [ "$unique_sources" -eq 30 ] \
             && [ "$probe_errors" -eq 0 ]; then
-            ok "多 worker 共享判重：30/30 个异源端口新连接均 RECV_BYTES=0（per-worker 假实现全拒概率 <1e-9）"
+            ok "多 worker 共享判重：30/30 个唯一源端口新连接均 RECV_BYTES=0"
         else
-            bad "多 worker 共享判重：拒绝 $rejected/30、异源端口 $unique_sources/30、探测错误 $probe_errors"
+            bad "多 worker 共享判重：拒绝 $rejected/30、唯一源端口 $unique_sources/30、探测错误 $probe_errors"
+        fi
+
+        # $remote_port 是 relay 到 nginx 的 upstream 本地端口；结合 $pid
+        # access log 将 recording connection 与每个 replay probe 绑定到
+        # 实际 accept worker。校验器还要求每个 live worker 至少命中一次，
+        # 并要求至少五次跨 recording worker，避免只凭端口唯一性推断分布。
+        live_workers=$(pgrep -P "$NGINX_MASTER_PID" 2>/dev/null | tr '\n' ' ')
+        live_workers=${live_workers% }
+        distribution_out=""
+        if distribution_out=$(check_replay_worker_distribution \
+            "$REPLAY_ACCESS_LOG" "$RELAY_COUNTS" "$REPLAY_PROBES" \
+            "$live_workers"); then
+            log "$distribution_out"
+            ok "多 worker：access_log 严格证明 source-port→worker 分布（每 worker 命中，跨 recording worker >=5）"
+        else
+            bad "多 worker：access_log/source-port worker 分布校验失败（$distribution_out）"
         fi
 
         # 同轮真流量对照：排除 nginx/HTTP 已死导致 30/30 全拒的假绿。

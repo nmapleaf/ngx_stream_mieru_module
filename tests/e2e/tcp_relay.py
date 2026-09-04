@@ -38,11 +38,15 @@ Hardening (fix round 4):
     sockets so the running peer thread exits promptly.
 
 Replay capture (V2a task 4):
-  * --dump-first-bytes FILE [N] atomically records up to N bytes (default
-    1400, matching the e2e mieru_mtu) that were actually forwarded on the
+  * --dump-first-bytes FILE [N] atomically records up to N bytes (N is capped
+    at 1400, matching the e2e mieru_mtu) that were actually forwarded on the
     client-to-server direction of the first data-bearing connection. It
     never concatenates bytes from different TCP streams and never changes
     forwarding or EOF behavior.
+  * The final counts JSON records each successfully connected upstream's local
+    source port as `connections[conn_id].upstream_source_port`; the selected
+    data-bearing dump connection is identified by `dump_conn_id` and
+    `dump_upstream_source_port`. This is the port nginx logs as `$remote_port`.
 
 The counts file is written atomically at startup (zero counts, so readers
 can distinguish "relay not up" from "zero bytes") and again after drain.
@@ -65,12 +69,14 @@ import time
 # <dir>_recv —— 从本端收到的字节（收到 ≠ 到达；黑洞断言用 s2c_recv）
 counts = {"c2s": 0, "s2c": 0, "c2s_recv": 0, "s2c_recv": 0, "conns": 0}
 events = []
+connection_info = {}
 handler_threads = []
 pipe_threads = []
 lock = threading.Lock()
 counts_file = None
 dump_file = None
 dump_limit = 1400
+MAX_DUMP_BYTES = 1400
 dump_conn_id = None
 dump_data = bytearray()
 srv = None
@@ -86,6 +92,15 @@ def write_counts(stop_state):
     with lock:
         data = dict(counts)
         data["events"] = list(events)
+        data["connections"] = {
+            str(conn_id): dict(info)
+            for conn_id, info in connection_info.items()
+        }
+        data["dump_conn_id"] = dump_conn_id
+        dump_info = connection_info.get(dump_conn_id, {})
+        data["dump_upstream_source_port"] = dump_info.get(
+            "upstream_source_port"
+        )
     data["stop"] = stop_state
     tmp = counts_file + ".tmp"
     with open(tmp, "w") as f:
@@ -173,8 +188,18 @@ def handle(client_sock, target, conn_id):
         client_sock.close()
         return
     client_sock.settimeout(None)  # accepted socket 默认阻塞，显式声明
+    try:
+        upstream_source_port = upstream.getsockname()[1]
+    except (OSError, IndexError, TypeError):
+        record(conn_id, "c2s", "setup-error")
+        upstream.close()
+        client_sock.close()
+        return
     with lock:
         counts["conns"] += 1
+        connection_info[conn_id] = {
+            "upstream_source_port": upstream_source_port,
+        }
     t1 = threading.Thread(target=pipe, args=(client_sock, upstream, "c2s", conn_id),
                           daemon=True, name=f"pipe-{conn_id}-c2s")
     t2 = threading.Thread(target=pipe, args=(upstream, client_sock, "s2c", conn_id),
@@ -215,7 +240,7 @@ def main():
     ap.add_argument("--target", required=True, help="host:port")
     ap.add_argument("--counts-file", required=True)
     ap.add_argument("--dump-first-bytes", nargs="+", metavar="ARG",
-                    help="FILE [N]：落盘首条有数据连接实际转发的前 N 个 c2s 字节（默认 1400）")
+                    help="FILE [N]：落盘首条有数据连接实际转发的前 N 个 c2s 字节（N<=1400）")
     ap.add_argument("--drain-timeout", type=float, default=7.0,
                     help="停止时等待 handler/pipe 线程排空的最长秒数")
     args = ap.parse_args()
@@ -229,8 +254,10 @@ def main():
                 dump_limit = int(args.dump_first_bytes[1])
             except ValueError:
                 ap.error("--dump-first-bytes 的 N 必须为正整数")
-        if dump_limit <= 0:
-            ap.error("--dump-first-bytes 的 N 必须为正整数")
+            if dump_limit <= 0 or dump_limit > MAX_DUMP_BYTES:
+                ap.error(
+                    f"--dump-first-bytes 的 N 必须在 1..{MAX_DUMP_BYTES} 范围内"
+                )
         try:
             with lock:
                 write_dump_locked()

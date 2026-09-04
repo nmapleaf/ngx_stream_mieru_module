@@ -5,10 +5,10 @@
  * 有效性验证：无锁重跑必须 FAIL，见任务 2 报告）。
  *
  * 8 线程共享同一 malloc 后备 block；锁注入 = pthread_mutex_t[64]
- * （每 shard 一把，放测试进程内存——shard 头里的 16B 保留槽是生产侧
- * ngx_shmtx_sh_t 的）。每线程独立 open 同一 block（头文件描述符线程
- * 归属契约），共享假时钟由共享原子秒表推进。main() returns non-zero
- * on failure。
+ * （每 shard 一把，放测试进程内存——shard 头里的 16B 保留槽由生产侧
+ * 自定义 `ngx_atomic_t` cmpxchg 自旋锁使用）。每线程独立 open 同一 block
+ * （头文件描述符线程归属契约），共享假时钟由共享原子秒表推进。main()
+ * returns non-zero on failure。
  *
  * 测试分三个相位：
  *
@@ -18,16 +18,18 @@
  *              + sm64 双射 hi），判定基准是协议契约的常量 0/1，不是
  *              首刀返回值的动态 oracle。
  *     断言 2：join 后各 shard fill 之和 == 全局唯一 key 数（不重不漏；
- *              now=0 且 `0 > 0` 为假不放行到期轮换，半区阈值 ≫ 每 shard
- *              期望 fill 不放行容量轮换），且全部 shard gen==0。
+ *              now=0 且 `0 > 0` 为假不放行到期轮换；半区阈值远高于每 shard
+ *              的统计期望 fill。运行时的 gen/fill 断言才是该相位没有容量
+ *              轮换的直接证据，不能只由期望值推出。
  *
  *   相位 B（并发轮换相位，修复轮 5：有界 fresh + heartbeat +
  *     同 shard EBUSY 证据握手；drive epoch 仅保留作进度编排）：
  *     worker（每线程）两阶段：
  *       1. 有界 fresh 阶段：固定 PHASE_B_KEYS 个唯一 key（沿用
  *          sm64(base + i*N_THREADS + tid) 跨步播种），每个严格
- *          "首查 0、次查 1"。容量余量见 BPS 宏注释，从构造上排除
- *          受控时钟推进前的容量轮换。
+ *          "首查 0、次查 1"。容量余量按 BPS 宏中的统计估计说明；运行时
+ *          gen_before 与后续 generation 断言负责发现实际发生的容量轮换，
+ *          不把统计余量写成构造上的确定性排除。
  *       2. heartbeat 阶段：复用自己的 0 号 fresh key，循环至
  *          rotation_done；同签名空标签在轮换前 current 命中、轮换
  *          后 previous 命中并晋升，故每次 check 恒必 1。worker 0 的
@@ -104,14 +106,14 @@ static uint64_t sm64(uint64_t x) {
 /* 每线程每相位 25k 唯一 key × 2 次 check = 简报底线的 50k 次 check。 */
 #define PHASE_A_KEYS 25000u
 #define PHASE_B_KEYS 25000u
-#define BPS 32768u /* 半区阈值 = (BPS/2)×75% = 16384×0.75 = 12288 ≫ 每
-                    * shard 期望 fill（修复轮 3 Major 2 有界性换算与余
-                    * 量）：相位 A+B fresh 合计 8×25000×2 = 400000 个唯
-                    * 一 key，每 shard 均值 400000/64 = 6250（Binomial，
-                    * σ≈√6250≈79），阈值在 ~76σ 之外——容量轮换由构造
-                    * 排除；heartbeat 晋升 ≤8 次、驱动探测 64 个，相对
-                    * 阈值可忽略。相位内代际变化只剩假时钟一条路径，
-                    * 断言可精确到 gen 值 */
+#define BPS 32768u /* 半区阈值 = (BPS/2)×75% = 16384×0.75 = 12288；每
+                    * shard 的统计期望 fill 为 6250。相位 A+B fresh 合计
+                    * 8×25000×2 = 400000 个唯一 key，若 hash 均匀则每 shard
+                    * 近似 Binomial(400000, 1/64)，均值 6250、σ≈79，阈值
+                    * 约在 76σ 之外。这只是均匀哈希假设下的统计容量余量，
+                    * 不是确定性证明；heartbeat 晋升 ≤8 次、驱动探测 64 个
+                    * 相对阈值可忽略。实际 no-rotation 证据由运行时 gen_before
+                    * 和后续 generation 断言提供。 */
 #define INTERVAL_SEC 5u
 #define WATCHDOG_SEC 60u
 
@@ -295,8 +297,9 @@ typedef struct {
  * 故只在串行场景 B 精确核验）。
  * heartbeat 阶段（相位 B 专属）：复用 0 号 fresh key 循环 check 至
  * rotation_done，恒必 1（同签名空标签判重在轮换前后都成立）；不再
- * 插入任何新 key——其 shard 轮换时最多晋升一次（fill 成本 ≤1），
- * 容量轮换不可能。 */
+ * 插入任何新 key——其 shard 轮换时最多晋升一次（fill 成本 ≤1）。容量
+ * 轮换在本夹具的统计余量下应极少发生；是否发生由 generation 快照和
+ * 断言决定，而不是由注释作确定性保证。 */
 static void *worker(void *p) {
     worker_arg_t *a = (worker_arg_t *)p;
     mieru_replay_shm_t *t;
@@ -580,8 +583,9 @@ int main(void) {
     }
 
     /* ================= 相位 A：无轮换严格相位 =================
-     * 假时钟锁死 now=0（expire_sec[0]=0，`0 > 0` 为假不放行到期轮换；
-     * 半区阈值 ≫ 每 shard 期望 fill 不放行容量轮换）。 */
+     * 假时钟锁死 now=0（expire_sec[0]=0，`0 > 0` 为假，不发生到期轮换；
+     * 容量轮换是否发生不能仅由统计期望排除，下面的 gen/fill 快照提供
+     * 运行时证据）。 */
     for (i = 0; i < N_THREADS; i++) {
         args[i].block = block;
         args[i].shm_size = shm_size;
@@ -700,8 +704,8 @@ int main(void) {
         int handshake_seen;
 
         /* 2. gen_before：持各 shard 锁读，期望全 0——受控窗口开启前
-         *    无任何轮换的证据。容量轮换由构造排除（有界 fresh，余量
-         *    见 BPS 宏注释）、假时钟仍为 0（到期轮换不可能）。 */
+         *    无任何轮换的直接运行时证据。均匀 hash 下的容量余量见 BPS
+         *    宏注释，但它是统计估计；假时钟仍为 0 只排除到期轮换。 */
         for (i = 0; i < MIERU_REPLAY_SHM_SHARDS; i++) {
             struct shm_shard *s = shard_base(block, BPS, i);
             g_locks[i].lock(g_locks[i].ctx);

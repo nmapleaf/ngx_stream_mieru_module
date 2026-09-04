@@ -40,9 +40,9 @@
  *   11. 【Critical 配套】探测计数：多轮轮换（时间+容量驱动交替）+ 持续
  *       灌新 key 的满表循环下，断言每一次 check 探测数
  *       ≤ MAX_PROBES_PER_CHECK（= 3×半区容量 = 96：current 查找、插入
- *       扫描、previous 查找各至多扫满一个半区——eager 清除保证 virgin
- *       常存、扫描必以 virgin 终止），证明旧惰性设计"virgin 耗尽后
- *       单次 check 全 shard 扫描"的 DoS 面已消除。
+ *       扫描、previous 查找各至多扫满一个半区）。该断言限定在本测试的
+ *       BPS_SMALL bounded-churn 路径；它验证该路径不会退化为旧惰性设计
+ *       的全 shard 扫描，不宣称覆盖任意损坏块或任意工作负载。
  *   P1. 【Important 1 回归】previous 命中（晋升）后，后续流量触发轮换，
  *       再次重放仍拒绝——rotate-first 重排后该路径自然消解。
  *   N.  【Important 2】人工构造 current 半区物理占满（无 virgin）且
@@ -53,8 +53,8 @@
  * 平移说明：test_replay.c / test_replay_security.c 的容量轮换、到期轮换、
  * 双过期、种子随机性语义用例已并入 4/5/6/F；其探测上限、渐进 rehash、
  * OOM 降级用例绑定 v1 的进程内双 map 机制（固定块 shm 无运行期分配、
- * 无 rehash），由 9/11 的满表循环与探测有界断言承担对应的"工作量有界、
- * fail 方向正确"验证。 */
+ * 无 rehash），由 9/11 的满表循环与探测有界断言承担对应测试路径的
+ * "工作量有界、fail 方向正确"验证。 */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -141,9 +141,9 @@ static void check_true(const char *name, int cond) {
 #define BPS_SMALL 64u  /* 半区 32，阈值 24：轮换/满表用 */
 #define BPS_BIG 16384u /* 半区 8192，阈值 6144 > 256k/64+3σ：均匀性用 */
 #define HALF_SMALL (BPS_SMALL / 2u)
-/* 单次 check 探测数上界（本测试定义的常数）：current 查找 + current
- * 插入扫描 + previous 查找各至多扫满一个半区（eager 清除保证 virgin
- * 终止，不可能更差）。 */
+/* 单次 check 探测数上界（BPS_SMALL bounded-churn 夹具的断言常数）：
+ * current 查找 + current 插入扫描 + previous 查找各至多扫满一个半区。
+ * 本常数及相关证据限定于下方实际覆盖的路径。 */
 #define MAX_PROBES_PER_CHECK (3u * HALF_SMALL) /* = 96 */
 
 static void noop_lock(void *ctx) { (void)ctx; }
@@ -951,7 +951,7 @@ static void test_two_open_consistency(void) {
     free(block);
 }
 
-/* ---- 11：探测计数有界（Critical 配套，DoS 面消除证明） ---- */
+/* ---- 11：BPS_SMALL bounded-churn 路径的探测计数断言（Critical 配套） ---- */
 
 static void test_probe_bound(void) {
     void *block = make_block(BPS_SMALL);
@@ -965,7 +965,8 @@ static void test_probe_bound(void) {
     check_true("11: table", t != NULL);
     /* 4000 次新 key 灌入 64 shard（每 shard ≈62 条 > 阈值 24 两次），
      * now 每 40 次推进 1s（interval 10 → 时间轮换频繁）：容量轮换与
-     * 时间轮换 + 双过期交替触发，多轮满表循环。全程断言探测数有界。 */
+     * 时间轮换 + 双过期交替触发，多轮满表循环。这里的全程有界断言只覆盖
+     * 这个 BPS_SMALL bounded-churn fixture，不外推到任意输入或损坏状态。 */
     for (i = 0; i < 4000; i++) {
         now = (uint64_t)(i / 40);
         make_key((uint64_t)(60000 + i), k);
