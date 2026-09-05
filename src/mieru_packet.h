@@ -46,8 +46,18 @@ void mieru_packet_free(mieru_packet_t *pk);
  * nonnegative, monotonic, process-start relative; unix_sec is wall time for
  * key windows/metadata only. Replay and cache use monotonic time exclusively. */
 void mieru_packet_set_time(mieru_packet_t *pk, int64_t now_us, uint64_t unix_sec);
-/* 1 dispatched, 0 silently dropped/ignored, -1 local allocation/output error.
- * Short datagrams bypass replay; every other datagram records before decrypt. */
+/* Return values (not a blanket local-error indicator):
+ *  1: delivered to a session, or sent the unknown-session close request.
+ *  0: silently dropped/ignored (including authentication/parse failures and
+ *     scratch/plaintext allocation failures during decoding), or rejected by
+ *     an existing session's input. Existing-session internal allocation/output
+ *     failures terminate that session via session.closed; they do not return -1.
+ * -1: invalid arguments (NULL pk/wire/src, unsupported address family, backward
+ *     monotonic time); new-session allocation/creation/attach/initial-input
+ *     failure; or unknown-session close-request encoding/allocation/send failure.
+ * Glue must observe session.closed as well as this return value.
+ * Short datagrams bypass replay; every other valid-input datagram records before
+ * decrypt. Invalid arguments return before replay. */
 int mieru_packet_input(mieru_packet_t *pk, const uint8_t *wire, size_t len,
     const mieru_packet_addr_t *src, int64_t now_us, uint64_t unix_sec);
 /* Stateless decode only (no direction check, replay, discovery or dispatch).

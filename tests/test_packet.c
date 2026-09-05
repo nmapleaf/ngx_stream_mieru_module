@@ -856,6 +856,23 @@ static void test_output_failure(void)
     mieru_packet_sweep(f.pk, 0);
     assert(!mieru_packet_session_count(f.pk));
     fixture_free(&f);
+
+    /* Known-session input errors are reported through closed, not return -1.
+     * A peer close triggers a synchronous response whose send fails here. */
+    fixture_init(&f);
+    n = node(2, 1, &f.blocks[0]);
+    assert(inject(&f, &n, address(1, 80), 0) == 1);
+    mieru_packet_advance(f.pk, 0, WALL);
+    assert(f.cap.closed_count == 0);
+    f.cap.fail_send = 1;
+    n.protocol = MIERU_PROTOCOL_CLOSE_SESSION_REQUEST;
+    size_t sent = f.cap.sends;
+    assert(inject(&f, &n, address(1, 80), 1) == 0);
+    assert(f.cap.sends > sent && f.cap.closed_count == 1);
+    assert(mieru_usession_state(mieru_packet_session(f.pk, 1)) == MIERU_USESSION_CLOSED);
+    mieru_packet_sweep(f.pk, 1);
+    assert(!mieru_packet_session_count(f.pk) && f.cap.closed_count == 1);
+    fixture_free(&f);
 }
 
 int main(void)
