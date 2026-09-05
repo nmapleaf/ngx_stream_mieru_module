@@ -11,7 +11,16 @@ typedef struct mieru_useg_node {
     uint16_t window_size;
     uint8_t status_code;
     uint8_t *payload;
+    /* payload_len=缓冲实际明文字节数（所有权/拷贝边界以它为准），
+     * wire_payload_len=Go metadata.payloadLen 线格式值（低熵=编码后长度，
+     * 明文时等于 payload_len）；任务 4 marshal 用 wire_payload_len、
+     * 拷贝用 payload_len。 */
     uint32_t payload_len;
+    uint16_t wire_payload_len;
+    uint8_t fragment;
+    uint8_t low_entropy_mode;
+    uint16_t extracted_payload_len;
+    uint8_t low_entropy_mask_rotation;
     uint32_t session_id;
     int64_t tx_time_us;
     int64_t tx_timeout_us;

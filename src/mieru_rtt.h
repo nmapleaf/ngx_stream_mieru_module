@@ -7,6 +7,7 @@
 typedef struct {
     int     has_measurement;
     int64_t min_rtt_us, latest_rtt_us, smoothed_rtt_us, mean_dev_us;
+    int64_t max_ack_delay_us; /* Session periodic output interval: 1ms. */
     double  rto_multiplier;
 } mieru_rtt_t;
 

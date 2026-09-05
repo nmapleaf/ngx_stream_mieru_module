@@ -24,6 +24,9 @@ run: $(TESTS)
 # test_replay_shm 用 #include 方式编译 mieru_replay_shm.c（内部可见性 +
 # calloc/open/read 故障注入宏），不能再链接 CORE_SRCS 中的 mieru_replay_shm.c。
 bin/test_replay_shm: override CORE_SRCS := $(filter-out ../src/mieru_replay_shm.c,$(CORE_SRCS))
+# usession simulation observes private trees and injects allocation failures.
+bin/test_usession: override CORE_SRCS := $(filter-out ../src/mieru_usession.c,$(CORE_SRCS))
+bin/test_usession: ../src/mieru_usession.c ../src/mieru_usession.h ../src/mieru_useg.h
 
 # test_mux directly includes the generated static stream fixture. Linker
 # wrappers let it inject independent wall/monotonic clocks while still calling

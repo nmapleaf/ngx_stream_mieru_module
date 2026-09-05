@@ -240,6 +240,15 @@ static int low_entropy_rotation_valid(uint8_t rotation) {
     return rotation <= 240 && rotation % 16 == 0;
 }
 
+int mieru_low_entropy_fragment_size(int mtu, uint8_t mode) {
+    low_entropy_params_t params;
+    if (mtu <= 88 || low_entropy_params(mode, &params) != 0) return -1;
+    size_t chunks = (size_t)(mtu - 88) / MIERU_LOW_ENTROPY_CHUNK_LEN;
+    if (chunks == 0 || chunks > UINT16_MAX / MIERU_LOW_ENTROPY_CHUNK_LEN)
+        return -1;
+    return (int)(chunks * params.source_bytes_per_chunk);
+}
+
 static int low_entropy_codec_params_valid(uint8_t mode, uint32_t half_mask,
                                           uint8_t rotation,
                                           low_entropy_params_t *params) {
@@ -255,7 +264,7 @@ static int low_entropy_codec_params_valid(uint8_t mode, uint32_t half_mask,
 /* Mirrors lowEntropyEncodedPayloadLen, with zero admitted for metadata
  * validation because validateLowEntropyDataAckMetadata explicitly allows the
  * (extracted=0,payload=0) pair before invoking the codec. */
-static int low_entropy_encoded_len(size_t extracted_len, uint8_t mode,
+int mieru_low_entropy_encoded_len(size_t extracted_len, uint8_t mode,
                                    size_t *encoded_len) {
     low_entropy_params_t params;
     size_t chunks;
@@ -293,7 +302,7 @@ static int low_entropy_metadata_valid(const mieru_data_meta_t *m) {
     if (m->le_extracted_len == 0) {
         return m->payload_len == 0;
     }
-    if (low_entropy_encoded_len(m->le_extracted_len, m->low_entropy_mode,
+    if (mieru_low_entropy_encoded_len(m->le_extracted_len, m->low_entropy_mode,
                                 &expected_len) != 0) {
         return 0;
     }
@@ -421,7 +430,7 @@ int mieru_low_entropy_encode(uint8_t mode, uint32_t half_mask,
     if (outlen == NULL || inlen == 0 || in == NULL || out == NULL ||
         pad_bit > 1 ||
         !low_entropy_codec_params_valid(mode, half_mask, rotation, &params) ||
-        low_entropy_encoded_len(inlen, mode, &encoded_len) != 0) {
+        mieru_low_entropy_encoded_len(inlen, mode, &encoded_len) != 0) {
         return -1;
     }
 

@@ -84,6 +84,13 @@ int mieru_low_entropy_decode(const mieru_data_meta_t *m,
                              const uint8_t *in, size_t inlen,
                              uint8_t *out, size_t *outlen);
 
+/* 供 UDP usession 复用: encoded plaintext-body length and UDP fragment
+ * capacity. mode must be 1..4; encoded_len is unchanged on failure.
+ * No encoding or allocation occurs. mtu includes the 88-byte overhead. */
+int mieru_low_entropy_encoded_len(size_t extracted_len, uint8_t mode,
+                                  size_t *encoded_len);
+int mieru_low_entropy_fragment_size(int mtu, uint8_t mode);
+
 /* Stable rng values matching pkg/rng.FixedIntV and FixedIntVH for mieru
  * AppVersion 3.36.0. NULL hint is treated as the empty string. */
 int mieru_fixed_int_v(int n, const char *hint);

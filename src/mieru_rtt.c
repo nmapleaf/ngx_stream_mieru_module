@@ -25,7 +25,8 @@
 void
 mieru_rtt_init(mieru_rtt_t *r)
 {
-    *r = (mieru_rtt_t) { .rto_multiplier = 1.5 }; /* session.go:183 */
+    *r = (mieru_rtt_t) { .rto_multiplier = 1.5,
+                         .max_ack_delay_us = 1000 }; /* session.go:182-183 */
 }
 
 int64_t
@@ -37,7 +38,9 @@ mieru_rtt_rto_us(const mieru_rtt_t *r)
     int64_t dev = 4 * r->mean_dev_us;
     if (dev < 10000) dev = 10000;
     if (r->smoothed_rtt_us > INT64_MAX - dev) return INT64_MAX;
-    double rto = (double) (r->smoothed_rtt_us + dev) * r->rto_multiplier;
+    int64_t base = r->smoothed_rtt_us + dev;
+    if (r->max_ack_delay_us > INT64_MAX - base) return INT64_MAX;
+    double rto = (double) (base + r->max_ack_delay_us) * r->rto_multiplier;
     /* Saturate unrepresentable durations rather than invoke C cast UB. */
     return rto >= (double) INT64_MAX ? INT64_MAX : (int64_t) rto;
 }
