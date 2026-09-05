@@ -5,7 +5,7 @@ CORE_SRCS ?=
 # 本地 libsodium（任务 0 构建于 build/deps；系统无 libsodium-dev）。
 SODIUM_PREFIX := ../build/deps
 SODIUM_CFLAGS := -I$(SODIUM_PREFIX)/include
-SODIUM_LIBS := -L$(SODIUM_PREFIX)/lib -Wl,-rpath,$(abspath $(SODIUM_PREFIX)/lib) -lsodium
+SODIUM_LIBS := -L$(SODIUM_PREFIX)/lib -Wl,-rpath,$(abspath $(SODIUM_PREFIX)/lib) -lsodium -lm
 
 TESTS := $(patsubst test_%.c,bin/test_%,$(wildcard test_*.c))
 # TSAN 并发测试与 ASan 互斥、需 pthread，排除出默认 make test 套件，

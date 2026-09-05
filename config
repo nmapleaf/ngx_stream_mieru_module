@@ -11,6 +11,8 @@ ngx_module_name=ngx_stream_mieru_module
 ngx_module_srcs="$ngx_addon_dir/src/ngx_stream_mieru_module.c \
                  $ngx_addon_dir/src/mieru_egress_ngx.c \
                  $ngx_addon_dir/src/mieru_cipher.c \
+                 $ngx_addon_dir/src/mieru_cubic.c \
+                 $ngx_addon_dir/src/mieru_rtt.c \
                  $ngx_addon_dir/src/mieru_egress.c \
                  $ngx_addon_dir/src/mieru_key.c \
                  $ngx_addon_dir/src/mieru_mux.c \
@@ -20,7 +22,7 @@ ngx_module_srcs="$ngx_addon_dir/src/ngx_stream_mieru_module.c \
                  $ngx_addon_dir/src/mieru_sha256.c \
                  $ngx_addon_dir/src/mieru_socks.c \
                  $ngx_addon_dir/src/mieru_user.c"
-ngx_module_libs="$mieru_sodium_libs"
+ngx_module_libs="$mieru_sodium_libs -lm"
 if test -n "$MIERU_SODIUM_INCS"; then
     ngx_module_incs="$MIERU_SODIUM_INCS"
 fi
