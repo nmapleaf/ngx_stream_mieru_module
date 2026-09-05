@@ -22,8 +22,6 @@
  */
 #include "mieru_rtt.h"
 
-#include <stdlib.h>
-
 void
 mieru_rtt_init(mieru_rtt_t *r)
 {
@@ -59,11 +57,18 @@ mieru_rtt_update(mieru_rtt_t *r, int64_t sample_us)
         /* congestion/rtt.go:112-115: beta=1/4, alpha=1/8. Inputs
          * already underwent integer microsecond truncation. Keep float32
          * weighting and truncate only the result; deviation uses OLD RTT. */
+        /* Accepted samples and initialized smoothed RTT are positive int64
+         * values. Subtract the smaller from the larger: the difference is
+         * in [0, INT64_MAX-1], without negation or signed absolute value. */
+        int64_t delta = r->smoothed_rtt_us > sample_us
+                        ? r->smoothed_rtt_us - sample_us
+                        : sample_us - r->smoothed_rtt_us;
         float dev = 0.75f * (float) r->mean_dev_us
-                    + 0.25f * (float) llabs(r->smoothed_rtt_us - sample_us);
+                    + 0.25f * (float) delta;
         float smoothed = 0.875f * (float) r->smoothed_rtt_us
                          + 0.125f * (float) sample_us;
-        r->mean_dev_us = (int64_t) dev;
+        r->mean_dev_us = dev >= (float) INT64_MAX
+                         ? INT64_MAX : (int64_t) dev;
         r->smoothed_rtt_us = smoothed >= (float) INT64_MAX
                              ? INT64_MAX : (int64_t) smoothed;
     }

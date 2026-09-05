@@ -55,6 +55,28 @@ int main(void)
     assert(mieru_rtt_rto_us(&r) == INT64_MAX);
     mieru_rtt_update(&r, 1);
     assert(r.min_rtt_us == 1);
+    /* Repeated large/small samples exercise both ordered differences. */
+    for (unsigned i = 0; i < 1024; ++i) {
+        int64_t sample = i % 2 == 0 ? INT64_MAX - 1 : 1;
+        mieru_rtt_update(&r, sample);
+        assert(r.min_rtt_us == 1 && r.latest_rtt_us == sample);
+        assert(r.smoothed_rtt_us > 0 && r.mean_dev_us > 0);
+        assert(mieru_rtt_rto_us(&r) == INT64_MAX);
+    }
+    /* Seed the public statistics at the conversion boundary independently
+     * of sample-history reachability. The update, not the seed, must clamp
+     * float32's rounded-up 2^63 result for BOTH metrics. */
+    for (unsigned i = 0; i < 2; ++i) {
+        mieru_rtt_init(&r);
+        r.has_measurement = 1;
+        r.smoothed_rtt_us = i == 0 ? INT64_MAX : 1;
+        r.mean_dev_us = INT64_MAX;
+        mieru_rtt_update(&r, i == 0 ? 1 : INT64_MAX - 1);
+        assert(r.mean_dev_us == INT64_MAX);
+        assert(r.latest_rtt_us == (i == 0 ? 1 : INT64_MAX - 1));
+        assert(r.min_rtt_us == r.latest_rtt_us);
+        assert(mieru_rtt_rto_us(&r) == INT64_MAX);
+    }
     puts("test_rtt: ok");
     return 0;
 }
