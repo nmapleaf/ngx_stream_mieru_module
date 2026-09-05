@@ -7,6 +7,8 @@
 //	goldvec segment <out.c>  metadata 与 low-entropy body 向量
 //	goldvec stream <out.c>   真实 StreamUnderlay client→server 线序
 //	goldvec stream-check <wire.bin>  用真实 Go client 校验 C 反向线序
+//	goldvec packet <out.c>   UDP 真实捕获与合成角落矩阵
+//	goldvec packet-check <packets.bin>  用真实 Go server 校验 C UDP 编码
 //
 // 权威来源约定：
 //   - 优先使用 mieru 导出 API：cipher.HashPassword、cipher.BlockCipherFromPassword、
@@ -22,7 +24,8 @@
 // 向量时间无关：key 向量使用固定 unixTime；cipher 向量使用固定 key 与固定
 // nonce，不经过 BlockCipherFromPassword 的时间盐路径。自检只在生成时验证
 // 算法等价性，不影响输出字节；同一版本上游代码重新生成本工具输出必须
-// 逐字节一致。
+// 逐字节一致。上述固定输入约定仅限 key/cipher；stream/packet 的真实捕获
+// 记录 unix_sec 和随机输入，重生成会变化，详见各向量头部说明。
 package main
 
 import (
@@ -724,7 +727,7 @@ func cmdCipher(path string) error {
 func main() {
 	log.SetFlags(0)
 	if len(os.Args) != 3 {
-		fmt.Fprintf(os.Stderr, "usage: goldvec key|cipher|segment|stream <out.c> | stream-check <wire.bin>\n")
+		fmt.Fprintf(os.Stderr, "usage: goldvec key|cipher|segment|stream|packet <out.c> | stream-check|packet-check <wire.bin>\n")
 		os.Exit(2)
 	}
 	var err error
@@ -739,8 +742,12 @@ func main() {
 		err = cmdStream(os.Args[2])
 	case "stream-check":
 		err = cmdStreamCheck(os.Args[2])
+	case "packet":
+		err = cmdPacket(os.Args[2])
+	case "packet-check":
+		err = cmdPacketCheck(os.Args[2])
 	default:
-		fmt.Fprintf(os.Stderr, "usage: goldvec key|cipher|segment|stream <out.c> | stream-check <wire.bin>\n")
+		fmt.Fprintf(os.Stderr, "usage: goldvec key|cipher|segment|stream|packet <out.c> | stream-check|packet-check <wire.bin>\n")
 		os.Exit(2)
 	}
 	if err != nil {

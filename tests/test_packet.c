@@ -4,8 +4,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "../src/mieru_packet.h"
 #include "../src/mieru_replay_shm.h"
+#include "vectors/packet_vectors.c"
 
 static char trials[64][MIERU_MAX_USERNAME_LEN + 1];
 static size_t trial_count;
@@ -875,8 +877,273 @@ static void test_output_failure(void)
     fixture_free(&f);
 }
 
-int main(void)
+/* Packet golden fixtures contain credentials/time, never derived key scalars.
+ * Decode's owned malloc payload is protected by ASan redzones; the explicit
+ * decrypt/encode calls below additionally have independent trailing canaries. */
+static const uint8_t packet_canary[16] = {
+    0xc3, 0x71, 0x9a, 0x52, 0x0d, 0x6e, 0xa5, 0xf8,
+    0x22, 0x81, 0xb4, 0x49, 0x5f, 0x03, 0xde, 0x67
+};
+
+static uint8_t *guarded_buffer(size_t len)
 {
+    uint8_t *p = malloc(len + sizeof(packet_canary));
+    assert(p);
+    memset(p, 0xa5, len);
+    memcpy(p + len, packet_canary, sizeof(packet_canary));
+    return p;
+}
+
+static void check_guard(const uint8_t *p, size_t len)
+{
+    assert(!memcmp(p + len, packet_canary, sizeof(packet_canary)));
+}
+
+static void packet_vector_key(const gv_packet_vector_t *v,
+                              mieru_cipher_t *block, uint8_t meta[32])
+{
+    uint8_t hashed[32], salts[3][32], key[32];
+    mieru_hash_password(v->username, v->password, hashed);
+    mieru_time_salts(v->unix_sec, salts);
+    uint8_t *guard = guarded_buffer(32);
+    int matched = 0;
+    for (size_t i = 0; i < 3; i++) {
+        size_t n = 999;
+        mieru_derive_key(hashed, salts[i], key);
+        if (!mieru_cipher_decrypt_with_nonce(key, v->wire, 72, guard, &n)) {
+            assert(n == 32);
+            assert(!mieru_cipher_init(block, key, v->username));
+            memcpy(meta, guard, 32);
+            matched = 1;
+            break;
+        }
+        check_guard(guard, 32);
+    }
+    check_guard(guard, 32);
+    free(guard);
+    assert(matched);
+}
+
+static void packet_vector_metadata(const gv_packet_vector_t *v,
+                                   const uint8_t meta[32], mieru_data_meta_t *dm)
+{
+    uint32_t now = (uint32_t)(v->unix_sec / 60);
+    if (session_protocol(v->protocol)) {
+        mieru_session_meta_t sm;
+        assert(!mieru_session_meta_unmarshal(meta, now, &sm));
+        assert(sm.protocol == v->protocol);
+        assert(sm.timestamp_min == v->timestamp_min);
+        assert(sm.session_id == v->session_id);
+        assert(sm.seq == v->seq);
+        assert(sm.status_code == v->status);
+        assert(sm.payload_len == v->wire_payload_len);
+        assert(sm.suffix_len == v->suffix_len);
+        assert(v->prefix_len == 0);
+    } else {
+        assert(!mieru_data_meta_unmarshal(meta, now, dm));
+        assert(dm->protocol == v->protocol);
+        assert(dm->timestamp_min == v->timestamp_min);
+        assert(dm->session_id == v->session_id);
+        assert(dm->seq == v->seq);
+        assert(dm->unack_seq == v->unack_seq);
+        assert(dm->window_size == v->window_size);
+        assert(dm->fragment == v->fragment);
+        assert(dm->prefix_len == v->prefix_len);
+        assert(dm->payload_len == v->wire_payload_len);
+        assert(dm->suffix_len == v->suffix_len);
+        assert(dm->low_entropy_mode == v->mode);
+        assert(dm->le_mask == v->mask);
+        assert(dm->le_extracted_len == v->extracted_len);
+        assert(dm->le_mask_rotation == v->rotation);
+    }
+}
+
+static void packet_vector_explicit(const gv_packet_vector_t *v,
+    const mieru_cipher_t *block, const uint8_t meta[32], const mieru_data_meta_t *dm)
+{
+    size_t n;
+    assert(!memcmp(v->wire, v->nonce, 24));
+    assert(v->wire_len == 72u + v->prefix_len + v->suffix_len +
+        (v->wire_payload_len ? v->wire_payload_len + 16u : 0u));
+    if (v->prefix_len) assert(!memcmp(v->wire + 72, v->prefix, v->prefix_len));
+    if (v->suffix_len) assert(!memcmp(v->wire + v->wire_len - v->suffix_len, v->suffix, v->suffix_len));
+    /* Reconstruct synthetic bytes from recorded nonce/padding, not random
+     * encode output. Full random encode interoperability is tested by emit. */
+    uint8_t *wire = guarded_buffer(v->wire_len);
+    memcpy(wire, v->nonce, 24);
+    assert(!mieru_cipher_encrypt_with_explicit_nonce(block->key, v->nonce,
+        meta, 32, wire + 24, &n));
+    assert(n == 48);
+    if (v->prefix_len) memcpy(wire + 72, v->prefix, v->prefix_len);
+    if (v->payload_len) {
+        uint8_t *ct = guarded_buffer(v->payload_len + 16);
+        assert(!mieru_cipher_encrypt_with_explicit_nonce(block->key, v->nonce,
+            v->payload, v->payload_len, ct, &n));
+        assert(n == v->payload_len + 16);
+        check_guard(ct, v->payload_len + 16);
+        if (low_entropy(v->protocol)) {
+            assert(!v->captured); /* capture currently uses ordinary traffic */
+            assert(!mieru_low_entropy_encode(v->mode, v->mask, v->rotation,
+                v->padding_bit, ct, v->payload_len, wire + 72 + v->prefix_len, &n));
+            assert(n == v->wire_payload_len);
+            memcpy(wire + 72 + v->prefix_len + n, ct + v->payload_len, 16);
+        } else memcpy(wire + 72 + v->prefix_len, ct, n);
+        /* Explicit decryption writes to the real guarded output, no post-hoc
+         * copy that would hide an overrun by the function under test. */
+        uint8_t *input = guarded_buffer(24 + v->payload_len + 16);
+        memcpy(input, v->nonce, 24);
+        const uint8_t *body = v->wire + 72 + v->prefix_len;
+        if (low_entropy(v->protocol)) {
+            assert(!mieru_low_entropy_decode(dm, body, v->wire_payload_len, input + 24, &n));
+            assert(n == v->payload_len);
+        } else memcpy(input + 24, body, v->payload_len);
+        memcpy(input + 24 + v->payload_len, body + v->wire_payload_len, 16);
+        uint8_t *plain = guarded_buffer(v->payload_len);
+        assert(!mieru_cipher_decrypt_with_nonce(block->key, input,
+            24 + v->payload_len + 16, plain, &n));
+        assert(n == v->payload_len);
+        assert(!memcmp(plain, v->payload, n));
+        check_guard(plain, v->payload_len);
+        check_guard(input, 24 + v->payload_len + 16);
+        free(plain); free(input); free(ct);
+    }
+    if (v->suffix_len) memcpy(wire + v->wire_len - v->suffix_len, v->suffix, v->suffix_len);
+    check_guard(wire, v->wire_len);
+    assert(!memcmp(wire, v->wire, v->wire_len));
+    free(wire);
+}
+
+static void test_packet_vectors(void)
+{
+    size_t count = sizeof(goldvec_packet_vectors)/sizeof(goldvec_packet_vectors[0]);
+    unsigned captures = 0, negatives = 0, boundaries = 0;
+    unsigned sessions[4][2] = {{0}}, padding[4][3] = {{0}};
+    unsigned modes[4][5][2] = {{{0}}}, empty_modes[4] = {0};
+    const uint8_t rotations[] = {0, 1, 15, 16, 240};
+    assert(count >= 81); /* 66 synthetic + 3 negative + >=4 per user captures */
+    for (size_t i = 0; i < count; i++) {
+        const gv_packet_vector_t *v = &goldvec_packet_vectors[i];
+        fprintf(stderr, "packet vector %zu: %s\n", i, v->name);
+        mieru_cipher_t block;
+        uint8_t meta[32];
+        packet_vector_key(v, &block, meta);
+        mieru_useg_node_t out, before;
+        memset(&out, 0x5a, sizeof(out)); before = out;
+        int rc = mieru_packet_decode_seg(&block, v->wire, v->wire_len,
+            (uint32_t)(v->unix_sec / 60), &out);
+        if (v->reject) {
+            assert(rc == -1);
+            assert(!memcmp(&out, &before, sizeof(out)));
+            negatives++;
+            mieru_cipher_clean(&block);
+            continue;
+        }
+        assert(rc == 0);
+        mieru_data_meta_t dm = {0};
+        packet_vector_metadata(v, meta, &dm);
+        assert(out.protocol == v->protocol);
+        assert(out.session_id == v->session_id);
+        assert(out.seq == v->seq);
+        assert(out.unack_seq == v->unack_seq);
+        assert(out.window_size == v->window_size);
+        assert(out.status_code == v->status);
+        assert(out.fragment == v->fragment);
+        assert(out.low_entropy_mode == v->mode);
+        assert(out.extracted_payload_len == v->extracted_len);
+        assert(out.low_entropy_mask_rotation == v->rotation);
+        assert(out.wire_payload_len == v->wire_payload_len);
+        assert(out.payload_len == v->payload_len);
+        assert(out.block == NULL);
+        if (v->payload_len) assert(out.payload && !memcmp(out.payload, v->payload, v->payload_len));
+        else assert(out.payload == NULL);
+        packet_vector_explicit(v, &block, meta, &dm);
+        if (v->captured) captures++;
+        else if (session_protocol(v->protocol))
+            sessions[v->protocol - 2][v->payload_len != 0]++;
+        else {
+            unsigned row = v->protocol == 7 ? 0 : v->protocol == 8 ? 1 :
+                v->protocol == 10 ? 2 : 3;
+            unsigned col = !v->prefix_len && !v->suffix_len ? 0 :
+                v->prefix_len && !v->suffix_len ? 1 : 2;
+            padding[row][col]++;
+            if (v->protocol == 8) assert(v->payload_len == 0);
+            if (low_entropy(v->protocol)) {
+                assert(v->mode >= 1 && v->mode <= 4);
+                if (!v->payload_len) empty_modes[v->mode - 1]++;
+                else for (size_t r = 0; r < sizeof(rotations); r++)
+                    if (v->rotation == rotations[r])
+                        modes[v->mode - 1][r][v->protocol - 10]++;
+            }
+        }
+        if (!strcmp(v->name, "mtu-1500")) { assert(v->wire_len == v->mtu); boundaries++; }
+        if (!strcmp(v->name, "mtu-1499")) { assert(v->wire_len == v->mtu - 1u); boundaries++; }
+        free(out.payload);
+        mieru_cipher_clean(&block);
+    }
+    assert(captures >= 12 && negatives == 3 && boundaries == 2);
+    for (size_t i = 0; i < 4; i++) {
+        assert(sessions[i][0] && sessions[i][1] && empty_modes[i]);
+        for (size_t j = 0; j < 3; j++) assert(padding[i][j]);
+        for (size_t j = 0; j < 5; j++) assert(modes[i][j][0] && modes[i][j][1]);
+    }
+    printf("packet golden: %zu vectors (%u captured, %u negative), 2 exact MTU boundaries\n", count, captures, negatives);
+}
+
+static void packet_write_u32(FILE *f, uint32_t n)
+{
+    uint8_t b[4] = {(uint8_t)(n >> 24), (uint8_t)(n >> 16), (uint8_t)(n >> 8), (uint8_t)n};
+    assert(fwrite(b, 1, 4, f) == 4);
+}
+
+static int emit_server_packets(const char *path)
+{
+    uint8_t hashed[32], salts[3][32], key[32];
+    time_t now = time(NULL);
+    assert(now > 0);
+    mieru_hash_password(gv_packet_server_username, gv_packet_server_password, hashed);
+    mieru_time_salts((uint64_t)now, salts);
+    mieru_derive_key(hashed, salts[1], key);
+    mieru_cipher_t block;
+    assert(!mieru_cipher_init(&block, key, gv_packet_server_username));
+    mieru_packet_config_t cfg = {.mtu = 1500};
+    mieru_packet_t *pk = mieru_packet_new(&cfg);
+    assert(pk);
+    mieru_packet_set_time(pk, 0, (uint64_t)now);
+    FILE *f = fopen(path, "wb");
+    assert(f);
+    assert(fwrite("GVP1", 1, 4, f) == 4);
+    size_t count = sizeof(gv_packet_server_segments)/sizeof(gv_packet_server_segments[0]);
+    packet_write_u32(f, (uint32_t)count);
+    for (size_t i = 0; i < count; i++) {
+        mieru_useg_node_t seg = node(gv_packet_server_segments[i].protocol,
+            gv_packet_server_session_id, &block);
+        seg.seq = (uint32_t)i;
+        seg.unack_seq = 17;
+        seg.window_size = 4096;
+        payload(&seg, (uint8_t *)gv_packet_server_segments[i].payload, gv_packet_server_segments[i].len);
+        mieru_useg_node_t before = seg;
+        uint8_t *wire = guarded_buffer(1500);
+        ptrdiff_t n = mieru_packet_encode_seg(pk, &seg, wire, 1500);
+        assert(n >= 72 && n <= 1500);
+        check_guard(wire, 1500);
+        assert(!memcmp(&seg, &before, sizeof(seg)));
+        packet_write_u32(f, (uint32_t)n);
+        assert(fwrite(wire, 1, (size_t)n, f) == (size_t)n);
+        free(wire);
+    }
+    assert(!fclose(f));
+    mieru_packet_free(pk);
+    mieru_cipher_clean(&block);
+    printf("packet emit: %zu full-encode server packets\n", count);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 3 && !strcmp(argv[1], "--emit-server-packets"))
+        return emit_server_packets(argv[2]);
+    if (argc != 1) { fprintf(stderr, "usage: %s [--emit-server-packets file]\n", argv[0]); return 2; }
+    test_packet_vectors();
     test_construction();
     test_roundtrip();
     test_strict_validation();

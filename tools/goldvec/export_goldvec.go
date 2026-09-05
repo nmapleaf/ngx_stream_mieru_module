@@ -17,6 +17,7 @@ import (
 
 	"github.com/enfein/mieru/v3/pkg/appctl/appctlpb"
 	"github.com/enfein/mieru/v3/pkg/cipher"
+	"github.com/enfein/mieru/v3/pkg/common"
 	"github.com/enfein/mieru/v3/pkg/mathext"
 	"github.com/enfein/mieru/v3/pkg/protocol/serveruser"
 )
@@ -605,4 +606,432 @@ func GoldvecVerifyServerStream(username, password string, sessionID uint32, mtu 
 		}
 	}
 	return fmt.Errorf("all client key windows rejected C wire: %v", failures)
+}
+
+// GoldvecPacket records inputs, not generation-machine key/hostname scalars.
+// Meta and Payload are expectations verified through original Unmarshal/parse.
+type GoldvecPacket struct {
+	Name                                       string
+	UnixSec                                    int64
+	MTU                                        int
+	Wire, Meta, Payload, Nonce, Prefix, Suffix []byte
+	PaddingBit                                 uint8
+	Captured                                   bool
+}
+
+func goldvecPacketBlock(username, password string) (cipher.BlockCipher, error) {
+	b, err := cipher.BlockCipherFromPassword(cipher.HashPassword([]byte(password), []byte(username)), true)
+	if err == nil {
+		b.SetBlockContext(cipher.BlockContext{UserName: username})
+	}
+	return b, err
+}
+
+// Original decrypt + original timestamp-validating Unmarshal + original UDP
+// parse, without direction/replay/dispatch (the synthetic matrix is bidirectional).
+func goldvecParsePacket(block cipher.BlockCipher, wire []byte) ([]byte, []byte, error) {
+	if len(wire) < packetNonHeaderPosition {
+		return nil, nil, fmt.Errorf("short packet")
+	}
+	meta, err := block.Decrypt(wire[:packetNonHeaderPosition])
+	if err != nil {
+		return nil, nil, err
+	}
+	u := &PacketUnderlay{}
+	var seg *segment
+	if isSessionProtocol(protocolType(meta[0])) {
+		ss := &sessionStruct{}
+		if err = ss.Unmarshal(meta); err == nil {
+			semantic := GoldvecMarshalSessionMeta(ss.protocol, ss.timestamp, ss.sessionID, ss.seq, ss.statusCode, ss.payloadLen, ss.suffixLen)
+			if !bytes.Equal(semantic, meta) {
+				return nil, nil, fmt.Errorf("original session Unmarshal field mismatch")
+			}
+			seg, err = u.parseSessionSegment(ss, wire[:24], wire[72:], block)
+		}
+	} else {
+		das := &dataAckStruct{}
+		if err = das.Unmarshal(meta); err == nil {
+			semantic := GoldvecMarshalDataMeta(GoldvecDataMeta{
+				Protocol: das.protocol, TimestampMin: das.timestamp,
+				SessionID: das.sessionID, Seq: das.seq, UnackSeq: das.unAckSeq,
+				WindowSize: das.windowSize, Fragment: das.fragment,
+				PrefixLen: das.prefixLen, PayloadLen: das.payloadLen, SuffixLen: das.suffixLen,
+				LowEntropyMode: das.lowEntropyMode, LowEntropyMask: das.lowEntropyMask,
+				ExtractedLen: das.extractedPayloadLen, LowEntropyRotation: das.lowEntropyMaskRotation,
+			})
+			if !bytes.Equal(semantic, meta) {
+				return nil, nil, fmt.Errorf("original data Unmarshal field mismatch")
+			}
+			seg, err = u.parseDataAckSegment(das, wire[:24], wire[72:], block)
+		}
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return meta, seg.payload, nil
+}
+
+// GoldvecCheckMalformedPacket requires authenticated metadata but a packet
+// rejected by the original parser. This also prevents a broken negative fixture
+// from passing merely because its recorded credentials cannot decrypt it.
+func GoldvecCheckMalformedPacket(username, password string, wire []byte) error {
+	blocks, err := cipher.BlockCipherListFromPassword(cipher.HashPassword([]byte(password), []byte(username)), true)
+	if err != nil {
+		return err
+	}
+	if len(wire) < 72 {
+		return fmt.Errorf("negative packet must retain metadata")
+	}
+	for _, block := range blocks {
+		if _, err := block.Decrypt(wire[:72]); err != nil {
+			continue
+		}
+		if _, _, err := goldvecParsePacket(block, wire); err == nil {
+			return fmt.Errorf("original parser accepted negative packet")
+		}
+		return nil
+	}
+	return fmt.Errorf("no live key authenticates negative metadata")
+}
+
+func goldvecPacketInputs(p *GoldvecPacket) {
+	p.Nonce = append([]byte(nil), p.Wire[:24]...)
+	prefix, suffix := 0, int(p.Meta[17])
+	if isDataAckProtocol(protocolType(p.Meta[0])) {
+		prefix, suffix = int(p.Meta[21]), int(p.Meta[24])
+	}
+	p.Prefix = append([]byte(nil), p.Wire[72:72+prefix]...)
+	p.Suffix = append([]byte(nil), p.Wire[len(p.Wire)-suffix:]...)
+}
+
+// GoldvecSyntheticPacket is deterministic for its explicit arguments and block
+// key window. Nonce/padding are generated here and returned as recorded inputs.
+// Each output must pass the *original* decrypt/Unmarshal/parse before returning.
+func GoldvecSyntheticPacket(username, password, name string, unixSec int64, serial int, protocol, mode, rotation uint8, prefixLen, suffixLen, payloadLen, mtu int) (GoldvecPacket, error) {
+	p := GoldvecPacket{Name: name, MTU: mtu, UnixSec: unixSec, PaddingBit: uint8(serial & 1)}
+	block, err := goldvecPacketBlock(username, password)
+	if err != nil {
+		return p, err
+	}
+	p.Payload = make([]byte, payloadLen)
+	for i := range p.Payload {
+		p.Payload[i] = byte(i*37 + serial*11)
+	}
+	nonce := make([]byte, 24)
+	for i := range nonce {
+		nonce[i] = byte(serial*17 + i*7)
+	}
+	body := []byte(nil)
+	if payloadLen > 0 {
+		body = make([]byte, payloadLen+16)
+		if err := block.EncryptWithNonce(body[:0], nonce, p.Payload); err != nil {
+			return p, err
+		}
+	}
+	if isSessionProtocol(protocolType(protocol)) {
+		if prefixLen != 0 {
+			return p, fmt.Errorf("session prefix")
+		}
+		ss := &sessionStruct{baseStruct: baseStruct{protocol: protocol}, sessionID: 0x12340000 + uint32(serial), seq: 0x87650000 + uint32(serial), statusCode: uint8(serial % 2), payloadLen: uint16(payloadLen), suffixLen: uint8(suffixLen)}
+		p.Meta = ss.Marshal()
+	} else {
+		das := &dataAckStruct{baseStruct: baseStruct{protocol: protocol}, sessionID: 0x12340000 + uint32(serial), seq: 0x87650000 + uint32(serial), unAckSeq: 0x76540000 + uint32(serial), windowSize: uint16(123 + serial), fragment: uint8(serial % 4), prefixLen: uint8(prefixLen), suffixLen: uint8(suffixLen), payloadLen: uint16(payloadLen)}
+		if isLowEntropyProtocol(protocolType(protocol)) {
+			masks := [4]uint32{0x0f0f0f0f, 0x1f1f1f1f, 0x3f3f3f3f, 0x7f7f7f7f}
+			if mode < 1 || mode > 4 {
+				return p, fmt.Errorf("invalid mode")
+			}
+			das.lowEntropyMode, das.lowEntropyMask, das.lowEntropyMaskRotation = mode, masks[mode-1], rotation
+			das.extractedPayloadLen = uint16(payloadLen)
+			if payloadLen > 0 {
+				encoded, err := encodeLowEntropyPayloadWithPaddingBit(body[:payloadLen], appctlpb.LowEntropyMode(mode), das.lowEntropyMask, appctlpb.LowEntropyMaskRotation(rotation), p.PaddingBit)
+				if err != nil {
+					return p, err
+				}
+				das.payloadLen = uint16(len(encoded))
+				body = append(encoded, body[payloadLen:]...)
+			}
+		}
+		p.Meta = das.Marshal()
+	}
+	// Only the timestamp is parameterized; all other bytes came from the
+	// original Marshal. Original Unmarshal below validates this recorded time.
+	binary.BigEndian.PutUint32(p.Meta[2:], uint32(unixSec/60))
+	p.Wire = make([]byte, 72)
+	copy(p.Wire, nonce)
+	if err := block.EncryptWithNonce(p.Wire[24:24], nonce, p.Meta); err != nil {
+		return p, err
+	}
+	for i := 0; i < prefixLen; i++ {
+		p.Wire = append(p.Wire, byte(0xa0+serial+i))
+	}
+	p.Wire = append(p.Wire, body...)
+	for i := 0; i < suffixLen; i++ {
+		p.Wire = append(p.Wire, byte(0x50+serial+i))
+	}
+	meta, plain, err := goldvecParsePacket(block, p.Wire)
+	if err != nil {
+		return p, fmt.Errorf("%s original readback: %w", name, err)
+	}
+	if !bytes.Equal(meta, p.Meta) || !bytes.Equal(plain, p.Payload) {
+		return p, fmt.Errorf("%s original readback mismatch", name)
+	}
+	goldvecPacketInputs(&p)
+	return p, nil
+}
+
+type goldvecRecordingPacketConn struct {
+	net.PacketConn
+	mu       sync.Mutex
+	packets  []GoldvecPacket
+	received []GoldvecPacket
+}
+
+func (c *goldvecRecordingPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, addr, err := c.PacketConn.ReadFrom(b)
+	if err == nil {
+		c.mu.Lock()
+		c.received = append(c.received, GoldvecPacket{Wire: append([]byte(nil), b[:n]...)})
+		c.mu.Unlock()
+	}
+	return n, addr, err
+}
+
+func (c *goldvecRecordingPacketConn) receivedSnapshot() []GoldvecPacket {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]GoldvecPacket(nil), c.received...)
+}
+
+func (c *goldvecRecordingPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	// Hold the lock across WriteTo: snapshot cannot race the successful write's
+	// recording even when the peer has already acknowledged or closed.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n, err := c.PacketConn.WriteTo(b, addr)
+	if err == nil && n == len(b) {
+		c.packets = append(c.packets, GoldvecPacket{Wire: append([]byte(nil), b...), UnixSec: time.Now().Unix(), MTU: 1500, Captured: true})
+	}
+	return n, err
+}
+
+func (c *goldvecRecordingPacketConn) snapshot() []GoldvecPacket {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]GoldvecPacket(nil), c.packets...)
+}
+
+func goldvecUDPPair() (*net.UDPConn, *net.UDPConn, error) {
+	a, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		return nil, nil, err
+	}
+	b, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		a.Close()
+		return nil, nil, err
+	}
+	return a, b, nil
+}
+
+// GoldvecCaptureClientPackets runs real Session/PacketUnderlay peers over UDP
+// loopback. It verifies application readback and an ACK before closing, then
+// returns every raw client WriteTo, including any legitimate retransmission.
+func GoldvecCaptureClientPackets(username, password string, sessionID uint32, chunks [][]byte) ([]GoldvecPacket, error) {
+	block, err := goldvecPacketBlock(username, password)
+	if err != nil {
+		return nil, err
+	}
+	a, b, err := goldvecUDPPair()
+	if err != nil {
+		return nil, err
+	}
+	cr := &goldvecRecordingPacketConn{PacketConn: a}
+	sr := &goldvecRecordingPacketConn{PacketConn: b}
+	client := &PacketUnderlay{baseUnderlay: *newBaseUnderlay(true, 1500, nil), conn: cr, serverAddr: b.LocalAddr(), block: block, sessionCleanTicker: time.NewTicker(time.Hour)}
+	server := &PacketUnderlay{baseUnderlay: *newBaseUnderlay(false, 1500, nil), conn: sr, serverUsers: goldvecUserRegistry(username, password), sessionCleanTicker: time.NewTicker(time.Hour)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() { cancel(); a.Close(); b.Close(); client.Close(); server.Close() }()
+	loops := make(chan error, 2)
+	go func() { loops <- client.RunEventLoop(ctx) }()
+	go func() { loops <- server.RunEventLoop(ctx) }()
+	cs := NewSession(sessionID, true, 1500, nil, nil)
+	if err := client.AddSession(cs, nil); err != nil {
+		return nil, err
+	}
+	if len(chunks) < 3 {
+		return nil, fmt.Errorf("need open and two data chunks")
+	}
+	if n, err := cs.Write(chunks[0]); err != nil || n != len(chunks[0]) {
+		return nil, fmt.Errorf("open write: %d %v", n, err)
+	}
+	accepted := make(chan net.Conn, 1)
+	go func() { conn, _ := server.Accept(); accepted <- conn }()
+	var ss net.Conn
+	select {
+	case ss = <-accepted:
+		if ss == nil {
+			return nil, fmt.Errorf("accept closed")
+		}
+	case err := <-loops:
+		return nil, fmt.Errorf("event loop before accept: %v", err)
+	case <-time.After(5 * time.Second):
+		return nil, fmt.Errorf("packet accept timeout")
+	}
+	for i, chunk := range chunks {
+		if i > 0 {
+			if n, err := cs.Write(chunk); err != nil || n != len(chunk) {
+				return nil, fmt.Errorf("data write: %d %v", n, err)
+			}
+		}
+		got := make([]byte, len(chunk))
+		ss.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, err := io.ReadFull(ss, got); err != nil {
+			return nil, fmt.Errorf("server readback %d: %w", i, err)
+		}
+		if !bytes.Equal(got, chunk) {
+			return nil, fmt.Errorf("server readback %d mismatch", i)
+		}
+	}
+	// Require a real ACK received by the client transport, not merely emitted
+	// by the server. Do not inspect concurrent Session trees.
+	deadline := time.Now().Add(5 * time.Second)
+	acked := false
+	for !acked && time.Now().Before(deadline) {
+		for _, p := range cr.receivedSnapshot() {
+			meta, _, err := goldvecParsePacket(block, p.Wire)
+			if err != nil {
+				return nil, err
+			}
+			if meta[0] == uint8(ackServerToClient) && binary.BigEndian.Uint32(meta[14:]) >= uint32(len(chunks)) {
+				acked = true
+			}
+		}
+		if !acked {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if !acked {
+		return nil, fmt.Errorf("server ACK timeout")
+	}
+	if err := cs.Close(); err != nil {
+		return nil, err
+	}
+	ss.SetReadDeadline(time.Now().Add(5 * time.Second))
+	one := make([]byte, 1)
+	if n, err := ss.Read(one); n != 0 || err != io.EOF {
+		return nil, fmt.Errorf("server close read = %d,%v", n, err)
+	}
+	packets := cr.snapshot()
+	seen := make([]bool, len(chunks))
+	closed := false
+	for i := range packets {
+		p := &packets[i]
+		p.Name = fmt.Sprintf("capture-%s-%d", username, i)
+		p.Meta, p.Payload, err = goldvecParsePacket(block, p.Wire)
+		if err != nil {
+			return nil, err
+		}
+		if binary.BigEndian.Uint32(p.Meta[6:]) != sessionID {
+			return nil, fmt.Errorf("captured session mismatch")
+		}
+		seq := binary.BigEndian.Uint32(p.Meta[10:])
+		switch protocolType(p.Meta[0]) {
+		case openSessionRequest, dataClientToServer:
+			if int(seq) >= len(chunks) || !bytes.Equal(p.Payload, chunks[seq]) {
+				return nil, fmt.Errorf("captured payload/seq mismatch: %d", seq)
+			}
+			if (seq == 0) != (p.Meta[0] == uint8(openSessionRequest)) {
+				return nil, fmt.Errorf("captured protocol mismatch")
+			}
+			seen[seq] = true
+		case closeSessionRequest:
+			closed = true
+		case closeSessionResponse, ackClientToServer:
+		default:
+			return nil, fmt.Errorf("unexpected captured protocol %d", p.Meta[0])
+		}
+		goldvecPacketInputs(p)
+	}
+	for _, ok := range seen {
+		if !ok {
+			return nil, fmt.Errorf("incomplete capture data")
+		}
+	}
+	if !closed {
+		return nil, fmt.Errorf("incomplete capture close")
+	}
+	return packets, nil
+}
+
+// GoldvecVerifyServerPackets consumes C's length-framed packet sequence through
+// the real *server* readOneSegment path. A known session/block is installed so
+// server-direction vectors exercise existing-session decrypt, not new-session
+// direction policy. No dispatch/event loop or reliability state is involved.
+func GoldvecVerifyServerPackets(username, password string, sessionID uint32, wires [][]byte, expectedProtocols []uint8, expectedPayloads [][]byte) error {
+	if len(wires) != len(expectedProtocols) || len(wires) != len(expectedPayloads) {
+		return fmt.Errorf("wrong packet count")
+	}
+	blocks, err := cipher.BlockCipherListFromPassword(cipher.HashPassword([]byte(password), []byte(username)), true)
+	if err != nil {
+		return err
+	}
+	// Pick the live window by authenticating metadata, then the real underlay
+	// authenticates every packet again. Generation can straddle key rotation.
+	var block cipher.BlockCipher
+	for _, candidate := range blocks {
+		if _, err := candidate.Decrypt(wires[0][:72]); err == nil {
+			block = candidate
+			break
+		}
+	}
+	if block == nil {
+		return fmt.Errorf("no live window decrypts C metadata")
+	}
+	a, b, err := goldvecUDPPair()
+	if err != nil {
+		return err
+	}
+	defer a.Close()
+	defer b.Close()
+	u := &PacketUnderlay{baseUnderlay: *newBaseUnderlay(false, 1500, nil), conn: b}
+	s := NewSession(sessionID, false, 1500, nil, nil)
+	s.remoteAddr = a.LocalAddr()
+	s.block.Store(&block)
+	u.sessionMap.Store(sessionID, s)
+	for i, wire := range wires {
+		if len(wire) < 72 || len(wire) > 1500 {
+			return fmt.Errorf("invalid C packet length %d", len(wire))
+		}
+		// The read path resets read deadlines internally. A watchdog closes the
+		// socket on malformed/drop input instead of hanging for its production timeout.
+		timer := time.AfterFunc(5*time.Second, func() { b.Close() })
+		if _, err := a.WriteTo(wire, b.LocalAddr()); err != nil {
+			timer.Stop()
+			return err
+		}
+		seg, addr, err := u.readOneSegment()
+		timer.Stop()
+		if err != nil || seg == nil || addr == nil {
+			return fmt.Errorf("C packet %d read: %v", i, err)
+		}
+		if uint8(seg.metadata.Protocol()) != expectedProtocols[i] || !bytes.Equal(seg.payload, expectedPayloads[i]) || seg.transport != common.PacketTransport {
+			return fmt.Errorf("C packet %d protocol/payload mismatch", i)
+		}
+		id, err := seg.SessionID()
+		if err != nil || id != sessionID {
+			return fmt.Errorf("C packet %d session mismatch", i)
+		}
+		if ss, ok := toSessionStruct(seg.metadata); ok {
+			if ss.seq != uint32(i) || ss.statusCode != 0 || int(ss.payloadLen) != len(expectedPayloads[i]) {
+				return fmt.Errorf("C packet %d session fields mismatch", i)
+			}
+		} else {
+			das, _ := toDataAckStruct(seg.metadata)
+			if das.seq != uint32(i) || das.unAckSeq != 17 || das.windowSize != 4096 || das.fragment != 0 || das.lowEntropyMode != 0 || int(das.payloadLen) != len(expectedPayloads[i]) {
+				return fmt.Errorf("C packet %d data fields mismatch", i)
+			}
+		}
+	}
+	return nil
 }
