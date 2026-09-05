@@ -42,6 +42,7 @@ static mieru_useg_node_t *copy_node(const mieru_useg_node_t *src)
     mieru_useg_node_t *n = malloc(sizeof(*n));
     if (!n) return NULL;
     *n = *src;
+    n->block = NULL; /* Never retain packet's borrowed authentication block. */
     n->payload = NULL;
     /* Wire input cannot inject local retransmission bookkeeping. */
     n->tx_count = n->ack_count = 0;

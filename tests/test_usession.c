@@ -245,7 +245,13 @@ static void test_heartbeat(void)
 static void test_lifecycle(void)
 {
     mieru_usession_t *s = session(1400,0);
-    input(s,incoming(2,0,0,0,"open"),1);
+    mieru_cipher_t borrowed = {0};
+    mieru_useg_node_t open = incoming(2,0,0,0,"open");
+    open.block = &borrowed;
+    input(s,open,1);
+    mieru_useg_node_t *copied = mieru_useg_delete_min(s->recv_queue);
+    assert(copied && copied->block == NULL); /* No borrowed cipher in owned trees. */
+    assert(mieru_useg_insert(s->recv_queue,copied,NULL));
     assert(s->state == MIERU_USESSION_ESTABLISHED && s->next_recv == 1);
     assert(mieru_useg_len(s->send_queue) == 1 && sim.count == 0);
     mieru_usession_advance(s,1);

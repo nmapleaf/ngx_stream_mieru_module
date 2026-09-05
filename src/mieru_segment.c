@@ -630,6 +630,24 @@ static size_t random_bounded(size_t bound) {
     return (size_t)(r % b);
 }
 
+int mieru_low_entropy_new_mask(uint8_t mode, uint32_t *mask) {
+    low_entropy_params_t params;
+    unsigned positions[32];
+    uint32_t result = 0;
+    if (!mask || low_entropy_params(mode, &params)) return -1;
+    for (unsigned i = 0; i < 32; i++) positions[i] = i;
+    /* Partial Fisher-Yates: sample positions without replacement. */
+    for (unsigned i = 0; i < params.half_mask_ones; i++) {
+        unsigned j = i + (unsigned)random_bounded(32u - i);
+        unsigned tmp = positions[i];
+        positions[i] = positions[j];
+        positions[j] = tmp;
+        result |= UINT32_C(1) << positions[i];
+    }
+    *mask = result;
+    return 0;
+}
+
 static void make_printable(uint8_t *out, size_t begin, size_t end) {
     size_t i;
     for (i = begin; i < end; i++) {

@@ -200,6 +200,24 @@ void mieru_cipher_nonce_user_hint(const char *username,
     mieru_wipe(&ctx, sizeof(ctx));
 }
 
+int mieru_cipher_encrypt_with_explicit_nonce(
+    const uint8_t key[MIERU_KEY_LEN], const uint8_t nonce[MIERU_NONCE_LEN],
+    const uint8_t *in, size_t inlen, uint8_t *out, size_t *outlen) {
+    static const uint8_t empty;
+    unsigned long long clen;
+    if (!key || !nonce || !out || !outlen || (!in && inlen) ||
+        inlen > SIZE_MAX - MIERU_TAG_LEN || sodium_init() < 0 ||
+        inlen > crypto_aead_xchacha20poly1305_ietf_messagebytes_max()) {
+        return -1;
+    }
+    if (crypto_aead_xchacha20poly1305_ietf_encrypt(out, &clen,
+            in ? in : &empty, inlen, NULL, 0, NULL, nonce, key) != 0) {
+        return -1;
+    }
+    *outlen = (size_t)clen;
+    return 0;
+}
+
 void mieru_cipher_clean(mieru_cipher_t *c) {
     mieru_wipe(c, sizeof(*c));
 }

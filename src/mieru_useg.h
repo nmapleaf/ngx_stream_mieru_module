@@ -3,8 +3,12 @@
 #define MIERU_USEG_H
 
 #include <stdint.h>
+#include "mieru_cipher.h"
 
 typedef struct mieru_useg_node {
+    /* 非拥有、仅在 encode_seg 同步调用期间有效、usession/树均不得保存该指针、所有权副本由注册表持有。
+     * usession input copies explicitly clear block before queue insertion. */
+    const mieru_cipher_t *block;
     uint32_t seq;
     uint8_t protocol;
     uint32_t unack_seq;

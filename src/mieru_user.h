@@ -57,4 +57,14 @@ mieru_user_t *mieru_user_try_decrypt_meta(
     const uint8_t *enc_meta, size_t len,
     uint8_t plain_meta[MIERU_USER_METADATA_LEN], mieru_cipher_t *recv_out);
 
+/* UDP discovery primitives: same hint/key-window semantics as the TCP API.
+ * try_one authenticates exactly one user (all three key windows) against a
+ * complete 72-byte nonce||metadata||tag; outputs unchanged on failure.
+ * Caller owns ordering and commits source authentication only after dispatch. */
+int mieru_user_hint_matches(const mieru_user_t *user,
+    const uint8_t nonce[MIERU_NONCE_LEN]);
+int mieru_user_try_one(mieru_user_t *user, uint64_t now,
+    const uint8_t *wire, size_t len,
+    uint8_t plain_meta[MIERU_USER_METADATA_LEN], mieru_cipher_t *recv_out);
+
 #endif /* MIERU_USER_H */

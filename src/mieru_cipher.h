@@ -47,6 +47,13 @@ int  mieru_cipher_encrypt(mieru_cipher_t *c, const uint8_t *in, size_t inlen,
 int  mieru_cipher_decrypt_with_nonce(const uint8_t key[MIERU_KEY_LEN],
                                      const uint8_t *in, size_t inlen,
                                      uint8_t *out, size_t *outlen);
+/* UDP packet 层专用：payload 复用 metadata nonce 的无状态加密，与 TCP 链式 nonce 无关。
+ * out = ciphertext || tag; caller reserves inlen+16 bytes. No cipher state
+ * is read or advanced. Returns -1 on invalid arguments/length/init failure;
+ * outlen is assigned only on success. */
+int mieru_cipher_encrypt_with_explicit_nonce(
+    const uint8_t key[MIERU_KEY_LEN], const uint8_t nonce[MIERU_NONCE_LEN],
+    const uint8_t *in, size_t inlen, uint8_t *out, size_t *outlen);
 /* hint = SHA256(username || nonce_prefix[16])[:4]，对齐 addUserHintToNonce。
  * 前置条件：strlen(username) <= MIERU_MAX_USERNAME_LEN（本 helper 不做
  * 检查，长度约束由 mieru_cipher_init 拒绝超长用户名保证）。 */

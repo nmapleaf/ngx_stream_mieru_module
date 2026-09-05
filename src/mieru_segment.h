@@ -91,6 +91,10 @@ int mieru_low_entropy_encoded_len(size_t extracted_len, uint8_t mode,
                                   size_t *encoded_len);
 int mieru_low_entropy_fragment_size(int mtu, uint8_t mode);
 
+/* 供 UDP 低熵发送复用: fresh camouflage half-mask (16/20/24/28 one-bits).
+ * Reuses the padding RNG's unbiased bounded draws. Output unchanged on error. */
+int mieru_low_entropy_new_mask(uint8_t mode, uint32_t *mask);
+
 /* Stable rng values matching pkg/rng.FixedIntV and FixedIntVH for mieru
  * AppVersion 3.36.0. NULL hint is treated as the empty string. */
 int mieru_fixed_int_v(int n, const char *hint);

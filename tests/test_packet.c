@@ -1,0 +1,877 @@
+/* UDP packet codec and dispatch regression tests. Private cache visibility
+ * follows test_usession's include-the-core convention. */
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../src/mieru_packet.h"
+#include "../src/mieru_replay_shm.h"
+
+static char trials[64][MIERU_MAX_USERNAME_LEN + 1];
+static size_t trial_count;
+static int observed_try(mieru_user_t *u, uint64_t now, const uint8_t *wire,
+    size_t len, uint8_t *plain, mieru_cipher_t *block)
+{
+    assert(trial_count < 64);
+    strcpy(trials[trial_count++], u->name);
+    return mieru_user_try_one(u, now, wire, len, plain, block);
+}
+static int fail_alloc_after = -1;
+static int allocation_fails(void)
+{
+    if (fail_alloc_after < 0) return 0;
+    if (fail_alloc_after-- == 0) { fail_alloc_after = -1; return 1; }
+    return 0;
+}
+static void *packet_malloc(size_t len)
+{ return allocation_fails() ? NULL : malloc(len); }
+static void *packet_calloc(size_t n, size_t len)
+{ return allocation_fails() ? NULL : calloc(n, len); }
+#define malloc packet_malloc
+#define calloc packet_calloc
+#define mieru_user_try_one observed_try
+#include "../src/mieru_packet.c"
+#undef mieru_user_try_one
+#undef malloc
+#undef calloc
+
+#define WALL UINT64_C(1800000000)
+#define MINUTE ((uint32_t)(WALL / 60))
+#define BUFSIZE 4096
+
+typedef struct {
+    size_t sends, ready_count, closed_count;
+    int fail_send;
+    uint8_t wire[BUFSIZE];
+    size_t len;
+    mieru_packet_addr_t dest;
+    uint32_t ready_id;
+    char ready_user[65];
+} capture_t;
+
+typedef struct {
+    mieru_packet_t *pk;
+    mieru_user_table_t *users;
+    mieru_cipher_t blocks[6];
+    capture_t cap;
+} fixture_t;
+
+static int capture_send(void *ctx, const mieru_packet_addr_t *addr,
+                        const uint8_t *wire, size_t len)
+{
+    capture_t *cap = ctx;
+    cap->sends++;
+    assert(len <= sizeof(cap->wire));
+    memcpy(cap->wire, wire, len);
+    cap->len = len;
+    cap->dest = *addr;
+    return cap->fail_send ? -1 : 0;
+}
+
+static void capture_ready(void *ctx, uint32_t id, mieru_usession_t *session,
+                          const char *user)
+{
+    capture_t *cap = ctx;
+    assert(session && mieru_usession_state(session) == MIERU_USESSION_ESTABLISHED);
+    cap->ready_count++;
+    cap->ready_id = id;
+    strcpy(cap->ready_user, user);
+}
+
+static void capture_closed(void *ctx, mieru_usession_t *session, int reason)
+{
+    capture_t *cap = ctx;
+    (void)reason;
+    assert(session); /* Callback completes before the session is freed. */
+    cap->closed_count++;
+}
+
+static mieru_packet_addr_t address(unsigned last, unsigned port)
+{
+    mieru_packet_addr_t a = { .family = 4, .ip = {192, 0, 2, 0}, .port = (uint16_t)port };
+    a.ip[3] = (uint8_t)last;
+    return a;
+}
+
+static void fixture_init(fixture_t *f)
+{
+    memset(f, 0, sizeof(*f));
+    f->users = mieru_user_table_new(NULL, 0);
+    assert(f->users);
+    uint8_t salts[3][32];
+    mieru_time_salts(WALL, salts);
+    for (unsigned i = 0; i < 6; i++) {
+        char name[16];
+        uint8_t cred[32], key[32];
+        memset(cred, (int)i + 1, sizeof(cred));
+        snprintf(name, sizeof(name), "user%u", i);
+        assert(!mieru_user_table_add(f->users, name, cred));
+        mieru_derive_key(cred, salts[1], key);
+        assert(!mieru_cipher_init(&f->blocks[i], key, name));
+    }
+    mieru_packet_config_t cfg = {
+        .mtu = 1500, .users = f->users, .send = capture_send,
+        .ready = capture_ready, .ctx = &f->cap,
+        .session = { .low_entropy_enabled = 1, .low_entropy_mode = 1,
+                     .low_entropy_mask_rotation = 16,
+                     .closed = capture_closed, .ctx = &f->cap }
+    };
+    f->pk = mieru_packet_new(&cfg);
+    assert(f->pk);
+    mieru_packet_set_time(f->pk, 0, WALL);
+    trial_count = 0;
+}
+
+static void fixture_free(fixture_t *f)
+{
+    mieru_packet_free(f->pk);
+    mieru_user_table_free(f->users);
+    for (size_t i = 0; i < 6; i++) mieru_cipher_clean(&f->blocks[i]);
+}
+
+static mieru_useg_node_t node(uint8_t protocol, uint32_t id,
+                             const mieru_cipher_t *block)
+{
+    mieru_useg_node_t n = {0};
+    n.protocol = protocol;
+    n.session_id = id;
+    n.window_size = 42;
+    n.block = block;
+    return n;
+}
+
+static void payload(mieru_useg_node_t *n, uint8_t *bytes, size_t len)
+{
+    n->payload = bytes;
+    n->payload_len = (uint32_t)len;
+    n->wire_payload_len = (uint16_t)len;
+    if (low_entropy(n->protocol)) {
+        size_t wire;
+        assert(!mieru_low_entropy_encoded_len(len, n->low_entropy_mode, &wire));
+        n->wire_payload_len = (uint16_t)wire;
+        n->extracted_payload_len = (uint16_t)len;
+    }
+}
+
+static size_t encode(fixture_t *f, const mieru_useg_node_t *n, uint8_t *wire)
+{
+    ptrdiff_t len = mieru_packet_encode_seg(f->pk, n, wire, BUFSIZE);
+    assert(len >= 72);
+    return (size_t)len;
+}
+
+static int inject(fixture_t *f, mieru_useg_node_t *n, mieru_packet_addr_t addr,
+                  int64_t now)
+{
+    uint8_t wire[BUFSIZE];
+    size_t len = encode(f, n, wire);
+    trial_count = 0;
+    return mieru_packet_input(f->pk, wire, len, &addr, now, WALL);
+}
+
+static void test_construction(void)
+{
+    mieru_packet_config_t cfg = {0};
+    assert(mieru_packet_new(NULL) == NULL);
+    assert(mieru_packet_new(&cfg) == NULL);
+    cfg.mtu = 1500;
+    mieru_packet_t *pk = mieru_packet_new(&cfg);
+    assert(pk != NULL);
+    assert(mieru_packet_session_count(pk) == 0);
+    assert(mieru_packet_next_deadline_us(pk) == INT64_MAX);
+    assert(!mieru_packet_session(pk, 1));
+    assert(!mieru_packet_session_user(pk, 1));
+    mieru_packet_sweep(pk, 60000001);
+    assert(mieru_packet_session_count(pk) == 0);
+    mieru_packet_free(pk);
+    mieru_packet_free(NULL);
+    cfg.mtu = 65536;
+    assert(!mieru_packet_new(&cfg));
+    cfg.mtu = 1500;
+    cfg.session.low_entropy_enabled = 1;
+    assert(!mieru_packet_new(&cfg));
+}
+
+static void test_roundtrip(void)
+{
+    fixture_t f;
+    fixture_init(&f);
+    uint8_t bytes[513], wire[BUFSIZE], second[BUFSIZE], meta[32];
+    for (size_t i = 0; i < sizeof(bytes); i++) bytes[i] = (uint8_t)(i * 37);
+    for (uint8_t p = 2; p <= 11; p++) {
+        for (unsigned length_case = 0; length_case < 3; length_case++) {
+            if (low_entropy(p) && !length_case) continue;
+            mieru_useg_node_t n = node(p, 0x12345678, &f.blocks[0]);
+            n.seq = 0x99887766;
+            n.unack_seq = 123;
+            n.fragment = 7;
+            n.status_code = 1;
+            n.low_entropy_mode = 1;
+            n.low_entropy_mask_rotation = 16;
+            payload(&n, bytes, length_case == 0 ? 0 : length_case == 1 ? 1 : sizeof(bytes));
+            mieru_useg_node_t before = n, decoded;
+            size_t len = encode(&f, &n, wire), mlen;
+            assert(!memcmp(&n, &before, sizeof(n)));
+            assert(!mieru_cipher_decrypt_with_nonce(f.blocks[0].key, wire, 72, meta, &mlen));
+            assert(mlen == 32 && meta[0] == p);
+            size_t prefix = session_protocol(p) ? 0 : meta[21];
+            size_t suffix = session_protocol(p) ? meta[17] : meta[24];
+            assert(len == 72 + prefix + (n.payload_len ? n.wire_payload_len + 16u : 0u) + suffix);
+            assert(prefix <= 255 && suffix <= 255 && len <= 1500);
+            assert(!mieru_packet_decode_seg(&f.blocks[0], wire, len, MINUTE, &decoded));
+            assert(decoded.protocol == p && decoded.session_id == n.session_id);
+            assert(decoded.seq == n.seq && decoded.payload_len == n.payload_len);
+            assert(decoded.wire_payload_len == n.wire_payload_len);
+            assert(!decoded.block);
+            if (n.payload_len) assert(!memcmp(decoded.payload, bytes, n.payload_len));
+            if (data_protocol(p)) {
+                assert(decoded.unack_seq == n.unack_seq && decoded.window_size == 42);
+                assert(decoded.fragment == 7);
+            } else assert(decoded.status_code == 1);
+            free(decoded.payload);
+            (void)encode(&f, &n, second);
+            assert(memcmp(wire, second, 24)); /* Fresh metadata nonce. */
+        }
+    }
+    /* All LE modes and both rotation encodings including a short last chunk. */
+    for (uint8_t mode = 1; mode <= 4; mode++) {
+        for (unsigned r = 0; r < 3; r++) {
+            mieru_useg_node_t n = node(10, 2, &f.blocks[1]), decoded;
+            n.low_entropy_mode = mode;
+            n.low_entropy_mask_rotation = r == 0 ? 0 : r == 1 ? 15 : 240;
+            payload(&n, bytes, 33);
+            size_t len = encode(&f, &n, wire);
+            assert(!mieru_packet_decode_seg(&f.blocks[1], wire, len, MINUTE, &decoded));
+            assert(decoded.payload_len == 33 && !memcmp(decoded.payload, bytes, 33));
+            free(decoded.payload);
+        }
+    }
+    fixture_free(&f);
+}
+
+/* Build malformed but authentically encrypted metadata, preserving body nonce. */
+static void rewrite_meta(const mieru_cipher_t *b, uint8_t *wire, uint8_t meta[32])
+{
+    size_t n;
+    assert(!mieru_cipher_encrypt_with_explicit_nonce(b->key, wire,
+            meta, 32, wire + 24, &n));
+    assert(n == 48);
+}
+
+static void reject_unchanged(const mieru_cipher_t *b, uint8_t *wire, size_t len)
+{
+    mieru_useg_node_t out, before;
+    memset(&out, 0x5a, sizeof(out));
+    before = out;
+    assert(mieru_packet_decode_seg(b, wire, len, MINUTE, &out) == -1);
+    assert(!memcmp(&out, &before, sizeof(out)));
+}
+
+static void test_strict_validation(void)
+{
+    fixture_t f;
+    fixture_init(&f);
+    uint8_t wire[BUFSIZE], saved[BUFSIZE], meta[32], data[17] = "authenticated";
+    for (unsigned pcase = 0; pcase < 3; pcase++) {
+        uint8_t p = pcase == 0 ? 2 : pcase == 1 ? 6 : 10;
+        mieru_useg_node_t n = node(p, 1, &f.blocks[0]);
+        n.low_entropy_mode = 1;
+        payload(&n, data, sizeof(data));
+        size_t len = encode(&f, &n, wire), got;
+        memcpy(saved, wire, len);
+        for (size_t i = 0; i < 72; i++) reject_unchanged(&f.blocks[0], wire, i);
+        reject_unchanged(&f.blocks[0], wire, len - 1);
+        wire[len] = 0;
+        reject_unchanged(&f.blocks[0], wire, len + 1);
+        assert(!mieru_cipher_decrypt_with_nonce(f.blocks[0].key, wire, 72, meta, &got));
+        meta[session_protocol(p) ? 17 : 24] ^= 1;
+        rewrite_meta(&f.blocks[0], wire, meta);
+        reject_unchanged(&f.blocks[0], wire, len);
+        memcpy(wire, saved, len);
+        assert(!mieru_cipher_decrypt_with_nonce(f.blocks[0].key, wire, 72, meta, &got));
+        size_t prefix = session_protocol(p) ? 0 : meta[21];
+        /* Authenticated metadata, invalid payload tag. */
+        wire[72 + prefix + n.wire_payload_len] ^= 1;
+        reject_unchanged(&f.blocks[0], wire, len);
+        memcpy(wire, saved, len);
+        wire[24] ^= 1;
+        reject_unchanged(&f.blocks[0], wire, len);
+        memcpy(wire, saved, len);
+        meta[0] = 255;
+        rewrite_meta(&f.blocks[0], wire, meta);
+        reject_unchanged(&f.blocks[0], wire, len);
+        memcpy(wire, saved, len);
+        assert(!mieru_cipher_decrypt_with_nonce(f.blocks[0].key, wire, 72, meta, &got));
+        memset(meta + 2, 0, 4); /* stale minute */
+        rewrite_meta(&f.blocks[0], wire, meta);
+        reject_unchanged(&f.blocks[0], wire, len);
+    }
+    /* Empty payload has no AEAD tag, and still requires exact suffix length. */
+    for (uint8_t p = 2; p <= 8; p += 6) {
+        mieru_useg_node_t n = node(p, 1, &f.blocks[0]);
+        size_t len = encode(&f, &n, wire);
+        wire[len] = 0;
+        reject_unchanged(&f.blocks[0], wire, len + 1);
+        size_t got;
+        assert(!mieru_cipher_decrypt_with_nonce(f.blocks[0].key, wire, 72, meta, &got));
+        if (p == 8) {
+            meta[21] = 255;
+            rewrite_meta(&f.blocks[0], wire, meta);
+            reject_unchanged(&f.blocks[0], wire, 72); /* prefix beyond remaining */
+        }
+    }
+    /* LE metadata errors must reject before attempting body decoding. */
+    mieru_useg_node_t n = node(10, 1, &f.blocks[0]);
+    n.low_entropy_mode = 1;
+    payload(&n, data, sizeof(data));
+    size_t len = encode(&f, &n, saved), got;
+    const unsigned bad_offsets[] = {1, 22, 23, 25, 29, 30, 31};
+    for (size_t i = 0; i < sizeof(bad_offsets)/sizeof(bad_offsets[0]); i++) {
+        memcpy(wire, saved, len);
+        assert(!mieru_cipher_decrypt_with_nonce(f.blocks[0].key, wire, 72, meta, &got));
+        meta[bad_offsets[i]] ^= 0x80;
+        if (bad_offsets[i] == 31) meta[31] = 17;
+        rewrite_meta(&f.blocks[0], wire, meta);
+        reject_unchanged(&f.blocks[0], wire, len);
+    }
+    /* Corrupt one padding bit inside LE ciphertext, leaving AEAD tag intact. */
+    memcpy(wire, saved, len);
+    assert(!mieru_cipher_decrypt_with_nonce(f.blocks[0].key, wire, 72, meta, &got));
+    mieru_data_meta_t dm;
+    assert(!mieru_data_meta_unmarshal(meta, MINUTE, &dm));
+    unsigned bit = 0;
+    while (dm.le_mask & (UINT32_C(1) << bit)) bit++;
+    wire[72 + dm.prefix_len + 7 - bit / 8] ^= (uint8_t)(1u << (bit % 8));
+    reject_unchanged(&f.blocks[0], wire, len);
+    /* Empty LE is legal on decode, unlike prepare/send's positive-length guard. */
+    dm.payload_len = dm.le_extracted_len = 0;
+    dm.prefix_len = dm.suffix_len = 0;
+    mieru_data_meta_marshal(&dm, meta);
+    rewrite_meta(&f.blocks[0], wire, meta);
+    mieru_useg_node_t empty;
+    assert(!mieru_packet_decode_seg(&f.blocks[0], wire, 72, MINUTE, &empty));
+    assert(!empty.payload && !empty.payload_len);
+    fixture_free(&f);
+}
+
+static void test_encode_limits_and_block_selection(void)
+{
+    fixture_t f;
+    fixture_init(&f);
+    uint8_t data[1412] = {1}, wire[BUFSIZE], before[BUFSIZE];
+    mieru_useg_node_t n = node(6, 99, &f.blocks[0]);
+    payload(&n, data, sizeof(data));
+    assert(encode(&f, &n, wire) == 1500); /* maxPadding = 0 at fragment capacity */
+    memset(wire, 0xa5, sizeof(wire));
+    memcpy(before, wire, sizeof(wire));
+    assert(mieru_packet_encode_seg(f.pk, &n, wire, 1499) == -1);
+    assert(!memcmp(wire, before, sizeof(wire)));
+    n.block = NULL;
+    assert(mieru_packet_encode_seg(f.pk, &n, wire, sizeof(wire)) == -1);
+    n.block = &f.blocks[0];
+    n.protocol = 0;
+    assert(mieru_packet_encode_seg(f.pk, &n, wire, sizeof(wire)) == -1);
+    n.protocol = 2;
+    assert(mieru_packet_encode_seg(f.pk, &n, wire, sizeof(wire)) == -1);
+    n.protocol = 10;
+    n.low_entropy_mode = 1;
+    payload(&n, data, 704);
+    size_t boundary_len = encode(&f, &n, wire);
+    assert(boundary_len >= 1496 && boundary_len <= 1500); /* <=4 bytes padding */
+    payload(&n, data, 708);
+    assert(mieru_packet_encode_seg(f.pk, &n, wire, sizeof(wire)) == -1);
+    payload(&n, data, 13);
+    n.extracted_payload_len++;
+    assert(mieru_packet_encode_seg(f.pk, &n, wire, sizeof(wire)) == -1);
+    n.extracted_payload_len--;
+    n.wire_payload_len++;
+    assert(mieru_packet_encode_seg(f.pk, &n, wire, sizeof(wire)) == -1);
+    n.wire_payload_len--;
+    n.low_entropy_mask_rotation = 17;
+    assert(mieru_packet_encode_seg(f.pk, &n, wire, sizeof(wire)) == -1);
+    n = node(10, 1, &f.blocks[0]);
+    n.low_entropy_mode = 1;
+    assert(mieru_packet_encode_seg(f.pk, &n, wire, sizeof(wire)) == -1);
+    /* Registry block fallback and explicit block precedence. */
+    mieru_useg_node_t open = node(2, 42, &f.blocks[0]);
+    assert(inject(&f, &open, address(1, 1000), 0) == 1);
+    n = node(4, 42, NULL);
+    size_t len = encode(&f, &n, wire);
+    mieru_useg_node_t decoded;
+    assert(!mieru_packet_decode_seg(&f.blocks[0], wire, len, MINUTE, &decoded));
+    free(decoded.payload);
+    n.block = &f.blocks[1];
+    len = encode(&f, &n, wire);
+    reject_unchanged(&f.blocks[0], wire, len);
+    assert(!mieru_packet_decode_seg(&f.blocks[1], wire, len, MINUTE, &decoded));
+    free(decoded.payload);
+    fixture_free(&f);
+}
+
+static void test_dispatch_and_migration(void)
+{
+    fixture_t f;
+    fixture_init(&f);
+    mieru_packet_addr_t a = address(1, 1234), moved = address(1, 4321);
+    uint8_t key[16], buf[32], data[] = "hello", wire[BUFSIZE];
+    size_t ids[4];
+    source_key(&a, key);
+    mieru_useg_node_t n = node(2, 0, &f.blocks[2]);
+    assert(inject(&f, &n, a, 0) == 0);
+    assert(!cache_lookup(f.pk, key, 0, ids));
+    n.session_id = 5;
+    payload(&n, data, sizeof(data));
+    assert(inject(&f, &n, a, 0) == 1);
+    assert(f.cap.ready_count == 1 && f.cap.ready_id == 5);
+    assert(!strcmp(f.cap.ready_user, "user2"));
+    assert(mieru_packet_session_count(f.pk) == 1);
+    assert(!strcmp(mieru_packet_session_user(f.pk, 5), "user2"));
+    assert(cache_lookup(f.pk, key, 0, ids) == 1 && ids[0] == 3);
+    mieru_usession_t *session = mieru_packet_session(f.pk, 5);
+    assert(mieru_usession_read(session, buf, sizeof(buf)) == sizeof(data));
+    assert(!memcmp(buf, data, sizeof(data)));
+    mieru_packet_advance(f.pk, 0, WALL);
+    assert(f.cap.sends >= 1 && same_addr(&f.cap.dest, &a));
+    size_t sent = f.cap.sends;
+    /* Duplicate ID is ignored and never refreshes cache, even under another user. */
+    n.block = &f.blocks[1];
+    assert(inject(&f, &n, moved, 1000000) == 0);
+    assert(f.cap.ready_count == 1 && f.cap.sends == sent);
+    assert(cache_lookup(f.pk, key, 1, ids) == 1 && ids[0] == 3);
+    /* Existing-address metadata trials bypass discovery, even hint mandatory. */
+    n = node(8, 5, &f.blocks[2]);
+    f.pk->cfg.hint_mandatory = 1;
+    assert(inject(&f, &n, a, 2000000) == 1 && trial_count == 0);
+    f.pk->cfg.hint_mandatory = 0;
+    /* Fresh packet after NAT migration: cache decrypts, response stays old addr. */
+    n = node(6, 5, &f.blocks[2]);
+    n.seq = 1;
+    payload(&n, data, sizeof(data));
+    assert(inject(&f, &n, moved, 3000000) == 1);
+    assert(trial_count == 1 && !strcmp(trials[0], "user2"));
+    assert(mieru_usession_read(session, buf, sizeof(buf)) == sizeof(data));
+    mieru_packet_advance(f.pk, 3000000, WALL);
+    assert(f.cap.sends > sent && same_addr(&f.cap.dest, &a));
+    assert(same_addr(&lookup(f.pk, 5)->remote, &a));
+    /* Unknown data/ACK -> closeSessionRequest, ID and unAckSeq echoed. */
+    n = node(8, 900, &f.blocks[3]);
+    n.unack_seq = 77;
+    assert(inject(&f, &n, moved, 4000000) == 1);
+    mieru_useg_node_t decoded;
+    assert(!mieru_packet_decode_seg(&f.blocks[3], f.cap.wire, f.cap.len, MINUTE, &decoded));
+    assert(decoded.protocol == 4 && decoded.session_id == 900 && decoded.seq == 77);
+    assert(!decoded.status_code && !decoded.payload_len);
+    free(decoded.payload);
+    assert(same_addr(&f.cap.dest, &moved));
+    assert(cache_lookup(f.pk, key, 4, ids) == 1 && ids[0] == 3);
+    sent = f.cap.sends;
+    n.protocol = 4;
+    assert(inject(&f, &n, moved, 5000000) == 0);
+    assert(f.cap.sends == sent);
+    /* Wrong direction is rejected for discovery, before new-session cache record. */
+    const uint8_t wrong[] = {3, 7, 9, 11};
+    for (size_t i = 0; i < sizeof(wrong); i++) {
+        n = node(wrong[i], 901, &f.blocks[4]);
+        if (low_entropy(n.protocol)) { n.low_entropy_mode = 1; payload(&n, data, sizeof(data)); }
+        assert(inject(&f, &n, moved, 5000000) == 0);
+    }
+    assert(!mieru_packet_session(f.pk, 901));
+    assert(cache_lookup(f.pk, key, 5, ids) == 1 && ids[0] == 3);
+    /* Unknown protocol authenticated metadata still cannot dispatch. */
+    n = node(8, 902, &f.blocks[4]);
+    size_t len = encode(&f, &n, wire), got;
+    uint8_t meta[32];
+    assert(!mieru_cipher_decrypt_with_nonce(f.blocks[4].key, wire, 72, meta, &got));
+    meta[0] = 255;
+    rewrite_meta(&f.blocks[4], wire, meta);
+    assert(!mieru_packet_input(f.pk, wire, len, &moved, 5000000, WALL));
+    /* Known close request is delivered and emits response; sweep removes it. */
+    n = node(4, 5, &f.blocks[2]);
+    assert(inject(&f, &n, moved, 6000000) == 1);
+    assert(mieru_usession_state(session) == MIERU_USESSION_CLOSED);
+    assert(!mieru_packet_decode_seg(&f.blocks[2], f.cap.wire, f.cap.len, MINUTE, &decoded));
+    assert(decoded.protocol == 5);
+    free(decoded.payload);
+    assert(same_addr(&f.cap.dest, &a));
+    mieru_packet_sweep(f.pk, 6000000);
+    assert(!mieru_packet_session_count(f.pk));
+    fixture_free(&f);
+}
+
+static void noop_lock(void *ctx) { (void)ctx; }
+
+static void test_replay_matrix(void)
+{
+    const size_t shm_size = 128 * 1024;
+    void *memory = malloc(shm_size);
+    assert(memory && !mieru_replay_shm_format(memory, shm_size, 360, 1));
+    mieru_replay_lock_t locks[MIERU_REPLAY_SHM_SHARDS];
+    for (size_t i = 0; i < MIERU_REPLAY_SHM_SHARDS; i++)
+        locks[i] = (mieru_replay_lock_t){NULL, noop_lock, noop_lock};
+    mieru_replay_shm_t *table = mieru_replay_shm_open(memory, shm_size, locks);
+    assert(table);
+    mieru_replay_shm_set_default(table);
+    fixture_t f;
+    fixture_init(&f);
+    mieru_packet_addr_t a = address(10, 1000), b = address(10, 1001), c = address(11, 1000);
+    uint8_t wire[BUFSIZE], bad[BUFSIZE];
+    mieru_useg_node_t n = node(8, 777, &f.blocks[0]);
+    size_t len = encode(&f, &n, wire);
+    /* short packet does NOT poison replay, even received from another address. */
+    assert(!mieru_packet_input(f.pk, wire, 71, &b, 0, WALL));
+    assert(mieru_packet_input(f.pk, wire, len, &a, 0, WALL) == 1);
+    assert(mieru_packet_input(f.pk, wire, len, &a, 0, WALL) == 1); /* same tag */
+    size_t sent = f.cap.sends;
+    trial_count = 0;
+    assert(!mieru_packet_input(f.pk, wire, len, &b, 0, WALL));
+    assert(trial_count == 1); /* dup did not skip metadata authentication */
+    assert(f.cap.sends == sent);
+    assert(!mieru_packet_input(f.pk, wire, len, &c, 0, WALL));
+    memcpy(bad, wire, len);
+    bad[30] ^= 1;
+    trial_count = 0;
+    assert(!mieru_packet_input(f.pk, bad, len, &b, 0, WALL)); /* dup + failure */
+    assert(trial_count == 6 && f.cap.sends == sent);
+    /* Failed authentication is still recorded before decrypt. Reuse that nonce
+     * with its original valid ciphertext from a different address -> dup drop. */
+    len = encode(&f, &n, wire);
+    memcpy(bad, wire, len); bad[30] ^= 1;
+    trial_count = 0;
+    assert(!mieru_packet_input(f.pk, bad, len, &a, 0, WALL)); /* !dup + failure */
+    assert(trial_count == 6);
+    assert(!mieru_packet_input(f.pk, wire, len, &b, 0, WALL));
+    assert(mieru_packet_input(f.pk, wire, len, &a, 0, WALL) == 1);
+    mieru_replay_shm_set_default(NULL);
+    assert(mieru_packet_input(f.pk, wire, len, &b, 0, WALL) == 1);
+    fixture_free(&f);
+    mieru_replay_shm_close(table);
+    free(memory);
+}
+
+static void test_cache_mru_ttl_and_order(void)
+{
+    fixture_t f;
+    fixture_init(&f);
+    mieru_packet_addr_t a = address(22, 1000);
+    uint8_t key[16], wire[BUFSIZE];
+    size_t ids[4];
+    source_key(&a, key);
+    /* Genuine successful opens are the sole production recording path. */
+    for (unsigned i = 0; i < 5; i++) {
+        mieru_useg_node_t n = node(2, i + 1, &f.blocks[i]);
+        a.port++;
+        assert(inject(&f, &n, a, (int64_t)i * 1000000) == 1);
+    }
+    assert(cache_lookup(f.pk, key, 4, ids) == 4);
+    for (size_t i = 0; i < 4; i++) assert(ids[i] == 5 - i);
+    /* Refresh user1 on another source port moves its identity to MRU. */
+    mieru_useg_node_t n = node(2, 20, &f.blocks[1]);
+    a.port++;
+    assert(inject(&f, &n, a, 5000000) == 1);
+    assert(cache_lookup(f.pk, key, 5, ids) == 4);
+    assert(ids[0] == 2 && ids[1] == 5 && ids[2] == 4 && ids[3] == 3);
+    assert(cache_lookup(f.pk, key, 602, ids) == 3); /* user2 tick2 expired exactly */
+    assert(cache_lookup(f.pk, key, 604, ids) == 1 && ids[0] == 2);
+    assert(!cache_lookup(f.pk, key, 605, ids));
+    /* Candidate phase trace with valid hint for uncached user0 but bad key:
+     * registry hint(user0), cached nonhint(1,4,3,2), registry nonhint(user5).
+     * Distinct keys ensure every asserted trial must actually run. */
+    n = node(8, 999, &f.blocks[0]);
+    size_t len = encode(&f, &n, wire);
+    wire[24] ^= 1;
+    a.port++;
+    trial_count = 0;
+    assert(!mieru_packet_input(f.pk, wire, len, &a, 5000000, WALL));
+    const char *expected[] = {"user0", "user1", "user4", "user3", "user2", "user5"};
+    assert(trial_count == 6);
+    for (size_t i = 0; i < 6; i++) assert(!strcmp(trials[i], expected[i]));
+    /* Cached hint is phase1 and is not retried in registry hint/fallback. */
+    n.block = &f.blocks[3];
+    len = encode(&f, &n, wire); wire[24] ^= 1;
+    trial_count = 0;
+    assert(!mieru_packet_input(f.pk, wire, len, &a, 5000000, WALL));
+    const char *expected2[] = {"user3", "user1", "user4", "user2", "user0", "user5"};
+    assert(trial_count == 6);
+    for (size_t i = 0; i < 6; i++) assert(!strcmp(trials[i], expected2[i]));
+    f.pk->cfg.hint_mandatory = 1;
+    trial_count = 0;
+    assert(!mieru_packet_input(f.pk, wire, len, &a, 5000000, WALL));
+    assert(trial_count == 1 && !strcmp(trials[0], "user3"));
+    f.pk->cfg.hint_mandatory = 0;
+    /* No-hint ciphertext authenticates from cached fallback in MRU order. */
+    mieru_cipher_t nohint = f.blocks[4]; nohint.username[0] = 0;
+    n.block = &nohint;
+    assert(inject(&f, &n, a, 5000000) == 1);
+    assert(trial_count == 2 && !strcmp(trials[0], "user1") && !strcmp(trials[1], "user4"));
+    /* Data has not refreshed any TTL, including a successful cached decrypt. */
+    assert(!cache_lookup(f.pk, key, 605, ids));
+    /* Wraparound-safe TTL and per-user expiry (white-box clock boundary). */
+    cache_record(f.pk, key, 6, UINT32_MAX - 10);
+    assert(cache_lookup(f.pk, key, 5, ids) == 1 && ids[0] == 6);
+    assert(cache_lookup(f.pk, key, 588, ids) == 1);
+    assert(!cache_lookup(f.pk, key, 589, ids));
+    /* Direct-map collision replaces the whole bucket, not another source user. */
+    uint8_t collision[16];
+    memcpy(collision, key, 16);
+    unsigned candidate;
+    for (candidate = 1; candidate < 100000; candidate++) {
+        collision[0] = (uint8_t)candidate;
+        collision[1] = (uint8_t)(candidate >> 8);
+        collision[2] = (uint8_t)(candidate >> 16);
+        if (memcmp(collision, key, 16) &&
+            (source_hash(collision) & 4095) == (source_hash(key) & 4095)) break;
+    }
+    assert(candidate < 100000);
+    cache_record(f.pk, collision, 2, 10);
+    assert(!cache_lookup(f.pk, key, 10, ids));
+    assert(cache_lookup(f.pk, collision, 10, ids) == 1 && ids[0] == 2);
+    fixture_free(&f);
+}
+
+static void test_addresses_and_sweep(void)
+{
+    fixture_t f;
+    fixture_init(&f);
+    mieru_packet_addr_t a = address(1, 80), mapped = {.family = 6, .port = 80}, canonical;
+    mapped.ip[10] = mapped.ip[11] = 255;
+    memcpy(mapped.ip + 12, a.ip, 4);
+    assert(!canonical_addr(&mapped, &canonical) && same_addr(&a, &canonical));
+    assert(address_tag(&a) == address_tag(&canonical));
+    uint8_t key[16], other[16];
+    source_key(&a, key); source_key(&canonical, other);
+    assert(!memcmp(key, other, 16));
+    mieru_packet_addr_t ipv6 = {.family = 6, .ip = {0x20,1,0xd,0xb8}, .port = 1, .zone = 2};
+    canonical = ipv6; canonical.zone = 3;
+    assert(!same_addr(&ipv6, &canonical));
+    assert(address_tag(&ipv6) != address_tag(&canonical));
+    source_key(&ipv6, key); source_key(&canonical, other);
+    assert(!memcmp(key, other, 16));
+    for (uint32_t i = 1; i <= 3; i++) {
+        mieru_useg_node_t n = node(2, i, &f.blocks[0]);
+        a.port++;
+        assert(inject(&f, &n, a, 0) == 1);
+    }
+    mieru_useg_node_t ack = node(8, 3, &f.blocks[0]);
+    assert(inject(&f, &ack, a, 30000000) == 1);
+    mieru_usession_t *closed_session = mieru_packet_session(f.pk, 1);
+    mieru_useg_node_t close = node(5, 1, &f.blocks[0]);
+    assert(inject(&f, &close, a, 30000000) == 1);
+    assert(mieru_usession_state(closed_session) == MIERU_USESSION_CLOSED);
+    assert(f.cap.closed_count == 1);
+    size_t sent = f.cap.sends;
+    mieru_packet_sweep(f.pk, 60000000);
+    assert(f.cap.closed_count == 1 && f.cap.sends == sent);
+    assert(!mieru_packet_session(f.pk, 1));
+    assert(mieru_packet_session_count(f.pk) == 2); /* strict > not >= */
+    mieru_packet_sweep(f.pk, 60000001);
+    assert(!mieru_packet_session(f.pk, 2));
+    assert(mieru_packet_session(f.pk, 3));
+    assert(f.cap.closed_count == 2 && f.cap.sends == sent);
+    mieru_packet_sweep(f.pk, 90000000);
+    assert(mieru_packet_session_count(f.pk) == 1);
+    mieru_packet_sweep(f.pk, 90000001);
+    assert(!mieru_packet_session_count(f.pk));
+    assert(f.cap.closed_count == 3 && f.cap.sends == sent);
+    mieru_packet_sweep(f.pk, 100000000);
+    assert(f.cap.closed_count == 3);
+    fixture_free(&f);
+}
+
+static void test_discovery_commit_guards(void)
+{
+    fixture_t f;
+    fixture_init(&f);
+    mieru_packet_addr_t a = address(99, 5000);
+    uint8_t key[16], wire[BUFSIZE], bytes[] = "body";
+    size_t ids[4];
+    source_key(&a, key);
+    mieru_useg_node_t n = node(2, 400, &f.blocks[0]);
+    payload(&n, bytes, sizeof(bytes));
+    size_t len = encode(&f, &n, wire);
+    wire[72 + n.wire_payload_len] ^= 1; /* payload tag, not metadata tag */
+    trial_count = 0;
+    assert(!mieru_packet_input(f.pk, wire, len, &a, 0, WALL));
+    assert(trial_count == 1 && !cache_lookup(f.pk, key, 0, ids));
+    assert(!f.cap.ready_count && !mieru_packet_session_count(f.pk));
+    len = encode(&f, &n, wire);
+    assert(!mieru_packet_input(f.pk, wire, len - 1, &a, 0, WALL));
+    assert(!cache_lookup(f.pk, key, 0, ids));
+    /* Existing-session decryption has no Authentication to commit: opening a
+     * second ID on the same exact address must not refresh the source tick. */
+    assert(inject(&f, &n, a, 0) == 1);
+    n.session_id++;
+    assert(inject(&f, &n, a, 1000000) == 1 && trial_count == 0);
+    assert(cache_lookup(f.pk, key, 599, ids) == 1);
+    assert(!cache_lookup(f.pk, key, 600, ids));
+    /* Expired cache still discovers from the registry, not a hard deny. */
+    a.port++;
+    n.session_id++;
+    assert(inject(&f, &n, a, 600000000) == 1 && trial_count == 1);
+    assert(cache_lookup(f.pk, key, 600, ids) == 1);
+    /* Cache identity cannot beat a matching hint on shared credentials. */
+    mieru_packet_free(f.pk);
+    mieru_user_table_t *shared = mieru_user_table_new(NULL, 0);
+    assert(shared);
+    assert(!mieru_user_table_add(shared, "user0", f.users->users[0].hashed_password));
+    assert(!mieru_user_table_add(shared, "alias", f.users->users[0].hashed_password));
+    mieru_packet_config_t cfg = {.mtu = 1500, .users = shared};
+    f.pk = mieru_packet_new(&cfg);
+    assert(f.pk);
+    mieru_packet_set_time(f.pk, 0, WALL);
+    cache_record(f.pk, key, 2, 0); /* cached nonhint alias shares user0 key */
+    n = node(8, 1, &f.blocks[0]);
+    len = encode(&f, &n, wire);
+    uint8_t plain[32];
+    mieru_cipher_t winner;
+    trial_count = 0;
+    assert(discover(f.pk, key, wire, plain, &winner) == 1);
+    assert(trial_count == 1 && !strcmp(winner.username, "user0"));
+    mieru_cipher_clean(&winner);
+    /* If the hint is alias instead, the cached hint warm path wins. */
+    mieru_cipher_t alias = f.blocks[0];
+    strcpy(alias.username, "alias"); n.block = &alias;
+    len = encode(&f, &n, wire);
+    trial_count = 0;
+    assert(discover(f.pk, key, wire, plain, &winner) == 2);
+    assert(trial_count == 1 && !strcmp(winner.username, "alias"));
+    mieru_cipher_clean(&winner);
+    fixture_free(&f);
+    mieru_user_table_free(shared);
+}
+
+static void test_low_entropy_output_and_helpers(void)
+{
+    fixture_t f;
+    fixture_init(&f);
+    uint8_t bytes[80], wire[BUFSIZE];
+    memset(bytes, 0x73, sizeof(bytes));
+    mieru_packet_addr_t a = address(20, 4000);
+    mieru_useg_node_t n = node(2, 10, &f.blocks[0]);
+    assert(inject(&f, &n, a, 0) == 1);
+    mieru_packet_advance(f.pk, 0, WALL);
+    n = node(10, 10, &f.blocks[0]);
+    n.seq = 1; n.low_entropy_mode = 1;
+    payload(&n, bytes, sizeof(bytes));
+    assert(inject(&f, &n, a, 1000) == 1);
+    mieru_packet_advance(f.pk, 1000, WALL);
+    mieru_usession_t *s = mieru_packet_session(f.pk, 10);
+    assert(mieru_usession_write(s, bytes, sizeof(bytes), 2000) == sizeof(bytes));
+    mieru_packet_advance(f.pk, 2000, WALL);
+    mieru_useg_node_t decoded;
+    assert(!mieru_packet_decode_seg(&f.blocks[0], f.cap.wire, f.cap.len, MINUTE, &decoded));
+    assert(decoded.protocol == 11 && decoded.payload_len == sizeof(bytes));
+    assert(decoded.low_entropy_mode == 1 && decoded.low_entropy_mask_rotation == 16);
+    assert(!memcmp(decoded.payload, bytes, sizeof(bytes)));
+    free(decoded.payload);
+    /* Unknown normal/LE data retains the R3 close response path. */
+    for (uint8_t p = 6; p <= 10; p += 4) {
+        n.protocol = p; n.session_id = 99; n.unack_seq = 0x87654321;
+        payload(&n, bytes, sizeof(bytes));
+        assert(inject(&f, &n, a, 2000) == 1);
+        assert(!mieru_packet_decode_seg(&f.blocks[0], f.cap.wire, f.cap.len, MINUTE, &decoded));
+        assert(decoded.protocol == 4 && decoded.seq == 0x87654321 && decoded.session_id == 99);
+        free(decoded.payload);
+    }
+    /* Helper validation and fresh masks with the exact required popcount. */
+    uint32_t mask = 123;
+    assert(mieru_low_entropy_new_mask(0, &mask) == -1 && mask == 123);
+    assert(mieru_low_entropy_new_mask(5, &mask) == -1 && mask == 123);
+    assert(mieru_low_entropy_new_mask(1, NULL) == -1);
+    for (uint8_t mode = 1; mode <= 4; mode++) {
+        uint32_t first = 0; int varied = 0;
+        for (unsigned i = 0; i < 32; i++) {
+            assert(!mieru_low_entropy_new_mask(mode, &mask));
+            unsigned bits = 0;
+            for (unsigned b = 0; b < 32; b++) bits += (mask >> b) & 1;
+            assert(bits == 12u + 4u * mode);
+            if (!i) first = mask;
+            else if (mask != first) varied = 1;
+        }
+        assert(varied);
+    }
+    /* Explicit-nonce encrypt is stateless, validates lengths, and preserves
+     * outlen on failure. Roundtrip independently concatenates the nonce. */
+    uint8_t nonce[24] = {7};
+    size_t got = 999;
+    assert(mieru_cipher_encrypt_with_explicit_nonce(f.blocks[0].key, nonce,
+        bytes, SIZE_MAX, wire, &got) == -1 && got == 999);
+    assert(mieru_cipher_encrypt_with_explicit_nonce(f.blocks[0].key, nonce,
+        NULL, 1, wire, &got) == -1 && got == 999);
+    assert(!mieru_cipher_encrypt_with_explicit_nonce(f.blocks[0].key, nonce,
+        bytes, sizeof(bytes), wire + 24, &got));
+    assert(got == sizeof(bytes) + 16);
+    memcpy(wire, nonce, 24);
+    uint8_t plain[80];
+    assert(!mieru_cipher_decrypt_with_nonce(f.blocks[0].key, wire, 24 + got, plain, &got));
+    assert(got == sizeof(bytes) && !memcmp(plain, bytes, sizeof(bytes)));
+    fixture_free(&f);
+}
+
+static void test_allocation_failures(void)
+{
+    mieru_packet_config_t cfg = {.mtu = 1500};
+    fail_alloc_after = 0;
+    assert(!mieru_packet_new(&cfg));
+    fixture_t f;
+    fixture_init(&f);
+    uint8_t wire[BUFSIZE], out[BUFSIZE], before[BUFSIZE], data[] = "allocated";
+    mieru_useg_node_t n = node(6, 1, &f.blocks[0]);
+    payload(&n, data, sizeof(data));
+    memset(out, 0xa5, sizeof(out));
+    memcpy(before, out, sizeof(out));
+    for (int site = 0; site < 2; site++) {
+        fail_alloc_after = site; /* temporary datagram, then payload ciphertext */
+        assert(mieru_packet_encode_seg(f.pk, &n, out, sizeof(out)) == -1);
+        assert(!memcmp(out, before, sizeof(out)));
+    }
+    size_t len = encode(&f, &n, wire);
+    for (int site = 0; site < 2; site++) {
+        fail_alloc_after = site; /* nonce reconstruction, then plaintext payload */
+        reject_unchanged(&f.blocks[0], wire, len);
+    }
+    n = node(2, 1, &f.blocks[0]);
+    len = encode(&f, &n, wire);
+    mieru_packet_addr_t a = address(1, 1);
+    uint8_t key[16]; size_t ids[4];
+    source_key(&a, key);
+    fail_alloc_after = 0; /* registry entry allocation: no ready/cache commit */
+    trial_count = 0;
+    assert(mieru_packet_input(f.pk, wire, len, &a, 0, WALL) == -1);
+    assert(!mieru_packet_session_count(f.pk) && !f.cap.ready_count);
+    assert(!cache_lookup(f.pk, key, 0, ids));
+    fixture_free(&f);
+}
+
+static void test_output_failure(void)
+{
+    fixture_t f;
+    fixture_init(&f);
+    mieru_useg_node_t n = node(8, 100, &f.blocks[0]);
+    f.cap.fail_send = 1;
+    assert(inject(&f, &n, address(1, 80), 0) == -1);
+    n = node(2, 1, &f.blocks[0]);
+    assert(inject(&f, &n, address(1, 80), 0) == 1);
+    mieru_packet_advance(f.pk, 0, WALL);
+    assert(mieru_usession_state(mieru_packet_session(f.pk, 1)) == MIERU_USESSION_CLOSED);
+    mieru_packet_sweep(f.pk, 0);
+    assert(!mieru_packet_session_count(f.pk));
+    fixture_free(&f);
+}
+
+int main(void)
+{
+    test_construction();
+    test_roundtrip();
+    test_strict_validation();
+    test_encode_limits_and_block_selection();
+    test_dispatch_and_migration();
+    test_replay_matrix();
+    test_cache_mru_ttl_and_order();
+    test_addresses_and_sweep();
+    test_discovery_commit_guards();
+    test_low_entropy_output_and_helpers();
+    test_allocation_failures();
+    test_output_failure();
+    puts("packet: 12 suites passed (codec, padding, LE, dispatch, replay, cache, migration, sweep, output)");
+    return 0;
+}

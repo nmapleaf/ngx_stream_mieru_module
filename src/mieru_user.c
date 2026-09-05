@@ -204,6 +204,19 @@ static int try_user(mieru_user_t *user, uint64_t now,
     return 0;
 }
 
+int mieru_user_hint_matches(const mieru_user_t *user,
+                            const uint8_t nonce[MIERU_NONCE_LEN]) {
+    return user && nonce && user_hint_matches(user, nonce);
+}
+
+int mieru_user_try_one(mieru_user_t *user, uint64_t now,
+    const uint8_t *wire, size_t len,
+    uint8_t plain_meta[MIERU_USER_METADATA_LEN], mieru_cipher_t *recv_out) {
+    if (!user || !wire || !plain_meta || !recv_out ||
+        len != MIERU_NONCE_LEN + MIERU_ENCRYPTED_METADATA_LEN) return 0;
+    return try_user(user, now, wire, plain_meta, recv_out);
+}
+
 mieru_user_t *mieru_user_find_by_hint(mieru_user_table_t *t,
                                       const uint8_t nonce[MIERU_NONCE_LEN]) {
     size_t i;
