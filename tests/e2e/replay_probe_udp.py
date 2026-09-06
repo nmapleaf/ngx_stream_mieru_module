@@ -111,10 +111,10 @@ def serve(args):
                         by_client[addr] = upstream
                         by_upstream[upstream] = addr
                     upstream = by_client[addr]
-                    if upstream.send(data) != len(data):
-                        raise RuntimeError('partial UDP forward')
                     if len(data) > args.max_bytes:
                         raise RuntimeError('UDP datagram exceeds max-bytes')
+                    if upstream.send(data) != len(data):
+                        raise RuntimeError('partial UDP forward')
                     state['c2s_bytes'] += len(data)
                     state['datagrams'] += 1
                     if first is None:
