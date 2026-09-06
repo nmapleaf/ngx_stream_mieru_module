@@ -3,15 +3,19 @@
 [mieru](https://github.com/enfein/mieru) v3.36 代理协议服务端的 nginx stream
 动态模块实现。服务端协议逻辑用 C 重写（libc + libsodium），以 nginx stream
 content handler 形态接入；每条连接在其所属 worker 的单线程事件循环中处理。
-TCP 支持多个 worker，UDP underlay 限单 worker（[门禁与回归](tests/test_glue.c#L2965)）。
+TCP 与 UDP underlay 均支持多个 worker；多 worker UDP 的每条 mieru UDP
+listen 必须带 `reuseport`（[门禁](src/mieru_udp_ngx.c#L75)、[矩阵回归](tests/test_glue.c#L2965)）。
 
 ## 状态
 
-**v2b.1**：在 v2a TCP 多 worker、共享内存防重放基础上，已支持服务端
-单 worker UDP underlay（`listen ... udp;` + `mieru on;`）；官方 mieru
-客户端 `portBindings` 的 `"protocol": "UDP"` 互操作已通过任务 7 e2e 验收。
+**v2b.2**：在 v2a TCP 多 worker、共享内存防重放与 v2b.1 UDP underlay
+基础上，已支持多 worker UDP（`listen ... udp reuseport;` + `mieru on;`），
+单 worker 仍可不带 `reuseport`（[门禁矩阵](tests/test_glue.c#L2973)）。官方 mieru
+客户端 `portBindings` 的 `"protocol": "UDP"` 互操作及多 worker reload 后重连
+已有 e2e 断言（[多 worker 验收阶段](tests/e2e/run_e2e.sh#L1463)、
+[客户端重连](tests/e2e/run_e2e.sh#L1515)）。
 该客户端配置只保留 UDP binding，不以 TCP 回退充当成功（[UDP 接入](src/ngx_stream_mieru_module.c#L906)、
-[配置生成](tests/e2e/render_conf.py#L34)、[互操作断言](tests/e2e/run_e2e.sh#L1241)）。
+[配置生成](tests/e2e/render_conf.py#L36)、[互操作断言](tests/e2e/run_e2e.sh#L1385)）。
 TCP 多 worker 能力保留；QUOTA/配额不在本阶段实现（[TCP 门禁回归](tests/test_glue.c#L3051)、
 [配额省略注释](src/mieru_usession.c#L1)）。
 
@@ -101,23 +105,39 @@ stream {
 
 ### UDP Underlay
 
-启用 UDP 时，将顶层 `worker_processes 1;` **写在 `stream {}` 之前**，
-并在 stream 内增加以下 server（[可执行配置生成](tests/e2e/render_conf.py#L17)、
-[配置顺序回归](tests/test_glue.c#L2965)）：
+启用多 worker UDP 时，将顶层 `worker_processes 2;` **写在 `stream {}` 之前**，
+并使每条启用 mieru 的 UDP listen 都带 `reuseport`（示例沿用上文的
+`load_module` 与 `events {}`；替换 worker/stream 配置，不重复声明）：
 
 ```nginx
-server {
-    listen 9000 udp;
-    mieru on;
-    mieru_user name=alice password=s3cret;
-    mieru_mtu 1400;
+worker_processes 2;
+
+stream {
+    server {
+        listen 9000 udp reuseport;
+        mieru on;
+        mieru_user name=alice password=s3cret;
+        mieru_mtu 1400;
+    }
 }
 ```
 
+单 worker 的 `listen 9000 udp;` 仍合法；多个 UDP listen 仅部分带
+`reuseport` 不足以通过多 worker 门禁（[实现](src/mieru_udp_ngx.c#L97)、
+[配置生成](tests/e2e/render_conf.py#L17)、[全带/部分/不带矩阵](tests/test_glue.c#L2973)）。
+
+**内核亲和依赖**：依赖 Linux ≥4.x 的 `SO_REUSEPORT` UDP 4-tuple 哈希行为：
+在 worker/socket 集合稳定、源/目的地址及目的端口不变时，同一源端口的报文
+恒落同一 worker。这是内核行为依赖，不是协议保证或 nginx 层硬保证；也不保证
+不同源端口均匀分布。e2e 实测同源亲和及至少四个源端口覆盖至少两个 worker，
+reload 后重新观测落点，不假设跨代亲和不变
+（[亲和](tests/e2e/multiworker_udp.py#L175)、[分布](tests/e2e/multiworker_udp.py#L163)、
+[跨代重测](tests/e2e/multiworker_udp.py#L266)）。
+
 官方客户端对应 `portBindings: [{"port": 9000, "protocol": "UDP"}]`。
 这里的 UDP 是客户端到代理的 **underlay**；代理请求仍仅支持 SOCKS5
-`CONNECT`，不是 `UDP ASSOCIATE` 或 `BIND`（[客户端配置](tests/e2e/render_conf.py#L34)、
-[命令校验](src/mieru_udp_ngx.c#L388)）。
+`CONNECT`，不是 `UDP ASSOCIATE` 或 `BIND`（[客户端配置](tests/e2e/render_conf.py#L36)、
+[命令校验](src/mieru_udp_ngx.c#L397)）。
 
 ### 指令
 
@@ -143,37 +163,56 @@ server {
 
 - **多 worker TCP**：纯 TCP 配置不受 UDP 门禁限制；各 worker 共享同一
   防重放表（[门禁回归](tests/test_glue.c#L3051)、[共享表并发契约](src/mieru_replay_shm.h#L68)）。
-- **UDP 单 worker 门禁（D6）**：只要存在 `mieru on` 的 UDP listener，
-  最终解析的 `worker_processes` 必须为 1，否则记录 emerg
-  `mieru UDP requires worker_processes 1` 并拒配置。`auto` 按展开值检查，
-  不是无条件拒绝；UDP `mieru off` 不触发门禁（[实现](src/mieru_udp_ngx.c#L60)、
-  [auto/顺序测试](tests/test_glue.c#L2965)、[off 测试](tests/test_glue.c#L3052)）。
-  门禁分两段：postconfiguration 拒绝已解析且不为 1 的值，UNSET 留待
-  init_module 终校验。**优先使用前置 `worker_processes 1;`**：前置
-  误配在 parse 期优雅拒绝，reload 保留旧 master；后置于 stream 的非法值
-  会落入 init_module 失败，nginx 将 fatal 退出，不能承诺旧 master 存活。
-  测试覆盖两段返回值及 `nginx -t` 双负例，不把后置失败当安全 reload
-  （[早段/终段](src/mieru_udp_ngx.c#L106)、[注册](src/ngx_stream_mieru_module.c#L148)、
-  [时序断言](tests/test_glue.c#L2971)、[真实负例](tests/e2e/run_e2e.sh#L1157)）。
+- **UDP 多 worker 门禁（D6-rev）**：最终解析的 `worker_processes > 1`
+  且存在未带 `reuseport` 的 mieru UDP listen 地址时，记录 emerg
+  `mieru UDP with multiple workers requires listen ... udp reuseport` 并拒配置。
+  单 worker 可不带 `reuseport`；`auto` 按展开值检查，非 mieru UDP 不参与判定
+  （[枚举与早段](src/mieru_udp_ngx.c#L75)、[auto/顺序矩阵](tests/test_glue.c#L2965)、
+  [非 mieru 回归](tests/test_glue.c#L2992)）。
+  门禁仍分两段：postconfiguration 对已解析且违规的配置即拒，UNSET 留待
+  init_module 终校验；省略 worker 指令由 core 默认补为 1 后放行。
+  终段在无 reuseport 的 mieru UDP 存在时，对仍未解析的 worker 值也 fail-closed
+  （[终段](src/mieru_udp_ngx.c#L131)、[默认/UNSET 断言](tests/test_glue.c#L2979)）。
+  **优先前置 `worker_processes`**：前置误配在 parse 期优雅拒绝，reload
+  保留旧 master；后置于 stream 的非法值会落入 init_module 失败，nginx 将
+  fatal 退出，不能承诺旧 master 存活。测试覆盖两段返回值及 `nginx -t`
+  双负例，不把后置失败当安全 reload
+  （[注册](src/ngx_stream_mieru_module.c#L148)、[时序断言](tests/test_glue.c#L3020)、
+  [真实负例](tests/e2e/run_e2e.sh#L1300)）。
 - **UDP 会话与 reload**：空闲条件是距最后接收严格 **超过 60s**，每 5s
   sweep 清理，并非精确第 60s 触发；这是 UDP 特有行为，TCP 的无 idle 超时
-  裁定不适用（[空闲判定](src/mieru_packet.c#L526)、[清扫定时器](src/mieru_udp_ngx.c#L488)）。
+  裁定不适用（[空闲判定](src/mieru_packet.c#L526)、[清扫定时器](src/mieru_udp_ngx.c#L497)）。
   UDP 会话是 worker 私有内存态，reload 不迁移到新 worker，客户端需重连；
   旧代退出后会话清空，但同 size 的 shm 判重历史继承
-  （[新建实例](src/mieru_udp_ngx.c#L567)、[销毁](src/mieru_udp_ngx.c#L625)、
-  [reload 与重连断言](tests/e2e/run_e2e.sh#L1279)）。
-- **源端口迁移的已知偏差**：NAT 重绑定后的**新报文**可经用户发现解密，
+  （[新建实例](src/mieru_udp_ngx.c#L576)、[销毁](src/mieru_udp_ngx.c#L634)、
+  [reload 与重连断言](tests/e2e/run_e2e.sh#L1434)）。多 worker 下同样成立
+  （[继承断言](tests/e2e/multiworker_udp.py#L283)、[重连](tests/e2e/run_e2e.sh#L1515)）。
+- **UDP worker 崩溃暴露面**：会话表由各 worker 自建、只在该 worker 内存中，
+  worker 崩溃会丢失该 worker 的 UDP 会话，需重连；就会话丢失而言，与 nginx
+  官方 UDP 模块同等暴露面，不提供会话高可用或跨 worker 接管
+  （[worker 初始化](src/mieru_udp_ngx.c#L512)、[私有 packet 实例](src/mieru_udp_ngx.c#L576)）。
+  这不豁免下文共享判重锁的崩溃风险。
+- **源端口迁移的已知偏差**：单 worker（或多 worker 落同一 worker）时，
+  NAT 重绑定后的**新报文**可经用户发现解密，
   按 sessionID 投递，但 remote lifetime binding 不更新，响应仍发旧地址。
   因而不能宣称迁移可用；旧地址不可达时会话实际不可用，须重连或等待清理
   （若持续有有效收包仍会刷新 idle，也可能先因重传失败关闭）。
   [绑定与投递](src/mieru_packet.c#L472)、[发送目标](src/mieru_packet.c#L361)、
-  [新包迁移测试](tests/test_packet.c#L448)、[胶水回归](tests/test_glue.c#L3398)。
+  [新包迁移测试](tests/test_packet.c#L453)、[胶水回归](tests/test_glue.c#L3441)。
+  多 worker 时还取决于新源端口落点：落**异 worker** 时该 worker 无原
+  sessionID，新鲜 data 触发服务端回 authenticated `closeSessionRequest`，
+  导致客户端会话死亡；并非原 worker 会话状态已同步删除。落**同 worker**
+  则沿用上述 V2b.1 语义：解密投递、响应旧地址、新源端口 0B
+  （[未知 ID 关闭](src/mieru_packet.c#L506)、[迁移分支断言](tests/e2e/multiworker_udp.py#L190)、
+  [e2e 阶段](tests/e2e/run_e2e.sh#L1463)）。迁移探针至多采样 16 次，
+  未遇异 worker 则记 SKIP 并警告，不把采样未命中当迁移可用
+  （[采样边界](tests/e2e/multiworker_udp.py#L32)）。
   **异源端口重放已录制报文**是另一回事：同签名异 tag 在 replay 判定后
   即使解密成功也不投递，新端口 0B（R5-rev）。同签名同 tag 则由 replay
   放行；R4 的 0B 是既有会话去重，reload 后同 tuple 可重新建会话并响应，
   异源端口仍 0B 才证明 shm 历史继承（R6-rev）。
   [tag 真值表](src/mieru_replay_shm.c#L351)、[解密后丢弃](src/mieru_packet.c#L462)、
-  [R4/R5/R6 断言](tests/e2e/run_e2e.sh#L1269)。
+  [R4/R5/R6 断言](tests/e2e/run_e2e.sh#L1424)。
 - **防重放共享内存与容量**：`mieru_replay_shm_size` 配置 stream 级共享内存
   zone 的总大小，固定 zone 名为 `mieru_replay`。两半区分别承载 current 和
   previous generation；容量对照 Go 的单一 current generation，按每半区 75%
@@ -193,7 +232,7 @@ server {
   slab mutex，master 不会对它执行 force-unlock，也不做 stale-lock 恢复。
 - **TCP 无 idle 超时 / 无 ACK 段 / 无窗口门控**；UDP 则有 ACK、窗口、
   重传和心跳，不能把 TCP 限定推广到 UDP（[UDP 发送循环](src/mieru_usession.c#L365)）。
-- **CONNECT only**：UDP 会话同样只接受 `CONNECT`（[命令校验](src/mieru_udp_ngx.c#L388)）。
+- **CONNECT only**：UDP 会话同样只接受 `CONNECT`（[命令校验](src/mieru_udp_ngx.c#L397)）。
 - **错误语义**：TCP 保持错误密码/畸形数据/上游失败的既有黑洞裁定。
   UDP 未认证或畸形报文丢弃；已建 UDP 会话 dial/egress 失败走
   `close(reason=1)`，尝试发送 closeSessionRequest，**仍省略 SOCKS 失败 reply**，
@@ -204,6 +243,14 @@ server {
 
 ### 刻意偏差与规格勘误
 
+- **V2b.2 迁移致死（异 worker）**：reuseport 亲和与 per-worker 会话表的
+  固有偏差，是 #330 既定文档化路线的多 worker 延伸；不引入共享会话表修复。
+  新鲜 data 落无该 sessionID 的 worker 时回 authenticated close，客户端会话死亡
+  （[分发](src/mieru_packet.c#L506)、[认证 close 断言](tests/e2e/multiworker_udp.py#L201)）。
+- **V2b.2 内核亲和依赖**：依赖内核 UDP 4-tuple 哈希行为而非协议硬保证，
+  以文档声明与 e2e 实测约束，不宣称 nginx 层提供跨代或均匀分布保证
+  （[分布/亲和断言](tests/e2e/multiworker_udp.py#L163)、[跨代重测](tests/e2e/multiworker_udp.py#L266)）。
+
 - **继承 v2a**：地址 tag 仍压缩为 32-bit，非完整地址字符串；哈希碰撞可能把
   异源误当同源而放行，不是把同源误拒（[地址编码注释](src/mieru_packet.c#L88)、
   [u32 槽](src/mieru_replay_shm.c#L62)、[真值表注释](src/mieru_replay_shm.c#L351)）。
@@ -213,7 +260,7 @@ server {
   （[全扫注释](src/mieru_packet.c#L444)、[ID 查询](src/mieru_packet.c#L140)）。
 - **事件驱动已实施**：用事件触发 output 扫描及最近 deadline 的 nginx timer
   代替 1ms goroutine 轮询，单线程、非重入；定时器由 worker 汇聚，不是每会话
-  一个 nginx timer（[核心注释](src/mieru_usession.c#L1)、[驱动与定时](src/mieru_udp_ngx.c#L422)、
+  一个 nginx timer（[核心注释](src/mieru_usession.c#L1)、[驱动与定时](src/mieru_udp_ngx.c#L431)、
   [deadline 计算](src/mieru_usession.c#L411)）。
 - **quotas 缺失已批准**：与既有 C 实现一致，open 不检查配额，不表示已经
   实现配额；per-user quotas 及私网/环回预检仍属 V2c，不搭车 v2b.1
@@ -236,21 +283,24 @@ maxAckDelay 为 1ms；普通分片为 `mtu-88`，队列压力返回 EAGAIN
   nginx SOCKS/egress/timer、官方 UDP 客户端互操作均已有实现/测试；不能继续
   写成“UDP 尚未接入”（[可靠性初始化](src/mieru_usession.c#L102)、
   [黄金向量入口](tests/test_packet.c#L1198)、[胶水应用层](src/mieru_udp_ngx.c#L344)、
-  [e2e](tests/e2e/run_e2e.sh#L1241)）。D6 顺序、remote binding、R5/R6
+  [e2e](tests/e2e/run_e2e.sh#L1385)）。D6-rev 顺序、remote binding、R5/R6
   判重口径与 ER-1 至 ER-4 已按上文裁定闭环，不表示未实现的优化已完成。
 - **v2b.2 评估清单**：tag_hash 升 64-bit；shard 容量统计与 Go 单代容量的
   等价说明/热点验证（目前只有上文保守估算）；既有会话试解的地址索引；
   多 worker UDP；后置非法 worker 配置的 reload fatal 边界加固
   （[tag](src/mieru_replay_shm.c#L64)、[容量/轮换注释](src/mieru_replay_shm.h#L15)、
   [全扫](src/mieru_packet.c#L444)、[单 worker 终拒](src/mieru_udp_ngx.c#L124)）。
+  **状态澄清**：以上保留 V2b.1 挂账原文；多 worker UDP 已完成（V2b.2），
+  原“单 worker 终拒”已由 D6-rev 替代，其余挂账不视为完成
+  （[现行终段](src/mieru_udp_ngx.c#L131)、[多 worker 验收](tests/e2e/run_e2e.sh#L1514)）。
 - **仍保留的验证边界**：容器构造器 calloc 失败的独立注入、libm/Go CUBIC
   全部浮点边界不能据有限测试宣称覆盖；列入 v2b.2 测试评估
   （[容器构造](src/mieru_useg.c#L17)、[CUBIC 测试](tests/test_cubic.c#L6)）。
   SOCKS `UDP ASSOCIATE`/`BIND` 未实现；活跃 NAT 迁移、UDP 大文件/并发、
   low-entropy 线上 e2e 与人为慢上游列入 v2b.2 测试评估。
   已有 LE codec 向量/单测并不等于这些 e2e 维度已验收
-  （[CONNECT 限制](src/mieru_udp_ngx.c#L388)、[LE 单测入口](tests/test_packet.c#L1208)、
-  [现有 UDP e2e 场景](tests/e2e/run_e2e.sh#L1241)）。
+  （[CONNECT 限制](src/mieru_udp_ngx.c#L397)、[LE 单测入口](tests/test_packet.c#L866)、
+  [现有 UDP e2e 场景](tests/e2e/run_e2e.sh#L1385)）。
 - **已批准而非待修复**：来源缓存简化为 4096 直映射桶、每桶 4 用户、600s TTL；
   没有 traffic-pattern 配置、无块输出直接失败而非 ErrNotReady 重试。
   保留这些边界，不把候选加速缓存当认证绕过，也不扩展为客户端功能
@@ -296,13 +346,15 @@ cd tests/e2e && ./run_e2e.sh
 ```
 
 使用官方 mieru 客户端经 nginx 模块代理访问本地 HTTP 目标。默认
-`WORKERS=1` 同时运行 TCP 回归与 UDP 互操作、D6 前置/后置门禁负例、
-R4/R5/R6 判重及 reload 重连；`WORKERS=2` 配置保持纯 TCP，不覆盖 UDP
-（[配置分流](tests/e2e/render_conf.py#L17)、[UDP 场景](tests/e2e/run_e2e.sh#L1230)）。
+`WORKERS=1` 同时运行 TCP 回归与 UDP 互操作、D6-rev 前置/后置门禁负例、
+R4/R5/R6 判重及 reload 重连；`WORKERS=2` 保留 TCP 回归，并增加 UDP
+亲和、分布、条件迁移、跨 worker 判重、同 size reload 继承与 fresh-zone
+反例及官方客户端重连（[配置分流](tests/e2e/render_conf.py#L17)、
+[UDP 基线](tests/e2e/run_e2e.sh#L1385)、[多 worker 阶段](tests/e2e/run_e2e.sh#L1463)）。
 任务 7 最终全量结果为 PASS=76/FAIL=0，selfcheck 为 37/0；该全量包含
 100MB SHA-256 与 50 并发的 TCP 测试，**不等于 UDP 已跑相同负载**
-（[UDP 结束后切回 TCP](tests/e2e/run_e2e.sh#L1305)、
-[负载场景](tests/e2e/run_e2e.sh#L1326)）。这些是既有验收结果，非文档任务重新运行。
+（[UDP 结束后切回 TCP](tests/e2e/run_e2e.sh#L1528)、
+[负载场景](tests/e2e/run_e2e.sh#L1551)）。这些是既有验收结果，非文档任务重新运行。
 
 ## Fuzz
 
