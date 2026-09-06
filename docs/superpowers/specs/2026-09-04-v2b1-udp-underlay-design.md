@@ -182,10 +182,10 @@ CUBIC（congestion/cubic.go 全文）：
 
 | 偏差 | 理由 | 状态 |
 |------|------|------|
-| tag_hash 32-bit（Go 存完整 addr 字符串） | v2a 已批准；V2b.2 评估 64-bit | 继承 |
-| tryDecryptExistingSession 用索引直查替代 Range 全扫 | 复杂度优化，不改变线协议语义（可行性 §3.2） | 待实施，需在代码注释+README 注明 |
-| runOutputOncePacket 1ms 轮询 → 事件驱动 + deadline timer | goroutine 消解（#244）；行为等价性由 §7.2 仿真断言背书 | 待实施 |
-| quotas 检查缺失 | V2c 未做，无 quotas 配置时 Go 行为即通过 | 用户已批准（D2） |
+| tag_hash 32-bit（Go 存完整 addr 字符串） | v2a 已批准；V2b.2 评估 64-bit | 已继承：u32 槽与地址编码已核实（src/mieru_replay_shm.c:64、src/mieru_packet.c:88）；碰撞按同 tag 放行（src/mieru_replay_shm.c:351），64-bit 留 v2b.2 |
+| tryDecryptExistingSession 用索引直查替代 Range 全扫 | 复杂度优化，不改变线协议语义（可行性 §3.2） | 未实施：既有会话试解保留 Go 地址精确匹配全扫（src/mieru_packet.c:444 注释）；256 桶索引仅用于 sessionID 分发（:140），不构成该偏差；v2b.2 评估 |
+| runOutputOncePacket 1ms 轮询 → 事件驱动 + deadline timer | goroutine 消解（#244）；行为等价性由 §7.2 仿真断言背书 | 已实施：事件翻译注释 src/mieru_usession.c:1；advance/deadline 与 worker 汇聚 timer 已接线（src/mieru_udp_ngx.c:422） |
+| quotas 检查缺失 | V2c 未做，无 quotas 配置时 Go 行为即通过 | 用户已批准（D2、ER-1）：保持未实现；省略注释 src/mieru_usession.c:1、open 路径 :241 已核实 |
 
 ## 10. 工作量分解（供计划阶段参考）
 
