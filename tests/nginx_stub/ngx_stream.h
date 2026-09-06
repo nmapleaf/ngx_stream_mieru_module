@@ -80,6 +80,7 @@ typedef struct {
 
 /* 裁剪版：仅保留胶水层访问的字段。 */
 typedef struct {
+    ngx_array_t *ports;
     ngx_array_t servers; /* ngx_stream_core_srv_conf_t * */
     ngx_stream_phase_t phases[NGX_STREAM_LOG_PHASE + 1];
 } ngx_stream_core_main_conf_t;
@@ -91,6 +92,22 @@ typedef struct {
     ngx_resolver_t *resolver;
     ngx_flag_t tcp_nodelay;
 } ngx_stream_core_srv_conf_t;
+
+typedef struct {
+    int type;
+} ngx_stream_listen_opt_t;
+typedef struct {
+    ngx_stream_listen_opt_t opt;
+    ngx_stream_core_srv_conf_t *default_server;
+    ngx_array_t servers;
+} ngx_stream_conf_addr_t;
+typedef struct {
+    ngx_array_t addrs;
+} ngx_stream_conf_port_t;
+
+#define ngx_stream_cycle_get_module_main_conf(cycle, module) \
+    ((cycle)->stream_ctx == NULL ? NULL : \
+     ((ngx_stream_conf_ctx_t *) (cycle)->stream_ctx)->main_conf[module.ctx_index])
 
 extern ngx_module_t ngx_stream_core_module;
 

@@ -15,6 +15,15 @@
 
 #include "mieru_egress.h"
 #include "mieru_mux.h"
+#include "mieru_packet.h"
+
+typedef struct ngx_stream_mieru_udp_s ngx_stream_mieru_udp_t;
+typedef struct ngx_stream_mieru_uapp_s ngx_stream_mieru_uapp_t;
+
+typedef struct {
+    size_t replay_shm_size;
+    void *udp_worker;
+} ngx_stream_mieru_main_conf_t;
 
 extern ngx_module_t ngx_stream_mieru_module;
 
@@ -50,6 +59,8 @@ typedef struct {
     ngx_array_t *egress_deny; /* ngx_stream_mieru_deny_t */
     mieru_user_table_t *user_table;
     mieru_egress_t *egress;
+    ngx_flag_t udp_listen;
+    ngx_stream_mieru_udp_t *udp;
 } ngx_stream_mieru_srv_conf_t;
 
 /* mieru_user 指令的一个用户：name 为用户名，password 为口令的
@@ -83,6 +94,7 @@ struct ngx_stream_mieru_usess_s {
     size_t up_sent;
     size_t up_cap;
     unsigned connected : 1;
+    unsigned udp_paused : 1;
 };
 
 struct ngx_stream_mieru_conn_s {
@@ -95,6 +107,10 @@ struct ngx_stream_mieru_conn_s {
     uint8_t *down_buf;
     size_t down_len;
     size_t down_sent;
+    ngx_pool_cleanup_t *udp_cleanup;
+    ngx_stream_mieru_conn_t *udp_next;
+    ngx_stream_mieru_uapp_t *uapps;
+    mieru_packet_addr_t remote;
     unsigned closing : 1;    /* 黑洞语义：静默拆除，不再产生任何输出 */
     unsigned finalized : 1;  /* teardown 幂等保护 */
     unsigned down_stalled : 1; /* 因 upstream 积压暂停下游 recv */
@@ -149,5 +165,19 @@ void ngx_stream_mieru_egress_pump(ngx_stream_mieru_conn_t *conn);
 
 /* 下游写恢复后调用：若此前因上行积压暂停，恢复下游 recv。 */
 void ngx_stream_mieru_egress_resume_downstream(ngx_stream_mieru_conn_t *conn);
+
+/* UDP adapter owns packet/application state; callbacks only mark changes. */
+ngx_int_t ngx_stream_mieru_udp_gate(ngx_conf_t *cf);
+ngx_int_t ngx_stream_mieru_udp_init(ngx_cycle_t *cycle);
+void ngx_stream_mieru_udp_exit(ngx_cycle_t *cycle);
+ngx_int_t ngx_stream_mieru_udp_content(ngx_stream_session_t *s);
+void ngx_stream_mieru_udp_detach(ngx_stream_mieru_conn_t *conn);
+ngx_int_t ngx_stream_mieru_udp_flush(ngx_stream_mieru_conn_t *conn);
+int ngx_stream_mieru_udp_write(ngx_stream_mieru_conn_t *conn, uint32_t sid,
+    const uint8_t *data, size_t len);
+void ngx_stream_mieru_udp_close(ngx_stream_mieru_conn_t *conn, uint32_t sid,
+    int reason);
+int ngx_stream_mieru_udp_blocked(ngx_stream_mieru_conn_t *conn, uint32_t sid);
+void ngx_stream_mieru_udp_resume(ngx_stream_mieru_conn_t *conn);
 
 #endif /* NGX_STREAM_MIERU_MODULE_H */

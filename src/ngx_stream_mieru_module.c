@@ -27,7 +27,7 @@
  *   - 无 connect 超时定时器（Go net.Dialer{} 无超时，依赖 OS）；
  *   - socks5 reply 字节不序列化到会话（REJECT 与 dial 失败同为静默
  *     error close）；
- *   - TCP 多 worker 共享固定名 shm zone 的防重放表；UDP 仍不接管。
+ *   - TCP 多 worker 共享固定名 shm zone 的防重放表；UDP 限单 worker。
  */
 #include "ngx_stream_mieru_module.h"
 
@@ -38,10 +38,6 @@
 #define NGX_STREAM_MIERU_RECV_BUF_SIZE 16384
 #define NGX_STREAM_MIERU_REPLAY_SHM_DEFAULT_SIZE (64 * 1024 * 1024)
 #define NGX_STREAM_MIERU_REPLAY_SHM_MIN_SIZE     (1 * 1024 * 1024)
-
-typedef struct {
-    size_t replay_shm_size;
-} ngx_stream_mieru_main_conf_t;
 
 _Static_assert(sizeof(ngx_atomic_t) <= MIERU_REPLAY_LOCK_SHM_BYTES,
                "ngx_atomic_t exceeds replay shm lock slot");
@@ -600,6 +596,9 @@ ngx_stream_mieru_postconfiguration(ngx_conf_t *cf)
     ngx_shm_zone_t *zone;
     ngx_uint_t i;
 
+    if (ngx_stream_mieru_udp_gate(cf) != NGX_OK) {
+        return NGX_ERROR;
+    }
     cmcf = ngx_stream_conf_get_module_main_conf(cf, ngx_stream_core_module);
     h = ngx_array_push(&cmcf->phases[NGX_STREAM_PREREAD_PHASE].handlers);
     if (h == NULL) {
@@ -823,13 +822,17 @@ ngx_stream_mieru_init_process(ngx_cycle_t *cycle)
         return NGX_ERROR;
     }
     mieru_replay_shm_set_default(ngx_stream_mieru_replay);
+    if (ngx_stream_mieru_udp_init(cycle) != NGX_OK) {
+        ngx_stream_mieru_replay_detach();
+        return NGX_ERROR;
+    }
     return NGX_OK;
 }
 
 static void
 ngx_stream_mieru_exit_process(ngx_cycle_t *cycle)
 {
-    (void) cycle;
+    ngx_stream_mieru_udp_exit(cycle);
     ngx_stream_mieru_replay_detach();
 }
 
@@ -897,8 +900,11 @@ ngx_stream_mieru_content_handler(ngx_stream_session_t *s)
     mieru_mux_handler_t handler;
 
     mscf = ngx_stream_get_module_srv_conf(s, ngx_stream_mieru_module);
-    if (!mscf->enable || s->connection->type == SOCK_DGRAM) {
-        return NGX_DECLINED;   /* v1 仅 TCP */
+    if (!mscf->enable) {
+        return NGX_DECLINED;
+    }
+    if (s->connection->type == SOCK_DGRAM) {
+        return ngx_stream_mieru_udp_content(s);
     }
 
     c = s->connection;
@@ -1046,6 +1052,9 @@ ngx_stream_mieru_down_flush(ngx_stream_mieru_conn_t *conn)
 {
     ngx_connection_t *c = conn->c;
 
+    if (conn->conf->udp != NULL && c->type == SOCK_DGRAM) {
+        return ngx_stream_mieru_udp_flush(conn);
+    }
     for (;;) {
         ssize_t n;
 
@@ -1218,6 +1227,12 @@ ngx_stream_mieru_teardown(ngx_stream_mieru_conn_t *conn)
     conn->closing = 1;
     s = conn->s;
 
+    if (conn->c->type == SOCK_DGRAM) {
+        if (conn->udp_cleanup != NULL) {
+            conn->udp_cleanup->handler = NULL;
+        }
+        ngx_stream_mieru_udp_detach(conn);
+    }
     if (conn->tick.timer_set) {
         ngx_del_timer(&conn->tick);
     }

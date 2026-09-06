@@ -626,10 +626,19 @@ static int stub_ntimers;
 static ngx_event_t *stub_posted[STUB_MAX_POSTED];
 static int stub_nposted;
 
+ngx_int_t
+ngx_del_event(ngx_event_t *ev, ngx_int_t event, ngx_uint_t flags)
+{
+    (void) event;
+    (void) flags;
+    ev->active = 0;
+    return NGX_OK;
+}
+
 void
 ngx_event_add_timer(ngx_event_t *ev, ngx_msec_t timer)
 {
-    (void) timer;
+    ev->timer_key = timer;
     if (ev->timer_set) {
         return;
     }
@@ -674,6 +683,21 @@ int
 ngx_stub_timer_count(void)
 {
     return stub_ntimers;
+}
+
+ngx_event_t *
+ngx_stub_timer_at(int index)
+{
+    return index >= 0 && index < stub_ntimers ? stub_timers[index] : NULL;
+}
+
+void
+ngx_stub_fire_timer(ngx_event_t *ev)
+{
+    if (ev != NULL && ngx_stub_timer_active(ev)) {
+        ngx_event_del_timer(ev);
+        ev->handler(ev);
+    }
 }
 
 /* 记录事件注册调用，供测试断言下游/upstream 事件被正确挂到事件后端。 */
@@ -874,6 +898,68 @@ stub_conn_send(ngx_connection_t *c, u_char *buf, size_t size)
     return (ssize_t) size;
 }
 
+ssize_t
+ngx_udp_send(ngx_connection_t *c, u_char *data, size_t len)
+{
+    ngx_stub_conn_t *sc = (ngx_stub_conn_t *) c;
+    ssize_t n;
+    size_t off = sc->send_len;
+    n = stub_conn_send(c, data, len);
+    if (n == (ssize_t) len) {
+        if (sc->datagram_count < 256) {
+            sc->datagram_offset[sc->datagram_count] = off;
+            sc->datagram_len[sc->datagram_count++] = len;
+        }
+        memcpy(&sc->sent_to, c->sockaddr, c->socklen);
+    }
+    return n;
+}
+
+void
+ngx_stub_udp_set_peer(ngx_stub_conn_t *sc, const char *ip, uint16_t port)
+{
+    struct sockaddr_in *sin = (struct sockaddr_in *) &sc->remote;
+    struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *) &sc->remote;
+    memset(&sc->remote, 0, sizeof(sc->remote));
+    if (inet_pton(AF_INET, ip, &sin->sin_addr) == 1) {
+        sin->sin_family = AF_INET;
+        sin->sin_port = htons(port);
+        sc->c.socklen = sizeof(*sin);
+    } else {
+        (void) inet_pton(AF_INET6, ip, &sin6->sin6_addr);
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_port = htons(port);
+        sc->c.socklen = sizeof(*sin6);
+    }
+    sc->c.type = SOCK_DGRAM;
+    sc->c.pool = ngx_create_pool(0);
+    sc->c.sockaddr = (struct sockaddr *) &sc->remote;
+    sc->c.udp = &sc->udp;
+    sc->c.send = ngx_udp_send;
+}
+
+void
+ngx_stub_udp_first(ngx_stub_conn_t *sc, const uint8_t *data, size_t len)
+{
+    ngx_stub_conn_feed(sc, data, len);
+    sc->c.buffer = calloc(1, sizeof(*sc->c.buffer));
+    sc->c.buffer->pos = sc->recv_q;
+    sc->c.buffer->last = sc->recv_q + len;
+}
+
+void
+ngx_stub_udp_deliver(ngx_stub_conn_t *sc, const uint8_t *data, size_t len)
+{
+    ngx_buf_t buf;
+    memset(&buf, 0, sizeof(buf));
+    buf.pos = (u_char *) data;
+    buf.last = buf.pos + len;
+    sc->udp.buffer = &buf;
+    sc->rev.ready = 1;
+    sc->rev.handler(&sc->rev);
+    sc->udp.buffer = NULL;
+}
+
 ngx_stub_conn_t *
 ngx_stub_conn_new(void)
 {
@@ -905,6 +991,7 @@ ngx_stub_conn_free(ngx_stub_conn_t *sc)
     if (sc == NULL) {
         return;
     }
+    ngx_destroy_pool(sc->c.pool);
     free(sc->recv_q);
     free(sc->send_q);
     free(sc->c.buffer);

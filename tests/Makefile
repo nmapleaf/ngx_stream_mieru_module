@@ -1,5 +1,5 @@
 CC ?= cc
-CFLAGS ?= -Wall -Wextra -Werror -std=c11 -g
+CFLAGS ?= -Wall -Wextra -Werror -std=c11 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie
 CORE_SRCS ?=
 
 # 本地 libsodium（任务 0 构建于 build/deps；系统无 libsodium-dev）。
@@ -46,10 +46,12 @@ bin/test_mux: vectors/stream_vectors.c vectors/vectors.h
 # 使 <ngx_config.h> 等解析到 stub 而非真实 nginx。
 bin/test_glue: TEST_LDFLAGS := \
 	-Wl,--wrap=time -Wl,--wrap=timespec_get -Wl,--wrap=clock_gettime \
-	-Wl,--wrap=getsockopt
+	-Wl,--wrap=getsockopt -Wl,--wrap=mieru_packet_input \
+	-Wl,--wrap=mieru_usession_write
 bin/test_glue: GLUE_SRCS := \
-	../src/ngx_stream_mieru_module.c ../src/mieru_egress_ngx.c \
+	../src/ngx_stream_mieru_module.c ../src/mieru_egress_ngx.c ../src/mieru_udp_ngx.c \
 	nginx_stub/ngx_stub.c
+bin/test_glue: ../src/ngx_stream_mieru_module.h ../src/mieru_packet.h ../src/mieru_usession.h
 bin/test_glue: test_glue.c nginx_stub/ngx_stub.c nginx_stub/ngx_stub.h \
 	nginx_stub/ngx_config.h nginx_stub/ngx_core.h nginx_stub/ngx_stream.h \
 	$(GLUE_SRCS) $(CORE_SRCS) vectors/stream_vectors.c vectors/vectors.h | bin

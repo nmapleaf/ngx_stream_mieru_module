@@ -151,6 +151,7 @@ struct ngx_event_s {
     unsigned ready : 1;
     unsigned timedout : 1;
     unsigned timer_set : 1;
+    unsigned cancelable : 1;
     ngx_event_handler_pt handler;
     ngx_log_t *log;
     /* stub 事件状态（对齐真实 nginx 语义）：active=已注册到事件后端
@@ -178,6 +179,8 @@ extern ngx_uint_t ngx_event_flags;
 
 #define ngx_add_timer(ev, timer) ngx_event_add_timer(ev, timer)
 #define ngx_del_timer(ev) ngx_event_del_timer(ev)
+#define NGX_READ_EVENT 0
+ngx_int_t ngx_del_event(ngx_event_t *ev, ngx_int_t event, ngx_uint_t flags);
 void ngx_event_add_timer(ngx_event_t *ev, ngx_msec_t timer);
 void ngx_event_del_timer(ngx_event_t *ev);
 ngx_int_t ngx_handle_read_event(ngx_event_t *rev, ngx_uint_t flags);
@@ -191,6 +194,10 @@ typedef struct ngx_connection_s ngx_connection_t;
 typedef ssize_t (*ngx_recv_pt)(ngx_connection_t *c, u_char *buf, size_t size);
 typedef ssize_t (*ngx_send_pt)(ngx_connection_t *c, u_char *buf, size_t size);
 
+typedef struct {
+    ngx_buf_t *buffer;
+} ngx_udp_connection_t;
+
 struct ngx_connection_s {
     void *data;
     ngx_event_t *read;
@@ -199,6 +206,9 @@ struct ngx_connection_s {
     ngx_recv_pt recv;
     ngx_send_pt send;
     ngx_buf_t *buffer;
+    ngx_udp_connection_t *udp;
+    struct sockaddr *sockaddr;
+    socklen_t socklen;
     ngx_pool_t *pool;
     ngx_log_t *log;
     int type;
@@ -373,6 +383,7 @@ struct ngx_module_s {
 
 struct ngx_cycle_s {
     void ****conf_ctx;
+    void *stream_ctx;
     ngx_pool_t *pool;
     ngx_log_t *log;
     ngx_list_t shared_memory;
@@ -446,6 +457,7 @@ char *ngx_conf_set_size_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 
 /* ---- misc ---- */
 
+#define ngx_time() time(NULL)
 long ngx_stub_random(void);
 #define ngx_random() ngx_stub_random()
 

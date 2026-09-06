@@ -98,7 +98,11 @@ ngx_stream_mieru_usess_fail(ngx_stream_mieru_usess_t *usess)
     ngx_stream_mieru_conn_t *conn = usess->conn;
     uint32_t sid = usess->sid;
 
-    (void) mieru_mux_session_upstream_result(conn->mux, sid, 1);
+    if (conn->c->type == SOCK_DGRAM) {
+        ngx_stream_mieru_udp_close(conn, sid, 1);
+    } else {
+        (void) mieru_mux_session_upstream_result(conn->mux, sid, 1);
+    }
     usess = ngx_stream_mieru_find_usess(conn, sid);
     if (usess != NULL) {
         ngx_stream_mieru_close_usess(usess);
@@ -263,7 +267,17 @@ ngx_stream_mieru_egress_pump(ngx_stream_mieru_conn_t *conn)
     for (usess = conn->usess_head; usess != NULL; usess = usess->next) {
         ngx_connection_t *pc = usess->pc.connection;
 
-        if (usess->connected && pc != NULL && pc->read->ready) {
+        if (usess->connected && pc != NULL && usess->udp_paused &&
+            !ngx_stream_mieru_udp_blocked(conn, usess->sid)) {
+            if (ngx_handle_read_event(pc->read, 0) != NGX_OK) {
+                ngx_stream_mieru_defer_teardown(conn);
+                return;
+            }
+            usess->udp_paused = 0;
+        }
+        if (usess->connected && pc != NULL && pc->read->ready &&
+            (conn->c->type != SOCK_DGRAM ||
+             !ngx_stream_mieru_udp_blocked(conn, usess->sid))) {
             ngx_post_event(pc->read, &ngx_posted_events);
         }
     }
@@ -272,6 +286,10 @@ ngx_stream_mieru_egress_pump(ngx_stream_mieru_conn_t *conn)
 void
 ngx_stream_mieru_egress_resume_downstream(ngx_stream_mieru_conn_t *conn)
 {
+    if (conn->c->type == SOCK_DGRAM) {
+        ngx_stream_mieru_udp_resume(conn);
+        return;
+    }
     if (conn->down_stalled &&
         !ngx_stream_mieru_egress_backpressured(conn))
     {
@@ -434,8 +452,10 @@ ngx_stream_mieru_send_socks_reply(ngx_stream_mieru_usess_t *usess)
         return NGX_ERROR;
     }
 
-    rc = mieru_mux_session_write(conn->mux, usess->sid, reply, reply_len,
-                                 NULL, &zero);
+    rc = conn->c->type == SOCK_DGRAM
+         ? ngx_stream_mieru_udp_write(conn, usess->sid, reply, reply_len)
+         : mieru_mux_session_write(conn->mux, usess->sid, reply, reply_len,
+                                    NULL, &zero);
     if (rc == MIERU_MUX_DROPPED) {
         return NGX_OK;   /* 会话关闭中：跳过响应（黑洞语义不变） */
     }
@@ -468,7 +488,8 @@ ngx_stream_mieru_connect_complete(ngx_stream_mieru_usess_t *usess)
      * up_flush；此时若 upstream send() 返回 AGAIN 且写事件注册失败，
      * usess_fail 已重入释放本 usess。返回后必须按保存的 conn/sid 重新查找
      * 确认存活，不得直接沿用原指针（UAF）。 */
-    if (mieru_mux_session_upstream_result(conn->mux, sid, 0)
+    if (conn->c->type != SOCK_DGRAM &&
+        mieru_mux_session_upstream_result(conn->mux, sid, 0)
             != MIERU_MUX_OK)
     {
         /* 会话已不在可完成拨号的状态（理论上不可达：会话关闭会先经
@@ -611,7 +632,11 @@ ngx_stream_mieru_egress_open(ngx_stream_mieru_conn_t *conn, uint32_t sid,
 
     usess = calloc(1, sizeof(*usess));
     if (usess == NULL) {
-        (void) mieru_mux_session_upstream_result(conn->mux, sid, 1);
+        if (conn->c->type == SOCK_DGRAM) {
+            ngx_stream_mieru_udp_close(conn, sid, 1);
+        } else {
+            (void) mieru_mux_session_upstream_result(conn->mux, sid, 1);
+        }
         return;
     }
     usess->sid = sid;
@@ -777,7 +802,17 @@ ngx_stream_mieru_upstream_read(ngx_event_t *rev)
          * 下行 flush 完成后由 egress_pump 重新泵送。这里 break 到
          * handler 末尾统一维护事件状态，避免 level-trigger/eventport
          * 后端空转或事件丢失重挂。 */
-        if (mieru_mux_pending_output_size(conn->mux) >=
+        if (conn->c->type == SOCK_DGRAM &&
+            ngx_stream_mieru_udp_blocked(conn, usess->sid)) {
+            if (rev->active && ngx_del_event(rev, NGX_READ_EVENT, 0) != NGX_OK) {
+                ngx_stream_mieru_usess_fail(usess);
+                return;
+            }
+            usess->udp_paused = 1;
+            return;
+        }
+        if (conn->c->type != SOCK_DGRAM &&
+            mieru_mux_pending_output_size(conn->mux) >=
             NGX_STREAM_MIERU_WIRE_HIGH_WATER)
         {
             break;
@@ -791,6 +826,11 @@ ngx_stream_mieru_upstream_read(ngx_event_t *rev)
             /* upstream EOF：优雅关闭会话（closeSessionRequest 进 wire）。
              * on_close_session 重入释放 usess 并关闭 pc —— 此后不得
              * 再触碰 usess/pc。 */
+            if (conn->c->type == SOCK_DGRAM) {
+                ngx_stream_mieru_udp_close(conn, usess->sid, 0);
+                ngx_stream_mieru_close_usess(usess);
+                return;
+            }
             (void) mieru_mux_close_session(conn->mux, usess->sid);
             if (conn->closing) {
                 return;
@@ -807,8 +847,10 @@ ngx_stream_mieru_upstream_read(ngx_event_t *rev)
         }
 
         zero = 0;
-        rc = mieru_mux_session_write(conn->mux, usess->sid, buf,
-                                     (size_t) n, NULL, &zero);
+        rc = conn->c->type == SOCK_DGRAM
+             ? ngx_stream_mieru_udp_write(conn, usess->sid, buf, (size_t) n)
+             : mieru_mux_session_write(conn->mux, usess->sid, buf,
+                                         (size_t) n, NULL, &zero);
         if (rc == MIERU_MUX_DROPPED) {
             continue;   /* 会话关闭中：丢弃 */
         }

@@ -12,6 +12,11 @@ typedef struct {
     ngx_event_t rev;
     ngx_event_t wev;
     ngx_log_t log;
+    ngx_udp_connection_t udp;
+    struct sockaddr_storage remote;
+    struct sockaddr_storage sent_to;
+    size_t datagram_offset[256], datagram_len[256];
+    size_t datagram_count;
 
     uint8_t *recv_q; /* 下游/上游可供 recv 的字节 */
     size_t recv_len;
@@ -29,6 +34,13 @@ typedef struct {
     size_t send_max; /* 单次 send 上限（0=不限），模拟部分写 */
     int closed;
 } ngx_stub_conn_t;
+
+void ngx_stub_udp_set_peer(ngx_stub_conn_t *sc, const char *ip, uint16_t port);
+void ngx_stub_udp_first(ngx_stub_conn_t *sc, const uint8_t *data, size_t len);
+void ngx_stub_udp_deliver(ngx_stub_conn_t *sc, const uint8_t *data, size_t len);
+ssize_t ngx_udp_send(ngx_connection_t *c, u_char *data, size_t len);
+ngx_event_t *ngx_stub_timer_at(int index);
+void ngx_stub_fire_timer(ngx_event_t *ev);
 
 ngx_stub_conn_t *ngx_stub_conn_new(void);
 void ngx_stub_conn_free(ngx_stub_conn_t *sc);

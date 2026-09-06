@@ -43,7 +43,8 @@ typedef struct {
 mieru_packet_t *mieru_packet_new(const mieru_packet_config_t *cfg);
 void mieru_packet_free(mieru_packet_t *pk);
 /* Refresh both clocks before application writes/advance/encode. now_us is
- * nonnegative, monotonic, process-start relative; unix_sec is wall time for
+ * nonnegative, monotonic, with a fixed epoch (nginx uses absolute
+ * CLOCK_MONOTONIC, shared with TCP replay); unix_sec is wall time for
  * key windows/metadata only. Replay and cache use monotonic time exclusively. */
 void mieru_packet_set_time(mieru_packet_t *pk, int64_t now_us, uint64_t unix_sec);
 /* Return values (not a blanket local-error indicator):

@@ -9,6 +9,10 @@ mieru_sodium_libs="${MIERU_SODIUM_LIBS:--lsodium}"
 ngx_module_type=STREAM
 ngx_module_name=ngx_stream_mieru_module
 ngx_module_srcs="$ngx_addon_dir/src/ngx_stream_mieru_module.c \
+                 $ngx_addon_dir/src/mieru_udp_ngx.c \
+                 $ngx_addon_dir/src/mieru_packet.c \
+                 $ngx_addon_dir/src/mieru_usession.c \
+                 $ngx_addon_dir/src/mieru_useg.c \
                  $ngx_addon_dir/src/mieru_egress_ngx.c \
                  $ngx_addon_dir/src/mieru_cipher.c \
                  $ngx_addon_dir/src/mieru_cubic.c \
