@@ -37,6 +37,11 @@ static void *packet_calloc(size_t n, size_t len)
 #undef malloc
 #undef calloc
 
+/* Observe all session fields and owned queues without adding production APIs. */
+#define jitter usession_jitter
+#include "../src/mieru_usession.c"
+#undef jitter
+
 #define WALL UINT64_C(1800000000)
 #define MINUTE ((uint32_t)(WALL / 60))
 #define BUFSIZE 4096
@@ -498,6 +503,123 @@ static void test_dispatch_and_migration(void)
     mieru_packet_sweep(f.pk, 6000000);
     assert(!mieru_packet_session_count(f.pk));
     fixture_free(&f);
+}
+
+/* Byte snapshots include private scalar state, every queued node and payload,
+ * unread business data, packet idle timestamp and all observable callbacks. */
+typedef struct {
+    uint8_t bytes[16384];
+    size_t len;
+} identity_snapshot_t;
+
+static void snapshot_append(identity_snapshot_t *out, const void *data, size_t len)
+{
+    assert(len <= sizeof(out->bytes) - out->len);
+    if (len) memcpy(out->bytes + out->len, data, len);
+    out->len += len;
+}
+
+static int snapshot_node(mieru_useg_node_t *n, void *ctx)
+{
+    identity_snapshot_t *out = ctx;
+    snapshot_append(out, n, sizeof(*n));
+    snapshot_append(out, n->payload, n->payload_len);
+    return 1;
+}
+
+static void identity_snapshot(fixture_t *f, packet_session_t *e,
+                              identity_snapshot_t *out)
+{
+    mieru_usession_t *s = e->session;
+    mieru_useg_tree_t *trees[] = {s->send_queue, s->send_buf, s->recv_buf, s->recv_queue};
+    out->len = 0;
+    snapshot_append(out, e, sizeof(*e));
+    snapshot_append(out, s, sizeof(*s));
+    snapshot_append(out, &f->cap, sizeof(f->cap));
+    snapshot_append(out, &f->pk->count, sizeof(f->pk->count));
+    for (size_t i = 0; i < sizeof(trees) / sizeof(trees[0]); i++) {
+        uint32_t len = mieru_useg_len(trees[i]);
+        snapshot_append(out, &len, sizeof(len));
+        mieru_useg_ascend(trees[i], snapshot_node, out);
+    }
+    if (s->unread) snapshot_node(s->unread, out);
+}
+
+static void test_identity_case(unsigned route, uint8_t protocol)
+{
+    fixture_t f;
+    fixture_init(&f);
+    mieru_packet_addr_t a = address(60, 6000), b = address(61, 6001);
+    uint8_t saved[] = "victim unread", outgoing[] = "victim outstanding";
+    uint8_t attack[] = "attacker payload", legitimate[] = "legitimate payload", buf[64];
+    assert(route <= 2);
+    assert(protocol == 4 || protocol == 5 || protocol == 6 || protocol == 8 || protocol == 10);
+    if (route == 2) b = a;
+    /* route 0: discovery at a new address; 1: scan at B's address;
+     * route 2: X/Y at the exact same address (key Y, target session X). */
+    mieru_useg_node_t n = node(2, 501, &f.blocks[0]);
+    payload(&n, saved, sizeof(saved));
+    assert(inject(&f, &n, a, 0) == 1);
+    packet_session_t *e = lookup(f.pk, 501);
+    mieru_usession_t *s = e->session;
+    if (route) {
+        n = node(2, 502, &f.blocks[1]);
+        assert(inject(&f, &n, b, 0) == 1);
+    }
+    assert(mieru_usession_write(s, outgoing, sizeof(outgoing), 0) == sizeof(outgoing));
+    mieru_packet_advance(f.pk, 0, WALL);
+    assert(mieru_useg_len(s->send_buf) > 0);
+    /* Leave a partially read payload as well as a queued, out-of-order one. */
+    assert(mieru_usession_read(s, buf, 1) == 1 && buf[0] == saved[0]);
+    n = node(6, 501, &f.blocks[0]);
+    n.seq = 3;
+    payload(&n, saved, sizeof(saved));
+    assert(inject(&f, &n, a, 1) == 1);
+    assert(mieru_useg_len(s->recv_buf) == 1);
+    identity_snapshot_t before, after;
+    identity_snapshot(&f, e, &before);
+    n = node(protocol, 501, &f.blocks[1]);
+    n.seq = 1;
+    n.unack_seq = s->next_send; /* Would delete outstanding sends. */
+    n.window_size = 1;         /* Would also alter flow control. */
+    if (protocol == 6 || protocol == 10) {
+        n.low_entropy_mode = 1;
+        payload(&n, attack, sizeof(attack));
+    }
+    printf("identity route=%u protocol=%u\n", route, protocol);
+    fflush(stdout);
+    assert(inject(&f, &n, b, 2000000) == 0);
+    assert(route ? trial_count == 0 : trial_count > 0);
+    identity_snapshot(&f, e, &after);
+    assert(before.len == after.len && !memcmp(before.bytes, after.bytes, before.len));
+    /* Every rejection is followed by the owner's real encrypted DATA and ACK.
+     * The unread bytes survive, no attacker bytes are delivered, ACK removes
+     * the still-pending send buffer and restores the peer window normally. */
+    n = node(6, 501, &f.blocks[0]);
+    n.seq = 1;
+    payload(&n, legitimate, sizeof(legitimate));
+    assert(inject(&f, &n, a, 2000001) == 1);
+    assert(e->last_rx_us == 2000001);
+    assert(mieru_usession_read(s, buf, sizeof(saved) - 1) == sizeof(saved) - 1);
+    assert(!memcmp(buf, saved + 1, sizeof(saved) - 1));
+    assert(mieru_usession_read(s, buf, sizeof(buf)) == sizeof(legitimate));
+    assert(!memcmp(buf, legitimate, sizeof(legitimate)));
+    assert(mieru_usession_read(s, buf, sizeof(buf)) == MIERU_USESSION_EAGAIN);
+    n = node(8, 501, &f.blocks[0]);
+    n.unack_seq = s->next_send;
+    assert(inject(&f, &n, a, 2000002) == 1);
+    assert(!mieru_useg_len(s->send_buf) && s->remote_window == 42);
+    assert(mieru_usession_state(s) == MIERU_USESSION_ESTABLISHED);
+    assert(!f.cap.closed_count && f.cap.ready_count == (route ? 2u : 1u));
+    fixture_free(&f);
+}
+
+static void test_identity_binding(void)
+{
+    const uint8_t protocols[] = {6, 8, 4, 5, 10};
+    for (unsigned route = 0; route < 3; route++)
+        for (size_t i = 0; i < sizeof(protocols); i++)
+            test_identity_case(route, protocols[i]);
 }
 
 static void noop_lock(void *ctx) { (void)ctx; }
@@ -1192,6 +1314,11 @@ static int emit_server_packets(const char *path)
 
 int main(int argc, char **argv)
 {
+    if (argc == 4 && !strcmp(argv[1], "--identity-case")) {
+        test_identity_case((unsigned)strtoul(argv[2], NULL, 10),
+                           (uint8_t)strtoul(argv[3], NULL, 10));
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "--emit-server-packets"))
         return emit_server_packets(argv[2]);
     if (argc != 1) { fprintf(stderr, "usage: %s [--emit-server-packets file]\n", argv[0]); return 2; }
@@ -1201,6 +1328,7 @@ int main(int argc, char **argv)
     test_strict_validation();
     test_encode_limits_and_block_selection();
     test_dispatch_and_migration();
+    test_identity_binding();
     test_replay_matrix();
     test_cache_mru_ttl_and_order();
     test_addresses_and_sweep();
@@ -1208,6 +1336,6 @@ int main(int argc, char **argv)
     test_low_entropy_output_and_helpers();
     test_allocation_failures();
     test_output_failure();
-    puts("packet: 12 suites passed (codec, padding, LE, dispatch, replay, cache, migration, sweep, output)");
+    puts("packet: 13 suites passed (codec, padding, LE, dispatch, identity, replay, cache, migration, sweep, output)");
     return 0;
 }

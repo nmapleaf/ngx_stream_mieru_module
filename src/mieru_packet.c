@@ -495,6 +495,10 @@ int mieru_packet_input(mieru_packet_t *pk, const uint8_t *wire, size_t len,
         result = 1;
     } else if (seg.protocol == 4 || seg.protocol == 5 || data_protocol(seg.protocol)) {
         if (e) {
+            /* Authentication may use another session's key (even at the same
+             * address). Bind delivery to the target's user before any state
+             * change; unlike Go's invariant panic, silently reject mismatch. */
+            if (strcmp(block.username, e->block.username)) goto done;
             if (!mieru_usession_input(e->session, &seg, now_us)) {
                 e->last_rx_us = now_us;
                 result = 1;

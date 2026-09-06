@@ -28,9 +28,9 @@ bin/test_replay_shm: override CORE_SRCS := $(filter-out ../src/mieru_replay_shm.
 bin/test_usession: override CORE_SRCS := $(filter-out ../src/mieru_usession.c,$(CORE_SRCS))
 bin/test_usession: ../src/mieru_usession.c ../src/mieru_usession.h ../src/mieru_useg.h
 
-# packet tests observe the simplified cache and candidate order directly.
-bin/test_packet: override CORE_SRCS := $(filter-out ../src/mieru_packet.c,$(CORE_SRCS))
-bin/test_packet: ../src/mieru_packet.c ../src/mieru_packet.h ../src/mieru_useg.h vectors/packet_vectors.c
+# packet tests observe cache, candidate order and session rejection snapshots.
+bin/test_packet: override CORE_SRCS := $(filter-out ../src/mieru_packet.c ../src/mieru_usession.c,$(CORE_SRCS))
+bin/test_packet: ../src/mieru_packet.c ../src/mieru_packet.h ../src/mieru_usession.c ../src/mieru_usession.h ../src/mieru_useg.h vectors/packet_vectors.c
 
 # test_mux directly includes the generated static stream fixture. Linker
 # wrappers let it inject independent wall/monotonic clocks while still calling
