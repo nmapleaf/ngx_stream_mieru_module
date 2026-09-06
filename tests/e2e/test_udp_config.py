@@ -15,7 +15,9 @@ class ConfigTests(unittest.TestCase):
     def test_two_workers_tcp_only(self):
         conf = render_nginx('/module.so', '/run', 29999, 'alice', 'secret', 2, '64m')
         self.assertNotIn(' udp', conf)
-        self.assertIn('worker_processes 2;', conf)
+        self.assertIn('listen 127.0.0.1:29999 reuseport;', conf)
+        self.assertNotIn('listen 127.0.0.1:29999 reuseport;', render_nginx(
+            '/module.so', '/run', 29999, 'alice', 'secret', 1, '64m'))
         client = render_client(29999, 21080, 28964, 'alice', 'secret', 2, 'TCP')
         bindings = json.loads(client)['profiles'][0]['servers'][0]['portBindings']
         self.assertEqual(bindings, [{'port': 29999, 'protocol': 'TCP'}])

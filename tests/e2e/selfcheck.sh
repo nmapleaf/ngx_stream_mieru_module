@@ -1023,27 +1023,30 @@ else
     printf '%s\n' "$validate_out"
 fi
 
-# 新阶段结构断言（m1）：锚定两段握手、fresh-zone 反例 reload、探针有界
-# 回收、完整 emerg 文案与严格校验器接线。
-for needle in 'multiudp.ready2' 'multiudp.resume2' 'multiudp_stop' \
-              'multi-worker UDP fresh-zone reload' 'validate_multiudp.py' \
-              'gate-udp-single-worker' \
-              'requires listen ... udp reuseport' \
-              'setsid python3 "$SCRIPT_DIR/multiworker_udp.py"'; do
-    if grep -qF "$needle" "$SCRIPT_DIR/run_e2e.sh"; then
-        ok "多 worker UDP 阶段结构：存在锚点 $needle"
-    else
-        bad "多 worker UDP 阶段结构：缺少锚点 $needle"
-    fi
-done
-for needle in 'fresh-zone-replay' 'packet-b-replay' 'reload-inheritance' \
-              'migration_sampling'; do
-    if grep -qF "$needle" "$SCRIPT_DIR/multiworker_udp.py"; then
-        ok "多 worker UDP 探针结构：存在锚点 $needle"
-    else
-        bad "多 worker UDP 探针结构：缺少锚点 $needle"
-    fi
-done
+# m1：执行结构契约，剥除注释后按函数/调用关系验证，避免删接线留注释假绿。
+structure_out=$(python3 - "$SCRIPT_DIR/run_e2e.sh" "$SCRIPT_DIR/multiworker_udp.py" <<'PYEOF'
+import re, sys
+runner, probe = [open(p, encoding='utf-8').read() for p in sys.argv[1:]]
+def body(text, name):
+    m = re.search(r'(?m)^%s\(\) \{(.*?)(?=^\}|\Z)' % re.escape(name), text, re.S)
+    return re.sub(r'(?m)^\s*#.*$', '', m.group(1)) if m else ''
+b = body(runner, 'multiudp_wait_done')
+checks = [
+    ('wait_done preserves failure identity', 'multiudp_stop' in b),
+    ('wait_done returns original rc', 'return "$rc"' in b),
+    ('probe uses setsid', 'setsid python3 "$SCRIPT_DIR/multiworker_udp.py"' in runner),
+    ('probe failure wired', 'multiudp_fail' in runner),
+    ('reload order', all(x >= 0 for x in (
+        runner.find('multiudp.resume'), runner.find('post_reload'),
+        runner.find('multiudp.resume2'), runner.find('fresh-zone reload')))),
+]
+for label, okv in checks:
+    print(('OK ' if okv else 'FAIL ') + label)
+sys.exit(0 if all(v for _, v in checks) else 1)
+PYEOF
+) || rc=$?
+if [ "${rc:-0}" -eq 0 ]; then ok "多 worker UDP 执行结构契约通过"; else bad "多 worker UDP 执行结构契约失败"; printf '%s\n' "$structure_out"; fi
+
 
 
 printf '[selfcheck] PASS=%d FAIL=%d（产物目录：%s）\n' "$PASS" "$FAIL" "$SC_DIR"

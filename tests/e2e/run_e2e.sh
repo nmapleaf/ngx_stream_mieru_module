@@ -549,9 +549,16 @@ multiudp_wait_done() { # <timeout_sec>
         multiudp_stop
         return 124
     fi
+    rc=0
+    # 非零自然退出仍保留身份，先回收整个进程组（leader 可能已退出，
+    # 但 codec 仍在组内），再 wait/清身份；成功退出也统一经过回收。
     wait "$MULTIUDP_PID" 2>/dev/null || rc=$?
-    MULTIUDP_PGID=""   # 已自然退出并收割：清组号防 PID 复用误杀
-    return $rc
+    if [ "$rc" -ne 0 ]; then
+        multiudp_stop
+        return "$rc"
+    fi
+    multiudp_stop
+    return 0
 }
 
 # 所有探针相关失败出口的统一兑底：先有界回收（含 codec 子进程），再终止。
