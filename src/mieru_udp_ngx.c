@@ -79,10 +79,12 @@ ngx_stream_mieru_udp_gate(ngx_conf_t *cf)
     ngx_stream_conf_port_t *ports;
     ngx_stream_conf_addr_t *addrs;
     ngx_stream_core_srv_conf_t **servers;
-    ngx_core_conf_t *ccf;
+    ngx_stream_mieru_main_conf_t *main;
     ngx_uint_t i, j, k;
     int enabled = 0;
 
+    main = ngx_stream_conf_get_module_main_conf(cf, ngx_stream_mieru_module);
+    main->udp_enabled = 0;
     cmcf = ngx_stream_conf_get_module_main_conf(cf, ngx_stream_core_module);
     if (cmcf->ports == NULL) {
         return NGX_OK;
@@ -101,11 +103,24 @@ ngx_stream_mieru_udp_gate(ngx_conf_t *cf)
             }
         }
     }
-    ccf = (ngx_core_conf_t *) ngx_get_conf(cf->cycle->conf_ctx,
-                                          ngx_core_module);
-    if (enabled && (ccf == NULL || ccf->worker_processes != 1)) {
-        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
-                          "mieru UDP requires worker_processes 1");
+    main->udp_enabled = enabled != 0;
+    return NGX_OK;
+}
+
+ngx_int_t
+ngx_stream_mieru_udp_init_module(ngx_cycle_t *cycle)
+{
+    ngx_stream_mieru_main_conf_t *main = ngx_stream_mieru_udp_main(cycle);
+    ngx_core_conf_t *ccf;
+
+    if (main == NULL || !main->udp_enabled) {
+        return NGX_OK;
+    }
+    /* Core init_conf has resolved defaults and all trailing directives. */
+    ccf = (ngx_core_conf_t *) ngx_get_conf(cycle->conf_ctx, ngx_core_module);
+    if (ccf == NULL || ccf->worker_processes != 1) {
+        ngx_log_error(NGX_LOG_EMERG, cycle->log, 0,
+                      "mieru UDP requires worker_processes 1");
         return NGX_ERROR;
     }
     return NGX_OK;

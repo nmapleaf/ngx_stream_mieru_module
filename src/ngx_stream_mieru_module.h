@@ -23,6 +23,7 @@ typedef struct ngx_stream_mieru_uapp_s ngx_stream_mieru_uapp_t;
 typedef struct {
     size_t replay_shm_size;
     void *udp_worker;
+    unsigned udp_enabled : 1;
 } ngx_stream_mieru_main_conf_t;
 
 extern ngx_module_t ngx_stream_mieru_module;
@@ -168,6 +169,7 @@ void ngx_stream_mieru_egress_resume_downstream(ngx_stream_mieru_conn_t *conn);
 
 /* UDP adapter owns packet/application state; callbacks only mark changes. */
 ngx_int_t ngx_stream_mieru_udp_gate(ngx_conf_t *cf);
+ngx_int_t ngx_stream_mieru_udp_init_module(ngx_cycle_t *cycle);
 ngx_int_t ngx_stream_mieru_udp_init(ngx_cycle_t *cycle);
 void ngx_stream_mieru_udp_exit(ngx_cycle_t *cycle);
 ngx_int_t ngx_stream_mieru_udp_content(ngx_stream_session_t *s);

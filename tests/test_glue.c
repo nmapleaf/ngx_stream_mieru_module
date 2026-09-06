@@ -319,7 +319,15 @@ static ngx_int_t conf_postconfiguration(conf_fxt_t *f,
     if (rc != NGX_OK) {
         return rc;
     }
-    return ngx_stub_shared_memory_init(&f->cycle, old_cycle);
+    if (f->ccf.worker_processes == NGX_CONF_UNSET) {
+        f->ccf.worker_processes = 1;
+    }
+    rc = ngx_stub_shared_memory_init(&f->cycle, old_cycle);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+    return ngx_stream_mieru_module.init_module == NULL ? NGX_OK
+           : ngx_stream_mieru_module.init_module(&f->cycle);
 }
 
 static size_t conf_replay_shm_size(conf_fxt_t *f) {
@@ -2954,6 +2962,51 @@ static void udp_config_listen(conf_fxt_t *f, int type)
     addr->default_server = &f->config_cscf;
 }
 
+static void test_udp_gate_order(void) {
+    static const struct {
+        const char *name;
+        ngx_int_t before, after, expected;
+        int type;
+    } cases[] = {
+        {"udp gate order: omitted defaults to one", NGX_CONF_UNSET, NGX_CONF_UNSET, NGX_OK, SOCK_DGRAM},
+        {"udp gate order: trailing one", NGX_CONF_UNSET, 1, NGX_OK, SOCK_DGRAM},
+        {"udp gate order: trailing two", NGX_CONF_UNSET, 2, NGX_ERROR, SOCK_DGRAM},
+        /* nginx's auto setter expands to ngx_ncpu; stub a four-CPU host. */
+        {"udp gate order: auto four", 4, 4, NGX_ERROR, SOCK_DGRAM},
+        {"udp gate order: TCP two", 2, 2, NGX_OK, SOCK_STREAM},
+        {"udp gate order: unresolved is not one", NGX_CONF_UNSET, NGX_CONF_UNSET, NGX_ERROR, SOCK_DGRAM}
+    };
+    size_t i;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        conf_fxt_t f;
+        conf_fxt_init(&f);
+        conf_directive(&f, f.conf, "mieru", "on", NULL);
+        conf_directive(&f, f.conf, "mieru_user", "name=a", "password=b");
+        conf_directive(&f, f.main_conf, "mieru_replay_shm_size", "1m", NULL);
+        check_true("udp gate order: merge", conf_merge(&f) == NGX_CONF_OK);
+        check_true("udp gate order: main conf", conf_init_main(&f) == NGX_CONF_OK);
+        udp_config_listen(&f, cases[i].type);
+        f.ccf.worker_processes = cases[i].before;
+        check_int(cases[i].name, module_ctx()->postconfiguration(&f.cf), NGX_OK);
+        /* Finish parsing trailing directives, then core init_conf defaults. */
+        f.ccf.worker_processes = cases[i].after;
+        if (i == 0 && f.ccf.worker_processes == NGX_CONF_UNSET) {
+            f.ccf.worker_processes = 1;
+        }
+        check_int("udp gate order: shared memory", ngx_stub_shared_memory_init(&f.cycle, NULL), NGX_OK);
+        check_true("udp gate order: init_module installed", ngx_stream_mieru_module.init_module != NULL);
+        ngx_stub_log_clear();
+        if (ngx_stream_mieru_module.init_module != NULL) {
+            check_int(cases[i].name, ngx_stream_mieru_module.init_module(&f.cycle), cases[i].expected);
+            if (cases[i].expected == NGX_ERROR) {
+                check_log_contains("udp gate order: diagnostic", "mieru UDP requires worker_processes 1");
+                check_int("udp gate order: emerg", ngx_stub_last_log_level, NGX_LOG_EMERG);
+            }
+        }
+        conf_fxt_destroy(&f);
+    }
+}
+
 static void test_udp_gate(void) {
     conf_fxt_t f;
     ngx_stream_conf_port_t *port;
@@ -3396,6 +3449,7 @@ static void test_udp_worker_ownership(void)
 
 int main(void) {
     test_udp_worker_ownership();
+    test_udp_gate_order();
     test_udp_gate();
     test_udp_data_and_timers();
     test_udp_off_and_errors();

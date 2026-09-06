@@ -145,7 +145,7 @@ ngx_module_t ngx_stream_mieru_module = {
     ngx_stream_mieru_commands,
     NGX_STREAM_MODULE,
     NULL,                                  /* init_master */
-    NULL,                                  /* init_module */
+    ngx_stream_mieru_udp_init_module,        /* init_module */
     ngx_stream_mieru_init_process,
     NULL,                                  /* init_thread */
     NULL,                                  /* exit_thread */
