@@ -220,7 +220,7 @@ render_nginx_conf() { # <password> [workers] [replay-shm-size]
     python3 "$SCRIPT_DIR/render_conf.py" nginx --module "$MODULE_SO" \
         --run "$RUN_DIR" --port "$PORT_MIERU" --user "$MIERU_USER" \
         --password "$1" --workers "${2:-$WORKERS}" \
-        --replay-size "${3:-$REPLAY_SHM_SIZE}" > "$RUN_DIR/nginx.conf" \
+        --replay-size "${3:-$REPLAY_SHM_SIZE}" --udp > "$RUN_DIR/nginx.conf" \
         || die "nginx configuration rendering failed"
 }
 
@@ -1135,9 +1135,11 @@ for p in "$PORT_MIERU" "$PORT_HTTP" "$PORT_SOCKS5" "$PORT_RPC" "$PORT_RELAY"; do
 done
 
 # UDP sockets occupy a separate namespace from TCP; preflight both.
-if [ "$WORKERS" -eq 1 ] && ss -ulnH "sport = :$PORT_MIERU" | grep -q .; then
-    die "UDP port $PORT_MIERU occupied; choose a dedicated port, never kill its owner"
-fi
+for p in "$PORT_MIERU" "$PORT_HTTP" "$PORT_SOCKS5" "$PORT_RPC" "$PORT_RELAY"; do
+    if ss -ulnH "sport = :$p" | grep -q .; then
+        die "UDP port $p occupied; choose a dedicated port, never kill its owner"
+    fi
+done
 
 # 测试内容：小固定文件（仓库内）+ 大随机文件（每轮重新生成）。
 # WORKERS=2 精简冒烟可用 E2E_SKIP_BIG_FILE=1 跳过 100MB 项；默认 0 的
@@ -1155,20 +1157,24 @@ render_nginx_conf "$PASS1"
 render_client_conf "$RUN_DIR/client1.json" "$PASS1" "$PORT_MIERU"
 
 # ---------------- UDP gate acceptance (R1/R2): -t only ----------------
-if [ "$WORKERS" -eq 1 ]; then
-    for gate in early late; do
+if [ "$WORKERS" -ge 1 ]; then
+    for gate in early late udp-no-reuseport; do
         gate_dir=$RUN_DIR/gate-$gate
         mkdir -p "$gate_dir/logs"
         python3 "$SCRIPT_DIR/render_conf.py" nginx --module "$MODULE_SO" \
             --run "$gate_dir" --port "$PORT_MIERU" --user "$MIERU_USER" \
             --password "$PASS1" --workers 1 --replay-size "$REPLAY_SHM_SIZE" \
-            --gate "$gate" > "$gate_dir/nginx.conf" || die "gate rendering failed"
+            --gate "$gate" --udp > "$gate_dir/nginx.conf" || die "gate rendering failed"
         rc=0
         timeout 15 "$NGINX_BIN" -p "$gate_dir" -c "$gate_dir/nginx.conf" -t \
             > "$LOG_DIR/gate-$gate.log" 2>&1 || rc=$?
-        if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] \
-            && grep -q '\[emerg\].*mieru UDP requires worker_processes 1' "$LOG_DIR/gate-$gate.log"; then
-            ok "UDP gate $gate: nginx -t rejected workers=2 with required emerg"
+        if [ "$WORKERS" -eq 1 ] && [ "$gate" = "udp-no-reuseport" ]; then
+            if [ "$rc" -eq 0 ]; then ok "UDP gate $gate: workers=1 allowed"; else die "UDP gate $gate unexpectedly rejected"; fi
+        elif [ "$WORKERS" -eq 1 ]; then
+            if [ "$rc" -ne 0 ] && grep -q 'mieru UDP with multiple workers requires listen' "$LOG_DIR/gate-$gate.log"; then ok "UDP gate $gate: workers=2 rejected"; else die "UDP gate $gate unexpectedly accepted"; fi
+        elif [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] \
+            && grep -q 'mieru UDP with multiple workers requires listen' "$LOG_DIR/gate-$gate.log"; then
+            ok "UDP gate $gate: nginx -t rejected missing reuseport"
         else
             die "UDP gate $gate failed (rc=$rc); see $LOG_DIR/gate-$gate.log"
         fi
@@ -1227,8 +1233,8 @@ except Exception as e: print('invalid UDP replay JSON: '+str(e),file=sys.stderr)
 PY
 }
 
-# WORKERS=2 configuration must remain TCP-only; worker_processes 2 is gate negative.
-if [ "$WORKERS" -eq 1 ]; then
+# UDP interoperability/replay baseline runs in both worker configurations.
+if [ "$WORKERS" -ge 1 ]; then
     udp_owners=$(ss -ulnpH "sport = :$PORT_MIERU" | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u)
     [ -n "$udp_owners" ] || die "UDP listener has no visible owner"
     for owner in $udp_owners; do
@@ -1298,6 +1304,51 @@ if [ "$WORKERS" -eq 1 ]; then
     kill "$UDP_RELAY_PID" 2>/dev/null || true
     wait "$UDP_RELAY_PID" 2>/dev/null || true
     wait_port_free "$PORT_SOCKS5" 5 || die "UDP client socks5 port not released"
+fi
+
+# ---------------- V2b.2: WORKERS=2 UDP reuseport affinity ----------------
+# Lightweight even under E2E_SKIP_BIG_FILE; leave the existing TCP stages intact.
+if [ "$WORKERS" -eq 2 ]; then
+    make -C "$REPO_ROOT/tests" bin/udp_codec > "$LOG_DIR/udp-codec-build.log" 2>&1 \
+        || die "UDP codec build failed"
+    udp_live_workers=$(pgrep -P "$NGINX_MASTER_PID" | tr '\n' ' ')
+    timeout 120 python3 "$SCRIPT_DIR/multiworker_udp.py" \
+        --codec "$REPO_ROOT/tests/bin/udp_codec" --user "$MIERU_USER" --password "$PASS1" \
+        --workers "$udp_live_workers" --access "$RUN_DIR/mieru-access.log" \
+        --known "$RUN_DIR/www/known.txt" --port "$PORT_MIERU" --http "$PORT_HTTP" \
+        --ready "$RUN_DIR/multiudp.ready" --resume "$RUN_DIR/multiudp.resume" \
+        --result "$RUN_DIR/multiudp.json" > "$LOG_DIR/multiudp.log" 2>&1 &
+    MULTIUDP_PID=$!
+    for i in $(seq 1 600); do
+        [ -f "$RUN_DIR/multiudp.ready" ] && break
+        kill -0 "$MULTIUDP_PID" 2>/dev/null || die "multi-worker UDP probe failed; see $LOG_DIR/multiudp.log"
+        sleep 0.1
+    done
+    [ -f "$RUN_DIR/multiudp.ready" ] || die "multi-worker UDP ready deadline exceeded"
+    reload_nginx_checked "multi-worker UDP same-size reload" "$PASS1" "$REPLAY_SHM_SIZE" \
+        || die "multi-worker UDP reload audit failed"
+    pgrep -P "$NGINX_MASTER_PID" > "$RUN_DIR/multiudp.resume"
+    rc=0
+    wait "$MULTIUDP_PID" || rc=$?
+    [ "$rc" -eq 0 ] || die "multi-worker UDP probe failed/timeout rc=$rc; see $LOG_DIR/multiudp.log"
+    python3 - "$RUN_DIR/multiudp.json" <<'PY' || die "invalid multi-worker UDP result"
+import json,sys
+result=json.load(open(sys.argv[1]))
+assert result['status']=='passed'
+names={e['assertion'] for e in result['events']}
+assert {'affinity','distribution','cross-worker-replay','reload-inheritance'} <= names
+assert {'migration-cross','migration-cross-SKIP'} & names
+PY
+    cat "$LOG_DIR/multiudp.log"
+    ok "multi-worker UDP affinity/distribution/migration/cross-worker replay/reload inheritance"
+    client_start_checked "$RUN_DIR/client-udp.json" "$LOG_DIR/client-udp.log" "multi-worker UDP reload reconnect"
+    curl --noproxy '' -sS --max-time 20 -x "socks5h://127.0.0.1:$PORT_SOCKS5" \
+        "http://127.0.0.1:$PORT_HTTP/known.txt" > "$RUN_DIR/multiudp-reconnect.out" \
+        || die "multi-worker UDP reconnect failed"
+    cmp -s "$RUN_DIR/multiudp-reconnect.out" "$RUN_DIR/www/known.txt" \
+        || die "multi-worker UDP reconnect content mismatch"
+    ok "multi-worker UDP client reconnected after audited reload"
+    client_stop "$RUN_DIR/client-udp.json" "$LOG_DIR/client-udp.log"
 fi
 
 # ---------------- 步骤 4：官方客户端（正确密码） ----------------

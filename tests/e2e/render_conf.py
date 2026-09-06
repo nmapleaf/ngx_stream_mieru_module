@@ -14,16 +14,16 @@ def substitute(name, values):
     return text
 
 
-def render_nginx(module, run, port, user, password, workers, replay_size, gate=''):
-    udp = ''
-    if workers == 1 or gate:
-        udp = (f'server {{ listen 127.0.0.1:{port} udp; mieru on; '
-               f'mieru_user name={user} password={password}; mieru_mtu 1400; }}')
+def render_nginx(module, run, port, user, password, workers, replay_size, gate='',
+                 udp_reuseport=True, udp=False):
+    reuseport = ' reuseport' if workers >= 2 and udp_reuseport and not gate else ''
+    udp = (f'server {{ listen 127.0.0.1:{port} udp{reuseport}; mieru on; '
+           f'mieru_user name={user} password={password}; mieru_mtu 1400; }}') if udp or gate else ''
     text = substitute('nginx.conf.tpl', {
         'MODULE_SO': module, 'RUN_DIR': run, 'PORT_MIERU': port,
         'MIERU_USER': user, 'MIERU_PASSWORD': password,
-        'WORKERS': 2 if gate else workers, 'REPLAY_SHM_SIZE': replay_size,
-        'REUSEPORT_OPT': ' reuseport' if workers > 1 else '',
+        'WORKERS': 2 if gate in ('early', 'late') else workers, 'REPLAY_SHM_SIZE': replay_size,
+        'REUSEPORT_OPT': '',
         'UDP_SERVER_BLOCK': udp,
     })
     if gate == 'late':
@@ -32,9 +32,7 @@ def render_nginx(module, run, port, user, password, workers, replay_size, gate='
 
 
 def render_client(port, socks, rpc, user, password, workers, protocol):
-    if protocol == 'UDP' and workers != 1:
-        raise ValueError('UDP scenarios require WORKERS=1')
-    udp = ', ' + json.dumps({'port': port, 'protocol': 'UDP'}) if workers == 1 else ''
+    udp = ', ' + json.dumps({'port': port, 'protocol': 'UDP'}) if protocol == 'UDP' else ''
     text = substitute('client_config.json.tpl', {
         'PORT_SERVER': port, 'PORT_SOCKS5': socks, 'PORT_RPC': rpc,
         'MIERU_USER': user, 'MIERU_PASSWORD': password, 'UDP_PORT_BINDING': udp,
@@ -57,12 +55,15 @@ def main():
     parser.add_argument('--password', required=True)
     parser.add_argument('--workers', type=int, required=True)
     parser.add_argument('--replay-size', default='64m')
-    parser.add_argument('--gate', choices=['early', 'late'], default='')
+    parser.add_argument('--gate', choices=['early', 'late', 'udp-no-reuseport'], default='')
+    parser.add_argument('--udp', action='store_true')
+    parser.add_argument('--no-udp-reuseport', action='store_true')
     parser.add_argument('--protocol', choices=['TCP', 'UDP'], default='TCP')
     args = parser.parse_args()
     if args.kind == 'nginx':
         print(render_nginx(args.module, args.run, args.port, args.user, args.password,
-                           args.workers, args.replay_size, args.gate), end='')
+                           args.workers, args.replay_size, args.gate,
+                           not args.no_udp_reuseport, args.udp), end='')
     else:
         print(render_client(args.port, args.socks, args.rpc, args.user, args.password,
                             args.workers, args.protocol), end='')

@@ -62,6 +62,11 @@ bin/test_%: test_%.c $(CORE_SRCS) | bin
 	$(CC) $(CFLAGS) $(SODIUM_CFLAGS) -o $@ $< $(CORE_SRCS) \
 	    $(SODIUM_LIBS) $(TEST_LDFLAGS)
 
+# E2E wire adapter links only the nginx-independent protocol implementation.
+UDP_CODEC_SRCS := $(filter-out ../src/ngx_stream_mieru_module.c ../src/mieru_egress_ngx.c ../src/mieru_udp_ngx.c,$(wildcard ../src/*.c))
+bin/udp_codec: e2e/udp_codec.c $(UDP_CODEC_SRCS) $(wildcard ../src/*.h) | bin
+	$(CC) $(CFLAGS) -I../src $(SODIUM_CFLAGS) -o $@ $< $(UDP_CODEC_SRCS) $(SODIUM_LIBS)
+
 bin:
 	mkdir -p bin
 

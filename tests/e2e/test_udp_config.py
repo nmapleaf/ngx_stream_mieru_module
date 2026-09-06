@@ -10,7 +10,7 @@ from render_conf import render_client, render_nginx
 class ConfigTests(unittest.TestCase):
     def test_single_worker_udp_listener(self):
         self.assertIn('listen 127.0.0.1:29999 udp;', render_nginx(
-            '/module.so', '/run', 29999, 'alice', 'secret', 1, '64m'))
+            '/module.so', '/run', 29999, 'alice', 'secret', 1, '64m', udp=True))
 
     def test_two_workers_tcp_only(self):
         conf = render_nginx('/module.so', '/run', 29999, 'alice', 'secret', 2, '64m')
@@ -20,19 +20,34 @@ class ConfigTests(unittest.TestCase):
         bindings = json.loads(client)['profiles'][0]['servers'][0]['portBindings']
         self.assertEqual(bindings, [{'port': 29999, 'protocol': 'TCP'}])
 
+    def test_two_workers_udp_reuseport(self):
+        conf = render_nginx('/module.so', '/run', 29999, 'alice', 'secret', 2, '64m')
+        self.assertIn('listen 127.0.0.1:29999 udp reuseport;', render_nginx(
+            '/module.so', '/run', 29999, 'alice', 'secret', 2, '64m', udp=True))
+        self.assertIn('worker_processes 2;', conf)
+        client = render_client(29999, 21080, 28964, 'alice', 'secret', 2, 'UDP')
+        bindings = json.loads(client)['profiles'][0]['servers'][0]['portBindings']
+        self.assertEqual(bindings, [{'port': 29999, 'protocol': 'UDP'}])
+
+
     def test_udp_has_no_tcp_fallback(self):
-        client = render_client(29999, 21080, 28964, 'alice', 'secret', 1, 'UDP')
+        client = render_client(29999, 21080, 28964, 'alice', 'secret', 2, 'UDP')
         bindings = json.loads(client)['profiles'][0]['servers'][0]['portBindings']
         self.assertEqual(bindings, [{'port': 29999, 'protocol': 'UDP'}])
 
     def test_gate_variants(self):
-        for gate in ('early', 'late'):
+        for gate in ('early', 'late', 'udp-no-reuseport'):
             conf = render_nginx('/module.so', '/run', 29999, 'alice', 'secret',
-                                1, '64m', gate)
+                                1, '64m', gate, udp=True)
             self.assertIn(' udp;', conf)
             self.assertEqual(conf.count('worker_processes 2;'), 1)
             self.assertEqual(conf.index('worker_processes 2;') < conf.index('stream {'),
-                             gate == 'early')
+                             gate != 'late')
+
+    def test_explicit_no_reuseport(self):
+        conf = render_nginx('/module.so', '/run', 29999, 'alice', 'secret',
+                            2, '64m', udp_reuseport=False, udp=True)
+        self.assertIn('listen 127.0.0.1:29999 udp;', conf)
 
 
 if __name__ == '__main__':
