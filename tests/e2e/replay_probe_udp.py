@@ -163,6 +163,7 @@ def main():
     parser.add_argument('--counts')
     parser.add_argument('--ready')
     parser.add_argument('--max-bytes', type=int, default=1048576)
+    parser.add_argument('--migrate', action='store_true')
     args = parser.parse_args()
     try:
         if args.mode == 'serve':
