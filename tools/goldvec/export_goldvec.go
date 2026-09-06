@@ -924,6 +924,8 @@ func GoldvecCaptureClientPackets(username, password string, sessionID uint32, ch
 	}
 	packets := cr.snapshot()
 	seen := make([]bool, len(chunks))
+	var lastAckSeq uint32
+	haveAck := false
 	closed := false
 	for i := range packets {
 		p := &packets[i]
@@ -965,6 +967,16 @@ func GoldvecCaptureClientPackets(username, password string, sessionID uint32, ch
 				closed = true
 			}
 		case ackClientToServer:
+			// dataAckStruct has no status field: bytes 14-17 are unAckSeq.
+			// nextSend-1 references an allocated payload sequence; retries
+			// do not advance it. Use the preceding capture, not fixed timing.
+			if len(p.Payload) != 0 || binary.BigEndian.Uint16(p.Meta[22:]) != 0 {
+				return nil, fmt.Errorf("captured ack payload=%d metadataPayload=%d, want empty", len(p.Payload), binary.BigEndian.Uint16(p.Meta[22:]))
+			}
+			if uint64(seq) >= uint64(len(seen)) || !seen[seq] || (haveAck && seq < lastAckSeq) {
+				return nil, fmt.Errorf("captured ack seq=%d lastAckSeq=%d haveAck=%t, want previously sent payload seq and nondecreasing ACK seq", seq, lastAckSeq, haveAck)
+			}
+			lastAckSeq, haveAck = seq, true
 		default:
 			return nil, fmt.Errorf("unexpected captured protocol %d", p.Meta[0])
 		}

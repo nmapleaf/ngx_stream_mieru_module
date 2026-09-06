@@ -105,7 +105,52 @@ def close_probes():
         "wrote", ROOT / "tools/goldvec")
 
 
+def ack_probes():
+    path = ROOT / "build/goldvec-mieru-src/pkg/protocol/export_goldvec.go"
+    original = path.read_bytes()
+    text = original.decode()
+    anchor = '\t\tp.Name = fmt.Sprintf("capture-%s-%d", username, i)\n'
+    assert text.count(anchor) == 1
+    # Mutate authenticated ACK wire, preserving dataAck prefix/suffix framing.
+    # There is no ACK statusCode field; bytes 14-17 encode unAckSeq.
+    injection = '''
+        mutationMeta, mutationPayload, mutationErr := goldvecParsePacket(block, p.Wire)
+        if mutationErr != nil { return nil, mutationErr }
+        if mutationMeta[0] == uint8(ackClientToServer) {
+            mutationPrefix := append([]byte(nil), p.Wire[72:72+int(mutationMeta[21])]...)
+            mutationSuffix := append([]byte(nil), p.Wire[len(p.Wire)-int(mutationMeta[24]):]...)
+            MUTATION
+            mutationNonce := append([]byte(nil), p.Wire[:24]...)
+            mutationWire := make([]byte, 72)
+            copy(mutationWire, mutationNonce)
+            if err := block.EncryptWithNonce(mutationWire[24:24], mutationNonce, mutationMeta); err != nil { return nil, err }
+            mutationWire = append(mutationWire, mutationPrefix...)
+            if len(mutationPayload) > 0 {
+                body := make([]byte, len(mutationPayload)+16)
+                if err := block.EncryptWithNonce(body[:0], mutationNonce, mutationPayload); err != nil { return nil, err }
+                mutationWire = append(mutationWire, body...)
+            }
+            p.Wire = append(mutationWire, mutationSuffix...)
+        }
+'''
+    try:
+        for field, mutation in (
+            ("payload", "mutationPayload = []byte{0x42}; binary.BigEndian.PutUint16(mutationMeta[22:], 1)"),
+            ("seq", "binary.BigEndian.PutUint32(mutationMeta[10:], uint32(len(chunks)))"),
+        ):
+            path.write_text(text.replace(anchor, anchor + injection.replace('MUTATION', mutation)))
+            run("ack-" + field,
+                ["go", "run", ".", "packet", "../../build/packet-gate-evidence/rejected.c"],
+                False, "captured ack " + field + "=", ROOT / "tools/goldvec")
+    finally:
+        path.write_bytes(original)
+    run("ack-generator-restored", ["go", "run", ".", "packet",
+        "../../build/packet-gate-evidence/restored.c"], True,
+        "wrote", ROOT / "tools/goldvec")
+
+
 if __name__ == "__main__":
     LOGS.mkdir(parents=True, exist_ok=True)
     fixture_probes()
     close_probes()
+    ack_probes()
