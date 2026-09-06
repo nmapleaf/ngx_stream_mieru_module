@@ -1017,13 +1017,60 @@ static void test_packet_vectors(void)
 {
     size_t count = sizeof(goldvec_packet_vectors)/sizeof(goldvec_packet_vectors[0]);
     unsigned captures = 0, negatives = 0, boundaries = 0;
+    const char *capture_users[] = {"alice", "bob", "miaomiao"};
+    unsigned capture_counts[3] = {0}, capture_coverage[3] = {0};
     unsigned sessions[4][2] = {{0}}, padding[4][3] = {{0}};
     unsigned modes[4][5][2] = {{{0}}}, empty_modes[4] = {0};
     const uint8_t rotations[] = {0, 1, 15, 16, 240};
-    assert(count >= 81); /* 66 synthetic + 3 negative + >=4 per user captures */
     for (size_t i = 0; i < count; i++) {
         const gv_packet_vector_t *v = &goldvec_packet_vectors[i];
         fprintf(stderr, "packet vector %zu: %s\n", i, v->name);
+        /* Classification must agree in both directions, including negatives. */
+        assert(v->captured == (strncmp(v->name, "capture-", 8) == 0));
+        if (v->captured) {
+            size_t user = 0;
+            while (user < 3 && strcmp(v->username, capture_users[user])) user++;
+            assert(user < 3 && !v->reject);
+            char prefix[32];
+            snprintf(prefix, sizeof(prefix), "capture-%s-", capture_users[user]);
+            assert(!strncmp(v->name, prefix, strlen(prefix)));
+            assert(v->session_id == UINT32_C(0x50607080));
+            capture_counts[user]++;
+            switch (v->protocol) {
+            case 2:
+                assert(v->seq == 0 && v->status == 0);
+                assert(v->payload_len == sizeof("packet open request") - 1);
+                assert(!memcmp(v->payload, "packet open request", v->payload_len));
+                capture_coverage[user] |= 1;
+                break;
+            case 6:
+                assert(v->seq == 1 || v->seq == 2);
+                if (v->seq == 1) {
+                    assert(v->payload_len == sizeof("UDP client payload one") - 1);
+                    assert(!memcmp(v->payload, "UDP client payload one", v->payload_len));
+                    capture_coverage[user] |= 2;
+                } else {
+                    assert(v->payload_len == 257);
+                    for (size_t j = 0; j < v->payload_len; j++)
+                        assert(v->payload[j] == (uint8_t)j);
+                    capture_coverage[user] |= 4;
+                }
+                break;
+            case 4:
+            case 5:
+                /* Three application sends, then local Close; inputClose may
+                 * allocate the following seq for a competing close response. */
+                assert(v->seq == (v->protocol == 4 ? 3u : 4u));
+                assert(v->status == 0 && !v->payload_len && !v->wire_payload_len);
+                capture_coverage[user] |= 8;
+                break;
+            case 8: /* ACK does not consume a nextSend value. */
+                assert(v->seq <= 4 && !v->payload_len && !v->wire_payload_len);
+                break;
+            default:
+                assert(!"protocol outside known client capture trajectory");
+            }
+        }
         mieru_cipher_t block;
         uint8_t meta[32];
         packet_vector_key(v, &block, meta);
@@ -1080,7 +1127,12 @@ static void test_packet_vectors(void)
         free(out.payload);
         mieru_cipher_clean(&block);
     }
-    assert(captures >= 12 && negatives == 3 && boundaries == 2);
+    assert(negatives == 3 && boundaries == 2);
+    for (size_t i = 0; i < 3; i++) {
+        assert(capture_counts[i] >= 4 && capture_coverage[i] == 15);
+        printf("packet capture %s: %u records, open/data[1]/data[2]/close covered\n",
+            capture_users[i], capture_counts[i]);
+    }
     for (size_t i = 0; i < 4; i++) {
         assert(sessions[i][0] && sessions[i][1] && empty_modes[i]);
         for (size_t j = 0; j < 3; j++) assert(padding[i][j]);

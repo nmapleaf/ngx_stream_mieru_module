@@ -945,9 +945,26 @@ func GoldvecCaptureClientPackets(username, password string, sessionID uint32, ch
 				return nil, fmt.Errorf("captured protocol mismatch")
 			}
 			seen[seq] = true
-		case closeSessionRequest:
-			closed = true
-		case closeSessionResponse, ackClientToServer:
+		case closeSessionRequest, closeSessionResponse:
+			// Each chunk consumes one nextSend value (open=0, data=1...).
+			// This harness initiates cs.Close only after the peer ACKs all
+			// chunks; the peer has no independent application close. Thus
+			// our request allocates len(chunks). A competing peer request
+			// can make inputClose allocate len(chunks)+1 for our response.
+			// Close queues its request whereas inputClose outputs directly:
+			// do not infer allocation order from capture order, and accept
+			// repeated requests with the original sequence (retransmission).
+			wantSeq := uint32(len(chunks))
+			if protocolType(p.Meta[0]) == closeSessionResponse {
+				wantSeq++
+			}
+			if len(p.Payload) != 0 || binary.BigEndian.Uint16(p.Meta[15:]) != 0 || p.Meta[14] != uint8(statusOK) || seq != wantSeq {
+				return nil, fmt.Errorf("captured close protocol %d: status=%d payload=%d metadataPayload=%d seq=%d, want statusOK/empty/seq=%d", p.Meta[0], p.Meta[14], len(p.Payload), binary.BigEndian.Uint16(p.Meta[15:]), seq, wantSeq)
+			}
+			if protocolType(p.Meta[0]) == closeSessionRequest {
+				closed = true
+			}
+		case ackClientToServer:
 		default:
 			return nil, fmt.Errorf("unexpected captured protocol %d", p.Meta[0])
 		}
