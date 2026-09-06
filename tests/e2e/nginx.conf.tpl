@@ -12,6 +12,7 @@ stream {
     access_log @RUN_DIR@/mieru-access.log mieru_pid;
     mieru_replay_shm_size @REPLAY_SHM_SIZE@;
 
+    @UDP_SERVER_BLOCK@
     server {
         listen 127.0.0.1:@PORT_MIERU@@REUSEPORT_OPT@;
         mieru on;

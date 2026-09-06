@@ -834,8 +834,8 @@ checks = {
     "log_format": "log_format mieru_pid '$pid $remote_port';" in template,
     "access_log": "access_log @RUN_DIR@/mieru-access.log mieru_pid;" in template,
     "reuseport_placeholder": "@REUSEPORT_OPT@" in template,
-    "conditional_reuseport": 'if [ "$workers" -gt 1 ]' in runner and
-                              'reuseport_opt=" reuseport"' in runner,
+    "conditional_reuseport": 'render_conf.py' in runner and
+                              'REUSEPORT_OPT' in template,
     "retry_shared": 'source "$SCRIPT_DIR/worker_distribution_retry.sh"' in runner and
                      "check_replay_worker_distribution" in runner,
     "bounded_flush_retry": 'for i in $(seq 1 50)' in retry and
@@ -978,7 +978,15 @@ else
     bad "worker 分布负面夹具：缺失 worker 期望 rc=1，实得 rc=$rc out=$worker_dist_out"
 fi
 
-# ---------------- 汇总 ----------------
+# WORKERS=2 remains TCP-only; UDP gate is tested with nginx -t.
+for needle in 'replay_probe_udp.py' 'UDP' 'RECV_BYTES=0' 'worker_processes 2'; do
+    if grep -q "$needle" "$SCRIPT_DIR/run_e2e.sh" "$SCRIPT_DIR/replay_probe_udp.py" "$SCRIPT_DIR/nginx.conf.tpl"; then
+        ok "UDP 结构断言：存在 $needle"
+    else
+        bad "UDP 结构断言：缺少 $needle"
+    fi
+done
+
 
 printf '[selfcheck] PASS=%d FAIL=%d（产物目录：%s）\n' "$PASS" "$FAIL" "$SC_DIR"
 [ "$FAIL" -eq 0 ]

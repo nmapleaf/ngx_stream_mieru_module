@@ -217,32 +217,18 @@ wait_port_free() { # <port> <timeout_sec>
 }
 
 render_nginx_conf() { # <password> [workers] [replay-shm-size]
-    local password=$1 workers=${2:-$WORKERS} replay_size=${3:-$REPLAY_SHM_SIZE}
-    local reuseport_opt=""
-    if [ "$workers" -gt 1 ]; then
-        # Kernel-level reuseport hashing makes worker ownership observable in
-        # the multi-worker replay evidence; the one-worker listener keeps the
-        # ordinary listen option.
-        reuseport_opt=" reuseport"
-    fi
-    sed -e "s|@MODULE_SO@|$MODULE_SO|g" \
-        -e "s|@RUN_DIR@|$RUN_DIR|g" \
-        -e "s|@PORT_MIERU@|$PORT_MIERU|g" \
-        -e "s|@MIERU_USER@|$MIERU_USER|g" \
-        -e "s|@MIERU_PASSWORD@|$password|g" \
-        -e "s|@WORKERS@|$workers|g" \
-        -e "s|@REPLAY_SHM_SIZE@|$replay_size|g" \
-        -e "s|@REUSEPORT_OPT@|$reuseport_opt|g" \
-        "$SCRIPT_DIR/nginx.conf.tpl" > "$RUN_DIR/nginx.conf"
+    python3 "$SCRIPT_DIR/render_conf.py" nginx --module "$MODULE_SO" \
+        --run "$RUN_DIR" --port "$PORT_MIERU" --user "$MIERU_USER" \
+        --password "$1" --workers "${2:-$WORKERS}" \
+        --replay-size "${3:-$REPLAY_SHM_SIZE}" > "$RUN_DIR/nginx.conf" \
+        || die "nginx configuration rendering failed"
 }
 
-render_client_conf() { # <out> <password> <server_port>
-    sed -e "s|@PORT_SERVER@|$3|g" \
-        -e "s|@PORT_SOCKS5@|$PORT_SOCKS5|g" \
-        -e "s|@PORT_RPC@|$PORT_RPC|g" \
-        -e "s|@MIERU_USER@|$MIERU_USER|g" \
-        -e "s|@MIERU_PASSWORD@|$2|g" \
-        "$SCRIPT_DIR/client_config.json.tpl" > "$1"
+render_client_conf() { # <out> <password> <server_port> [TCP|UDP]
+    python3 "$SCRIPT_DIR/render_conf.py" client --port "$3" \
+        --socks "$PORT_SOCKS5" --rpc "$PORT_RPC" --user "$MIERU_USER" \
+        --password "$2" --workers "$WORKERS" --protocol "${4:-TCP}" > "$1" \
+        || die "client configuration rendering failed"
 }
 
 # 以 setsid 独立会话/进程组启动（Major 3①/4，修复轮 3）：$! 即 pgid，
@@ -474,6 +460,7 @@ cleanup() {
         record_client_pids
         sleep 0.5
     done
+    client_stop "$RUN_DIR/client-udp.json" "$LOG_DIR/client-udp.log" 2>/dev/null
     client_stop "$RUN_DIR/client1.json" "$LOG_DIR/client1.log" 2>/dev/null
     client_stop "$RUN_DIR/client2.json" "$LOG_DIR/client2.log" 2>/dev/null
     client_stop "$RUN_DIR/client_bad.json" "$LOG_DIR/client_bad.log" 2>/dev/null
@@ -1147,6 +1134,11 @@ for p in "$PORT_MIERU" "$PORT_HTTP" "$PORT_SOCKS5" "$PORT_RPC" "$PORT_RELAY"; do
     fi
 done
 
+# UDP sockets occupy a separate namespace from TCP; preflight both.
+if [ "$WORKERS" -eq 1 ] && ss -ulnH "sport = :$PORT_MIERU" | grep -q .; then
+    die "UDP port $PORT_MIERU occupied; choose a dedicated port, never kill its owner"
+fi
+
 # 测试内容：小固定文件（仓库内）+ 大随机文件（每轮重新生成）。
 # WORKERS=2 精简冒烟可用 E2E_SKIP_BIG_FILE=1 跳过 100MB 项；默认 0 的
 # 单 worker 全量回归仍生成并校验完整大文件，行为不变。
@@ -1161,6 +1153,28 @@ fi
 
 render_nginx_conf "$PASS1"
 render_client_conf "$RUN_DIR/client1.json" "$PASS1" "$PORT_MIERU"
+
+# ---------------- UDP gate acceptance (R1/R2): -t only ----------------
+if [ "$WORKERS" -eq 1 ]; then
+    for gate in early late; do
+        gate_dir=$RUN_DIR/gate-$gate
+        mkdir -p "$gate_dir/logs"
+        python3 "$SCRIPT_DIR/render_conf.py" nginx --module "$MODULE_SO" \
+            --run "$gate_dir" --port "$PORT_MIERU" --user "$MIERU_USER" \
+            --password "$PASS1" --workers 1 --replay-size "$REPLAY_SHM_SIZE" \
+            --gate "$gate" > "$gate_dir/nginx.conf" || die "gate rendering failed"
+        rc=0
+        timeout 15 "$NGINX_BIN" -p "$gate_dir" -c "$gate_dir/nginx.conf" -t \
+            > "$LOG_DIR/gate-$gate.log" 2>&1 || rc=$?
+        if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] \
+            && grep -q '\[emerg\].*mieru UDP requires worker_processes 1' "$LOG_DIR/gate-$gate.log"; then
+            ok "UDP gate $gate: nginx -t rejected workers=2 with required emerg"
+        else
+            die "UDP gate $gate failed (rc=$rc); see $LOG_DIR/gate-$gate.log"
+        fi
+    done
+    render_nginx_conf "$PASS1"
+fi
 
 # ---------------- 步骤 1：nginx -t ----------------
 
@@ -1201,6 +1215,70 @@ WORKER_ST=()
 for w in $START_WORKERS; do
     record_worker_st "$w" || bad "nginx 启动 worker $w 身份锁定失败"
 done
+
+# WORKERS=2 configuration must remain TCP-only; worker_processes 2 is gate negative.
+if [ "$WORKERS" -eq 1 ]; then
+    udp_owners=$(ss -ulnpH "sport = :$PORT_MIERU" | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u)
+    [ -n "$udp_owners" ] || die "UDP listener has no visible owner"
+    for owner in $udp_owners; do
+        case " $NGINX_MASTER_PID $START_WORKERS " in
+            *" $owner "*) ;;
+            *) die "UDP listener owned by unexpected pid=$owner" ;;
+        esac
+    done
+    ok "UDP listener ownership verified after gate recovery"
+    render_client_conf "$RUN_DIR/client-udp.json" "$PASS1" "$PORT_MIERU" UDP
+    client_start_checked "$RUN_DIR/client-udp.json" "$LOG_DIR/client-udp.log" "UDP client"
+    rc=0
+    curl --noproxy '' -sS --max-time 20 -x "socks5h://127.0.0.1:$PORT_SOCKS5" \
+        "http://127.0.0.1:$PORT_HTTP/known.txt" > "$RUN_DIR/udp-known.out" \
+        2> "$LOG_DIR/udp-curl.log" || rc=$?
+    if [ "$rc" -ne 0 ] || ! cmp -s "$RUN_DIR/udp-known.out" "$RUN_DIR/www/known.txt"; then
+        die "UDP interoperability failed (rc=$rc); R10: stop for glue investigation"
+    fi
+    ok "UDP SOCKS5 known.txt byte-exact"
+    UDP_CTL=$RUN_DIR/udp-replay.sock
+    UDP_READY=$RUN_DIR/udp-replay.ready
+    UDP_COUNTS=$RUN_DIR/udp-replay.json
+    UDP_DUMP=$RUN_DIR/udp-replay.bin
+    python3 "$SCRIPT_DIR/replay_probe_udp.py" serve --control "$UDP_CTL" \
+        --listen-port "$PORT_RELAY" --target-port "$PORT_MIERU" --dump "$UDP_DUMP" \
+        --counts "$UDP_COUNTS" --ready "$UDP_READY" > "$LOG_DIR/udp-replay.log" 2>&1 &
+    UDP_RELAY_PID=$!
+    sleep 0.2
+    render_client_conf "$RUN_DIR/client-udp-replay.json" "$PASS1" "$PORT_RELAY" UDP
+    client_stop "$RUN_DIR/client-udp.json" "$LOG_DIR/client-udp.log"
+    client_start_checked "$RUN_DIR/client-udp-replay.json" "$LOG_DIR/client-udp-replay.log" "UDP replay client"
+    curl --noproxy '' -sS --max-time 20 -x "socks5h://127.0.0.1:$PORT_SOCKS5" http://127.0.0.1:$PORT_HTTP/known.txt > /dev/null || die "UDP replay recording failed"
+    same=$(python3 "$SCRIPT_DIR/replay_probe_udp.py" replay --control "$UDP_CTL")
+    [ "$(printf '%s' "$same" | sed -n 's/.*"recv_bytes": \([0-9]*\).*/\1/p')" = 0 ] || die "R4 replay failed"
+    ok "R4 UDP same tuple replay 0B"
+    moved=$(python3 "$SCRIPT_DIR/replay_probe_udp.py" replay --control "$UDP_CTL" --migrate)
+    [ "$(printf '%s' "$moved" | sed -n 's/.*"recv_bytes": \([0-9]*\).*/\1/p')" = 0 ] || die "R5 replay failed"
+    ok "R5 UDP migrated source replay 0B"
+    curl --noproxy '' -sS --max-time 20 -x "socks5h://127.0.0.1:$PORT_SOCKS5" http://127.0.0.1:$PORT_HTTP/known.txt > /dev/null || die "R5 session was broken"
+    ok "R5 original UDP session remains usable"
+    reload_nginx_checked "UDP 同 size reload" "$PASS1" "$REPLAY_SHM_SIZE" \
+        || die "R6 UDP reload 闭环失败"
+    post_reload=$(python3 "$SCRIPT_DIR/replay_probe_udp.py" replay --control "$UDP_CTL")
+    [ "$(printf '%s' "$post_reload" | sed -n 's/.*"recv_bytes": \([0-9]*\).*/\1/p')" -gt 0 ] \
+        || die "R6 valid same-tuple replay did not produce response"
+    ok "R6 same-size reload retained valid replay (positive control)"
+    migrated_reload=$(python3 "$SCRIPT_DIR/replay_probe_udp.py" replay --control "$UDP_CTL" --migrate)
+    [ "$(printf '%s' "$migrated_reload" | sed -n 's/.*"recv_bytes": \([0-9]*\).*/\1/p')" = 0 ] \
+        || die "R6 shm replay history was not inherited"
+    ok "R6 same-size reload retained replay history for migrated source (0B)"
+    client_stop "$RUN_DIR/client-udp-replay.json" "$LOG_DIR/client-udp-replay.log"
+    render_client_conf "$RUN_DIR/client-udp-reconnect.json" "$PASS1" "$PORT_RELAY" UDP
+    client_start_checked "$RUN_DIR/client-udp-reconnect.json" "$LOG_DIR/client-udp-reconnect.log" "UDP reload reconnect client"
+    curl --noproxy '' -sS --max-time 20 -x "socks5h://127.0.0.1:$PORT_SOCKS5" http://127.0.0.1:$PORT_HTTP/known.txt > /dev/null \
+        || die "R6 UDP reconnect failed"
+    ok "R6 UDP client reconnected after reload"
+    client_stop "$RUN_DIR/client-udp-reconnect.json" "$LOG_DIR/client-udp-reconnect.log"
+    kill "$UDP_RELAY_PID" 2>/dev/null || true
+    wait "$UDP_RELAY_PID" 2>/dev/null || true
+    wait_port_free "$PORT_SOCKS5" 5 || die "UDP client socks5 port not released"
+fi
 
 # ---------------- 步骤 4：官方客户端（正确密码） ----------------
 

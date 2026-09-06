@@ -14,7 +14,7 @@
                         {
                             "port": @PORT_SERVER@,
                             "protocol": "TCP"
-                        }
+                        }@UDP_PORT_BINDING@
                     ]
                 }
             ],
