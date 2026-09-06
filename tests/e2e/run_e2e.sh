@@ -1245,26 +1245,35 @@ if [ "$WORKERS" -eq 1 ]; then
         --listen-port "$PORT_RELAY" --target-port "$PORT_MIERU" --dump "$UDP_DUMP" \
         --counts "$UDP_COUNTS" --ready "$UDP_READY" > "$LOG_DIR/udp-replay.log" 2>&1 &
     UDP_RELAY_PID=$!
-    sleep 0.2
+    for i in $(seq 1 50); do
+        [ -f "$UDP_READY" ] && break
+        kill -0 "$UDP_RELAY_PID" 2>/dev/null || die "UDP replay relay exited before ready"
+        sleep 0.1
+    done
+    [ -f "$UDP_READY" ] || die "UDP replay relay not ready within 5s"
     render_client_conf "$RUN_DIR/client-udp-replay.json" "$PASS1" "$PORT_RELAY" UDP
     client_stop "$RUN_DIR/client-udp.json" "$LOG_DIR/client-udp.log"
     client_start_checked "$RUN_DIR/client-udp-replay.json" "$LOG_DIR/client-udp-replay.log" "UDP replay client"
     curl --noproxy '' -sS --max-time 20 -x "socks5h://127.0.0.1:$PORT_SOCKS5" http://127.0.0.1:$PORT_HTTP/known.txt > /dev/null || die "UDP replay recording failed"
-    same=$(python3 "$SCRIPT_DIR/replay_probe_udp.py" replay --control "$UDP_CTL")
+    same=$(timeout 20 python3 "$SCRIPT_DIR/replay_probe_udp.py" replay --control "$UDP_CTL") || die "R4 replay probe timeout/failure"
+
     [ "$(printf '%s' "$same" | sed -n 's/.*"recv_bytes": \([0-9]*\).*/\1/p')" = 0 ] || die "R4 replay failed"
     ok "R4 UDP same tuple replay 0B"
-    moved=$(python3 "$SCRIPT_DIR/replay_probe_udp.py" replay --control "$UDP_CTL" --migrate)
+    moved=$(timeout 20 python3 "$SCRIPT_DIR/replay_probe_udp.py" replay --control "$UDP_CTL" --migrate) || die "R5 replay probe timeout/failure"
+
     [ "$(printf '%s' "$moved" | sed -n 's/.*"recv_bytes": \([0-9]*\).*/\1/p')" = 0 ] || die "R5 replay failed"
     ok "R5 UDP migrated source replay 0B"
     curl --noproxy '' -sS --max-time 20 -x "socks5h://127.0.0.1:$PORT_SOCKS5" http://127.0.0.1:$PORT_HTTP/known.txt > /dev/null || die "R5 session was broken"
     ok "R5 original UDP session remains usable"
     reload_nginx_checked "UDP 同 size reload" "$PASS1" "$REPLAY_SHM_SIZE" \
         || die "R6 UDP reload 闭环失败"
-    post_reload=$(python3 "$SCRIPT_DIR/replay_probe_udp.py" replay --control "$UDP_CTL")
+    post_reload=$(timeout 20 python3 "$SCRIPT_DIR/replay_probe_udp.py" replay --control "$UDP_CTL") || die "R6 replay probe timeout/failure"
+
     [ "$(printf '%s' "$post_reload" | sed -n 's/.*"recv_bytes": \([0-9]*\).*/\1/p')" -gt 0 ] \
         || die "R6 valid same-tuple replay did not produce response"
     ok "R6 same-size reload retained valid replay (positive control)"
-    migrated_reload=$(python3 "$SCRIPT_DIR/replay_probe_udp.py" replay --control "$UDP_CTL" --migrate)
+    migrated_reload=$(timeout 20 python3 "$SCRIPT_DIR/replay_probe_udp.py" replay --control "$UDP_CTL" --migrate) || die "R6 migrated replay probe timeout/failure"
+
     [ "$(printf '%s' "$migrated_reload" | sed -n 's/.*"recv_bytes": \([0-9]*\).*/\1/p')" = 0 ] \
         || die "R6 shm replay history was not inherited"
     ok "R6 same-size reload retained replay history for migrated source (0B)"

@@ -158,10 +158,12 @@ def main():
     parser.add_argument('--dump')
     parser.add_argument('--counts')
     parser.add_argument('--ready')
-    parser.add_argument('--migrate', action='store_true')
+    parser.add_argument('--max-bytes', type=int, default=1048576)
     args = parser.parse_args()
     try:
         if args.mode == 'serve':
+            if args.max_bytes <= 0:
+                raise ValueError('max-bytes must be positive')
             return serve(args)
         print(json.dumps(control(args.control, {'command': args.mode,
                                                  'migrate': args.migrate})))
