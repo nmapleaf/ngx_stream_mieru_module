@@ -2965,16 +2965,20 @@ static void udp_config_listen(conf_fxt_t *f, int type)
 static void test_udp_gate_order(void) {
     static const struct {
         const char *name;
-        ngx_int_t before, after, expected;
+        ngx_int_t before, after, expected, parse_expected;
         int type;
     } cases[] = {
-        {"udp gate order: omitted defaults to one", NGX_CONF_UNSET, NGX_CONF_UNSET, NGX_OK, SOCK_DGRAM},
-        {"udp gate order: trailing one", NGX_CONF_UNSET, 1, NGX_OK, SOCK_DGRAM},
-        {"udp gate order: trailing two", NGX_CONF_UNSET, 2, NGX_ERROR, SOCK_DGRAM},
-        /* nginx's auto setter expands to ngx_ncpu; stub a four-CPU host. */
-        {"udp gate order: auto four", 4, 4, NGX_ERROR, SOCK_DGRAM},
-        {"udp gate order: TCP two", 2, 2, NGX_OK, SOCK_STREAM},
-        {"udp gate order: unresolved is not one", NGX_CONF_UNSET, NGX_CONF_UNSET, NGX_ERROR, SOCK_DGRAM}
+        {"udp gate order: omitted defaults to one", NGX_CONF_UNSET, NGX_CONF_UNSET, NGX_OK, NGX_OK, SOCK_DGRAM},
+        {"udp gate order: trailing one", NGX_CONF_UNSET, 1, NGX_OK, NGX_OK, SOCK_DGRAM},
+        {"udp gate order: trailing two", NGX_CONF_UNSET, 2, NGX_ERROR, NGX_OK, SOCK_DGRAM},
+        /* nginx's auto setter expands to ngx_ncpu before postconfiguration. */
+        {"udp gate order: leading auto four", 4, 4, NGX_ERROR, NGX_ERROR, SOCK_DGRAM},
+        {"udp gate order: leading two", 2, 2, NGX_ERROR, NGX_ERROR, SOCK_DGRAM},
+        {"udp gate order: leading one", 1, 1, NGX_OK, NGX_OK, SOCK_DGRAM},
+        {"udp gate order: leading auto one", 1, 1, NGX_OK, NGX_OK, SOCK_DGRAM},
+        {"udp gate order: trailing auto four", NGX_CONF_UNSET, 4, NGX_ERROR, NGX_OK, SOCK_DGRAM},
+        {"udp gate order: TCP two", 2, 2, NGX_OK, NGX_OK, SOCK_STREAM},
+        {"udp gate order: unresolved is not one", NGX_CONF_UNSET, NGX_CONF_UNSET, NGX_ERROR, NGX_OK, SOCK_DGRAM}
     };
     size_t i;
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -2987,7 +2991,18 @@ static void test_udp_gate_order(void) {
         check_true("udp gate order: main conf", conf_init_main(&f) == NGX_CONF_OK);
         udp_config_listen(&f, cases[i].type);
         f.ccf.worker_processes = cases[i].before;
-        check_int(cases[i].name, module_ctx()->postconfiguration(&f.cf), NGX_OK);
+        ngx_stub_log_clear();
+        {
+            char label[128];
+            snprintf(label, sizeof(label), "%s: postconfiguration", cases[i].name);
+            check_int(label, module_ctx()->postconfiguration(&f.cf),
+                      cases[i].parse_expected);
+        }
+        if (cases[i].parse_expected == NGX_ERROR) {
+            check_log_contains("udp gate order: early diagnostic", "mieru UDP requires worker_processes 1");
+            check_int("udp gate order: early emerg", ngx_stub_last_log_level, NGX_LOG_EMERG);
+        }
+        /* Independently verify the final guard, even after an early rejection. */
         /* Finish parsing trailing directives, then core init_conf defaults. */
         f.ccf.worker_processes = cases[i].after;
         if (i == 0 && f.ccf.worker_processes == NGX_CONF_UNSET) {

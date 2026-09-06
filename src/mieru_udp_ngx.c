@@ -104,6 +104,19 @@ ngx_stream_mieru_udp_gate(ngx_conf_t *cf)
         }
     }
     main->udp_enabled = enabled != 0;
+    if (main->udp_enabled) {
+        ngx_core_conf_t *ccf;
+
+        ccf = (ngx_core_conf_t *) ngx_get_conf(cf->cycle->conf_ctx,
+                                               ngx_core_module);
+        if (ccf != NULL && ccf->worker_processes != NGX_CONF_UNSET
+            && ccf->worker_processes != 1)
+        {
+            ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                          "mieru UDP requires worker_processes 1");
+            return NGX_ERROR;
+        }
+    }
     return NGX_OK;
 }
 
