@@ -1216,6 +1216,17 @@ for w in $START_WORKERS; do
     record_worker_st "$w" || bad "nginx 启动 worker $w 身份锁定失败"
 done
 
+udp_result_field() {
+    python3 - "$1" "$2" <<'PY'
+import json,sys
+try:
+ d=json.loads(sys.argv[1]); k=sys.argv[2]; v=d[k]
+ if k in ('recv_bytes','source_port','original_source_port') and (not isinstance(v,int) or v<0): raise ValueError(k)
+ print(v)
+except Exception as e: print('invalid UDP replay JSON: '+str(e),file=sys.stderr); sys.exit(2)
+PY
+}
+
 # WORKERS=2 configuration must remain TCP-only; worker_processes 2 is gate negative.
 if [ "$WORKERS" -eq 1 ]; then
     udp_owners=$(ss -ulnpH "sport = :$PORT_MIERU" | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u)

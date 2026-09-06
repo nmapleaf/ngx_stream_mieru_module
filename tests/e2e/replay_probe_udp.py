@@ -90,6 +90,8 @@ def serve(args):
                             sockets.append(probe)
                             probe.bind(('127.0.0.1', 0))
                             probe.connect(('127.0.0.1', args.target_port))
+                        if len(payload) > args.max_bytes:
+                            raise RuntimeError('recorded payload exceeds max-bytes')
                         pending = {'conn': conn, 'probe': probe, 'migrated': migrated,
                                    'deadline': time.monotonic() + 1.0,
                                    'recv_bytes': 0, 'old_recv_bytes': 0,
@@ -111,6 +113,8 @@ def serve(args):
                     upstream = by_client[addr]
                     if upstream.send(data) != len(data):
                         raise RuntimeError('partial UDP forward')
+    if len(data) > args.max_bytes:
+                        raise RuntimeError('UDP datagram exceeds max-bytes')
                     state['c2s_bytes'] += len(data)
                     state['datagrams'] += 1
                     if first is None:
