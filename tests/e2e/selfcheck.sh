@@ -1008,7 +1008,8 @@ fi
 rc=0
 logic_out=$( (cd "$SCRIPT_DIR" && python3 test_multiudp_logic.py) 2>&1) || rc=$?
 if [ "$rc" -eq 0 ] && printf '%s' "$logic_out" | grep -q '^OK$'; then
-    ok "迁移采样：注入落点验证 SKIP+warning 路径可达且有界 16 次（4 项）"
+    ok "multiudp：迁移采样 + codec 身份闭环（$(printf '%s' "$logic_out" | grep -oE 'Ran [0-9]+' | cut -d' ' -f2) 项）"
+    printf '%s\n' "$logic_out" | grep -E 'RED old PGID|GREEN matching codec'
 else
     bad "迁移采样：test_multiudp_logic.py 失败（rc=$rc）"
     printf '%s\n' "$logic_out"

@@ -480,11 +480,11 @@ PYEOF
 # 探针自身所有等待/收发均有内部期限，但失败出口必须回收它及其在飞的
 # codec 子进程：探针以 setsid 独立进程组 spawn，探针与 codec 子进程同组；
 # 有界组停止（先 TERM 后 KILL，均带僵尸安全的有界轮询），leader 已退出
-# 时仅回收 exe 身份核对为本探针 python/udp_codec 的遗留组成员。pgid 复用
-# 防护：组号只在探针存活期间有效，回收/自然退出后立即清空。
+# 时只按 spawn 记录的 codec PID+starttime 与固定 exe 经 pidfd 回收，
+# 不按已失效的数字 PGID 枚举；无身份记录或核对失败绝不裸杀。
 multiudp_stop() {
     [ -n "$MULTIUDP_PGID" ] || return 0
-    local i m exe st
+    local i m st extra rc failed=0
     if pid_alive "$MULTIUDP_PID"; then
         st=$(proc_starttime "$MULTIUDP_PID") || st=""
         if [ -n "$MULTIUDP_ST" ] && [ "$st" != "$MULTIUDP_ST" ]; then
@@ -508,17 +508,38 @@ multiudp_stop() {
         fi
     fi
     wait "$MULTIUDP_PID" 2>/dev/null || true
-    # leader 已退出时，组内只可能是它遗留的 codec 子进程：按 exe 身份核对后回收。
-    for m in $(pgrep -g "$MULTIUDP_PGID" 2>/dev/null); do
-        exe=$(readlink "/proc/$m/exe" 2>/dev/null) || continue
-        case "$exe" in
-            */python3*|"$REPO_ROOT"/tests/bin/udp_codec*)
-                kill -KILL "$m" 2>/dev/null || true ;;
-            *) log "multiudp 组 $MULTIUDP_PGID 成员 $m 身份不符（$exe），跳过" ;;
-        esac
-    done
+    # leader 退出后 PGID 不再证明归属。仅使用 spawn 身份三元组，
+    # pidfd 同时封闭核对与发信号间的 PID 复用窗口。
+    if [ -f "$RUN_DIR/multiudp.codec" ]; then
+        while read -r m st extra; do
+            if [[ ! "$m" =~ ^[1-9][0-9]*$ || ! "$st" =~ ^[0-9]+$ || -n "$extra" ]]; then
+                log "multiudp：codec 身份记录无效，跳过 [$m $st $extra]"
+                continue
+            fi
+            rc=0
+            python3 "$SCRIPT_DIR/pidfd_sig.py" --pid "$m" --starttime "$st" \
+                --exe "$REPO_ROOT/tests/bin/udp_codec" --sig KILL > /dev/null 2>&1 || rc=$?
+            case "$rc" in
+                0) ;;
+                4) continue ;;  # 已退出
+                3) log "multiudp：codec PID $m 身份已变，跳过 kill"; continue ;;
+                *) bad "multiudp：pidfd_sig 内部错误（pid=$m rc=$rc）"
+                   failed=1; continue ;;
+            esac
+            for i in $(seq 1 30); do
+                pid_alive "$m" || break
+                sleep 0.1
+            done
+            if pid_alive "$m"; then
+                bad "multiudp：codec PID $m SIGKILL 后 3s 仍未退出"
+                failed=1
+            fi
+        done < "$RUN_DIR/multiudp.codec"
+    else
+        log "multiudp：codec 身份文件缺失，跳过遗留进程回收"
+    fi
     MULTIUDP_PGID=""; MULTIUDP_PID=""; MULTIUDP_ST=""
-    return 0
+    return "$failed"
 }
 
 # 有界等待探针落盘指定 ready 文件；探针中途死亡或超时都返回非零，
@@ -1473,6 +1494,7 @@ if [ "$WORKERS" -eq 2 ]; then
         --known "$RUN_DIR/www/known.txt" --port "$PORT_MIERU" --http "$PORT_HTTP" \
         --ready "$RUN_DIR/multiudp.ready" --resume "$RUN_DIR/multiudp.resume" \
         --ready2 "$RUN_DIR/multiudp.ready2" --resume2 "$RUN_DIR/multiudp.resume2" \
+        --codec-identities "$RUN_DIR/multiudp.codec" \
         --result "$RUN_DIR/multiudp.json" > "$LOG_DIR/multiudp.log" 2>&1 &
     MULTIUDP_PID=$!
     MULTIUDP_PGID=""

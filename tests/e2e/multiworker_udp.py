@@ -26,6 +26,8 @@ import socket
 import subprocess
 import time
 
+from pidfd_sig import read_starttime
+
 MIGRATION_ATTEMPT_CAP = 16
 
 
@@ -62,9 +64,22 @@ class Experiment:
         self.workers = set(args.workers.split())
 
     def codec(self, mode, data, *fields):
-        out = subprocess.run([self.args.codec, mode, self.args.user,
-                              self.args.password, str(self.wall), *map(str, fields)],
-                             input=data, capture_output=True, timeout=5, check=True).stdout
+        command = [self.args.codec, mode, self.args.user, self.args.password,
+                   str(self.wall), *map(str, fields)]
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as child:
+            try:
+                # Before communicate/wait can reap this child, even a fast exit
+                # retains its /proc starttime as a zombie (no PID reuse).
+                with Path(self.args.codec_identities).open('a') as identities:
+                    identities.write(f'{child.pid} {read_starttime(child.pid)}\n')
+                out, err = child.communicate(data, timeout=5)
+            except BaseException:
+                child.kill()
+                child.communicate()
+                raise
+            if child.returncode:
+                raise subprocess.CalledProcessError(child.returncode, command, out, err)
         return out if mode == 'encode' else json.loads(out)
 
     def encode(self, protocol, sid, seq=0, payload=b'', unack=0):
@@ -257,7 +272,8 @@ class Experiment:
         received = self.receive([replay_sock])[replay_sock]
         assert not received, 'packet B was not recorded into the shared replay zone'
         assert self.worker(replay_sock, boundary) == replay_pid
-        self.record('packet-b-replay', source_port=packet_b_sock.getsockname()[1],
+        self.record('packet-b-replay', source_port=replay_sock.getsockname()[1],
+                    original_source_port=packet_b_sock.getsockname()[1],
                     pid=replay_pid, recv_bytes=0)
 
         Path(self.args.ready).write_text(json.dumps({'stage': 'reload-ready'}))
@@ -291,7 +307,8 @@ class Experiment:
         same_tuple_bytes = sum(len(w) for w, _ in received)
         self.close(original, sid_a, 1)
         self.record('reload-inheritance',
-                    source_port=packet_b_sock.getsockname()[1],
+                    source_port=replay_sock.getsockname()[1],
+                    original_source_port=packet_b_sock.getsockname()[1],
                     replay_pid=replay_pid, migrated_bytes=0,
                     same_tuple_pid=worker_a,
                     same_tuple_source_port=original.getsockname()[1],
@@ -311,7 +328,8 @@ class Experiment:
         assert fresh_bytes > 0, 'fresh zone did not accept the migrated packet-B replay'
         assert any(d['protocol'] == 3 and d['sid'] == sid_b for _, d in received), received
         self.close(replay_sock, sid_b, 1)
-        self.record('fresh-zone-replay', source_port=packet_b_sock.getsockname()[1],
+        self.record('fresh-zone-replay', source_port=replay_sock.getsockname()[1],
+                    original_source_port=packet_b_sock.getsockname()[1],
                     pid=self.worker(replay_sock, boundary), recv_bytes=fresh_bytes)
         return {'status': 'passed', 'events': self.events}
 
@@ -319,7 +337,7 @@ class Experiment:
 def main():
     parser = argparse.ArgumentParser()
     for name in ('codec', 'user', 'password', 'workers', 'access', 'known', 'ready',
-                 'resume', 'ready2', 'resume2', 'result'):
+                 'resume', 'ready2', 'resume2', 'result', 'codec-identities'):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--port', required=True, type=int)
     parser.add_argument('--http', required=True, type=int)

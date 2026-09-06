@@ -134,17 +134,24 @@ def check_cross_worker_replay(event, workers):
         raise InvalidResult('cross-worker-replay original_pid equals pid (no worker relation)')
 
 
-def check_packet_b_replay(event, workers):
-    require_fields(event, ['source_port', 'pid', 'recv_bytes'])
+def require_migrated_ports(event):
     require_port(event, 'source_port')
+    require_port(event, 'original_source_port')
+    if event['source_port'] == event['original_source_port']:
+        raise InvalidResult(f'{event["assertion"]} replay tuple equals recording tuple')
+
+
+def check_packet_b_replay(event, workers):
+    require_fields(event, ['source_port', 'original_source_port', 'pid', 'recv_bytes'])
+    require_migrated_ports(event)
     require_pid(event, 'pid', workers)
     require_bytes(event, 'recv_bytes', zero=True)
 
 
 def check_reload_inheritance(event, workers):
-    require_fields(event, ['source_port', 'replay_pid', 'migrated_bytes',
+    require_fields(event, ['source_port', 'original_source_port', 'replay_pid', 'migrated_bytes',
                            'same_tuple_pid', 'same_tuple_source_port', 'same_tuple_bytes'])
-    require_port(event, 'source_port')
+    require_migrated_ports(event)
     require_pid(event, 'replay_pid', workers)
     require_bytes(event, 'migrated_bytes', zero=True)
     require_pid(event, 'same_tuple_pid', workers)
@@ -153,8 +160,8 @@ def check_reload_inheritance(event, workers):
 
 
 def check_fresh_zone_replay(event, workers):
-    require_fields(event, ['source_port', 'pid', 'recv_bytes'])
-    require_port(event, 'source_port')
+    require_fields(event, ['source_port', 'original_source_port', 'pid', 'recv_bytes'])
+    require_migrated_ports(event)
     require_pid(event, 'pid', workers)
     require_bytes(event, 'recv_bytes', positive=True)
 
@@ -217,12 +224,15 @@ def sample_result():
              'original_pid': '101', 'pid': '102', 'close_session_id': 1912602634},
             {'assertion': 'cross-worker-replay', 'original_pid': '101', 'pid': '102',
              'source_port': 60802, 'recv_bytes': 0},
-            {'assertion': 'packet-b-replay', 'source_port': 38733, 'pid': '101',
+            {'assertion': 'packet-b-replay', 'source_port': 41722,
+             'original_source_port': 38733, 'pid': '101',
              'recv_bytes': 0},
-            {'assertion': 'reload-inheritance', 'source_port': 38733,
+            {'assertion': 'reload-inheritance', 'source_port': 60802,
+             'original_source_port': 38733,
              'replay_pid': '102', 'migrated_bytes': 0, 'same_tuple_pid': '101',
              'same_tuple_source_port': 37325, 'same_tuple_bytes': 96},
-            {'assertion': 'fresh-zone-replay', 'source_port': 38733, 'pid': '102',
+            {'assertion': 'fresh-zone-replay', 'source_port': 60802,
+             'original_source_port': 38733, 'pid': '102',
              'recv_bytes': 96},
         ],
     }
@@ -278,6 +288,14 @@ def self_test():
     reject('same-tuple control got no bytes', lambda d: d['events'][6].update(same_tuple_bytes=0))
     reject('fresh zone did not accept the replay (red state missing)',
            lambda d: d['events'][7].update(recv_bytes=0))
+    for index in (5, 6, 7):
+        name = sample_result()['events'][index]['assertion']
+        reject(f'{name} same replay/recording port',
+               lambda d, i=index: d['events'][i].update(source_port=38733))
+        reject(f'{name} missing original_source_port',
+               lambda d, i=index: d['events'][i].pop('original_source_port'))
+        reject(f'{name} original_source_port as string',
+               lambda d, i=index: d['events'][i].update(original_source_port='38733'))
     # Structural contradictions.
     reject('status failed', lambda d: d.update(status='failed'))
     reject('unknown assertion', lambda d: d['events'][1].update(assertion='bogus'))
