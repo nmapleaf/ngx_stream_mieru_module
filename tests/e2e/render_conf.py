@@ -17,13 +17,15 @@ def substitute(name, values):
 def render_nginx(module, run, port, user, password, workers, replay_size, gate='',
                  udp_reuseport=True, udp=False):
     reuseport = ' reuseport' if workers >= 2 and udp_reuseport and not gate else ''
+    tcp_reuseport = ' reuseport' if workers >= 2 else ''
     udp = (f'server {{ listen 127.0.0.1:{port} udp{reuseport}; mieru on; '
            f'mieru_user name={user} password={password}; mieru_mtu 1400; }}') if udp or gate else ''
     text = substitute('nginx.conf.tpl', {
         'MODULE_SO': module, 'RUN_DIR': run, 'PORT_MIERU': port,
         'MIERU_USER': user, 'MIERU_PASSWORD': password,
-        'WORKERS': 2 if gate in ('early', 'late') else workers, 'REPLAY_SHM_SIZE': replay_size,
-        'REUSEPORT_OPT': '',
+        'WORKERS': 2 if gate in ('early', 'late', 'udp-no-reuseport') else workers, 'REPLAY_SHM_SIZE': replay_size,
+
+        'REUSEPORT_OPT': tcp_reuseport,
         'UDP_SERVER_BLOCK': udp,
     })
     if gate == 'late':

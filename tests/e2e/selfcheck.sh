@@ -32,6 +32,9 @@
 #                  日志基线时，quit 必须安全跳过完整性检查并继续审计。
 #   9. worker-distribution-retry —— 实际调用共享重试函数，验证延迟日志最终
 #                  成功及 50 次耗尽后的失败返回码。
+#  10. V2b2-fixround1 —— 配置契约测试（gate 强制 workers=2/TCP reuseport/
+#                  workers=1 阳性）、迁移采样 SKIP 路径注入可达、multiudp
+#                  严格校验器负例、多 worker UDP 新阶段结构断言。
 #
 # run_e2e.sh 每轮开头自动调用本脚本（E2E_SKIP_SELFCHECK=1 可跳过），
 # 也可独立执行：tests/e2e/selfcheck.sh
@@ -984,6 +987,61 @@ for needle in 'replay_probe_udp.py" replay --control' 'post_reload" recv_bytes' 
         ok "UDP 结构断言：存在锚点 $needle"
     else
         bad "UDP 结构断言：缺少锚点 $needle"
+    fi
+done
+
+# ---------------- 14. V2b.2 修复轮 1：配置契约 + 多 worker UDP 阶段结构 --------
+# m1：接入配置契约测试（renderer 对三个 gate 强制 workers=2、多 worker TCP
+# reuseport 渲染、workers=1 阳性）；M6 迁移采样 SKIP 路径注入可达；M4
+# 严格校验器正例/负例；新阶段结构断言（两段握手、fresh-zone 反例、探针
+# 有界回收、完整 emerg 文案、严格校验接线）。
+
+rc=0
+config_out=$( (cd "$SCRIPT_DIR" && python3 test_udp_config.py) 2>&1) || rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$config_out" | grep -q '^OK$'; then
+    ok "配置契约：test_udp_config.py 全过（$(printf '%s' "$config_out" | grep -oE 'Ran [0-9]+' | cut -d' ' -f2) 项）"
+else
+    bad "配置契约：test_udp_config.py 失败（rc=$rc）"
+    printf '%s\n' "$config_out"
+fi
+
+rc=0
+logic_out=$( (cd "$SCRIPT_DIR" && python3 test_multiudp_logic.py) 2>&1) || rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$logic_out" | grep -q '^OK$'; then
+    ok "迁移采样：注入落点验证 SKIP+warning 路径可达且有界 16 次（4 项）"
+else
+    bad "迁移采样：test_multiudp_logic.py 失败（rc=$rc）"
+    printf '%s\n' "$logic_out"
+fi
+
+rc=0
+validate_out=$(python3 "$SCRIPT_DIR/validate_multiudp.py" --self-test 2>&1) || rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$validate_out" | grep -q 'selftest PASS='; then
+    ok "multiudp 严格校验器：正例通过 + 缺字段/错类型/矛盾结果负例全拒（$(printf '%s' "$validate_out" | grep -oE 'PASS=[0-9]+' | cut -d= -f2) 项）"
+else
+    bad "multiudp 严格校验器自检失败（rc=$rc）"
+    printf '%s\n' "$validate_out"
+fi
+
+# 新阶段结构断言（m1）：锚定两段握手、fresh-zone 反例 reload、探针有界
+# 回收、完整 emerg 文案与严格校验器接线。
+for needle in 'multiudp.ready2' 'multiudp.resume2' 'multiudp_stop' \
+              'multi-worker UDP fresh-zone reload' 'validate_multiudp.py' \
+              'gate-udp-single-worker' \
+              'requires listen ... udp reuseport' \
+              'setsid python3 "$SCRIPT_DIR/multiworker_udp.py"'; do
+    if grep -qF "$needle" "$SCRIPT_DIR/run_e2e.sh"; then
+        ok "多 worker UDP 阶段结构：存在锚点 $needle"
+    else
+        bad "多 worker UDP 阶段结构：缺少锚点 $needle"
+    fi
+done
+for needle in 'fresh-zone-replay' 'packet-b-replay' 'reload-inheritance' \
+              'migration_sampling'; do
+    if grep -qF "$needle" "$SCRIPT_DIR/multiworker_udp.py"; then
+        ok "多 worker UDP 探针结构：存在锚点 $needle"
+    else
+        bad "多 worker UDP 探针结构：缺少锚点 $needle"
     fi
 done
 

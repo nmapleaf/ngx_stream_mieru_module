@@ -36,13 +36,24 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(bindings, [{'port': 29999, 'protocol': 'UDP'}])
 
     def test_gate_variants(self):
-        for gate in ('early', 'late', 'udp-no-reuseport'):
+        for gate in ('early', 'late'):
             conf = render_nginx('/module.so', '/run', 29999, 'alice', 'secret',
                                 1, '64m', gate, udp=True)
             self.assertIn(' udp;', conf)
             self.assertEqual(conf.count('worker_processes 2;'), 1)
             self.assertEqual(conf.index('worker_processes 2;') < conf.index('stream {'),
                              gate != 'late')
+
+    def test_udp_no_reuseport_gate_is_two_workers(self):
+        conf = render_nginx('/module.so', '/run', 29999, 'alice', 'secret',
+                            1, '64m', 'udp-no-reuseport', udp=True)
+        self.assertIn('listen 127.0.0.1:29999 udp;', conf)
+        self.assertEqual(conf.count('worker_processes 2;'), 1)
+
+    def test_udp_no_reuseport_single_worker_is_allowed(self):
+        conf = render_nginx('/module.so', '/run', 29999, 'alice', 'secret',
+                            1, '64m', udp=True, udp_reuseport=False)
+        self.assertIn('listen 127.0.0.1:29999 udp;', conf)
 
     def test_explicit_no_reuseport(self):
         conf = render_nginx('/module.so', '/run', 29999, 'alice', 'secret',

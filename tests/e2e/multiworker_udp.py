@@ -4,7 +4,19 @@
 The C adapter authenticates responses using the existing codec. Unknown-session
 DATA maps kernel affinity without creating sessions. Migration uses *fresh*
 DATA, not the recorded OPEN whose nonce is already in the global replay zone.
-A file barrier lets the shell's audited reload run while our tuples stay bound.
+
+Two independently recorded packets back the reload evidence (review M2):
+packet A stays on its own tuple as the same-tuple positive control, while
+packet B is replayed from a different tuple to prove the reload inherited the
+shared replay zone. The size-change reload afterwards rebuilds an empty zone
+and the identical packet-B replay must then be accepted: the red state that
+proves the 0B inheritance assertion really discriminates.
+
+One file barrier per phase lets the shell's audited reload run while our
+tuples stay bound: ready/resume bracket the same-size reload, and
+ready2/resume2 bracket the fresh-zone (64m->32m) reload. Every wait and
+socket operation is bounded, so a supervised kill always reclaims the probe
+and its codec children promptly.
 """
 import argparse
 import json
@@ -13,6 +25,31 @@ import select
 import socket
 import subprocess
 import time
+
+MIGRATION_ATTEMPT_CAP = 16
+
+
+def migration_sampling(emit, attempt, candidates, cap=MIGRATION_ATTEMPT_CAP):
+    """Bounded migration sampling that branches on the observed landing (M6).
+
+    attempt(sock) performs one live probe and returns the record classified by
+    the *actual* landing ('migration-same' or 'migration-cross'); emit(record)
+    publishes it. Sampling stops at the first cross-worker landing or after
+    cap attempts, emitting SKIP+warning when no attempt landed on another
+    worker. Deliberately free of live sockets so unit tests can inject
+    landings and reach the SKIP path deterministically.
+    """
+    cross = False
+    for candidate in candidates[:cap]:
+        record = attempt(candidate)
+        emit(record)
+        if record['assertion'] == 'migration-cross':
+            cross = True
+            break
+    if not cross:
+        emit({'assertion': 'migration-cross-SKIP',
+              'warning': f'no different worker in at most {cap} attempts'})
+    return cross
 
 
 class Experiment:
@@ -72,6 +109,15 @@ class Experiment:
             time.sleep(0.05)
         raise RuntimeError(f'no completed UDP access-log mapping for source {port}')
 
+    def wait_reload(self, path, label):
+        deadline = time.monotonic() + 45
+        while not Path(path).exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f'{label} did not resume within 45s')
+            time.sleep(0.05)
+        self.workers = set(Path(path).read_text().split())
+        assert len(self.workers) == 2, self.workers
+
     def record(self, name, **values):
         event = {'assertion': name, **values}
         self.events.append(event)
@@ -111,7 +157,7 @@ class Experiment:
 
     def run(self):
         pool = []
-        for _ in range(16):
+        for _ in range(MIGRATION_ATTEMPT_CAP):
             sock = self.new_socket()
             pid = self.map_socket(sock)
             pool.append((sock, pid))
@@ -137,11 +183,7 @@ class Experiment:
         assert affinity == [worker_a] * 3, affinity
         self.record('affinity', source_port=original.getsockname()[1], pids=affinity)
 
-        # Try both observed branches, with at most 16 migrated source tuples.
-        cross = False
-        candidates = [s for s, p in pool if s is not original and p == worker_a]
-        candidates += [s for s, p in pool if p != worker_a]
-        for candidate in candidates[:16]:
+        def migration_attempt(candidate):
             expected = next(p for s, p in pool if s is candidate)
             sid = self.next_sid()
             self.opened(original, sid)
@@ -149,75 +191,131 @@ class Experiment:
             candidate.send(self.encode(6, sid, 1, self.http_request(), 2))
             received = self.receive([original, candidate], 1)
             landed = self.worker(candidate, boundary)
-            assert landed == expected
+            assert landed == expected, (landed, expected)
+            port = candidate.getsockname()[1]
+            record = None
             if landed != worker_a:
                 assert any(d['protocol'] == 4 and d['sid'] == sid
                            for _, d in received[candidate]), 'missing authenticated closeSessionRequest'
-                cross = True
-                self.record('migration-cross', source_port=candidate.getsockname()[1],
-                            original_pid=worker_a, pid=landed, close_session_id=sid)
+                record = {'assertion': 'migration-cross', 'source_port': port,
+                          'original_pid': worker_a, 'pid': landed,
+                          'close_session_id': sid}
             else:
                 assert not received[candidate], 'same-worker migration responded to new address'
                 assert Path(self.args.known).read_bytes() in self.payload(received[original], sid), 'no HTTP delivery/old-address response'
-                self.record('migration-same', source_port=candidate.getsockname()[1],
-                            pid=landed, recv_bytes=0, old_recv_bytes=sum(len(w) for w, _ in received[original]))
+                record = {'assertion': 'migration-same', 'source_port': port,
+                          'pid': landed, 'recv_bytes': 0,
+                          'old_recv_bytes': sum(len(w) for w, _ in received[original])}
+            # 每轮尝试都关闭会话：不关则 original 上的伪连接要等 socks
+            # deadline 才 teardown，后续 worker() 查找会被拖爆。
             self.close(original, sid)
-            if cross:
-                break
-        if not cross:
-            self.record('migration-cross-SKIP', warning='no different worker in at most 16 attempts')
+            return record
 
-        # Record a valid OPEN on A, close it, and replay identical bytes on B.
-        sid = self.next_sid()
+        candidates = [s for s, p in pool if s is not original and p == worker_a]
+        candidates += [s for s, p in pool if p != worker_a]
+        migration_sampling(
+            lambda record: self.record(record['assertion'],
+                                      **{k: v for k, v in record.items()
+                                         if k != 'assertion'}),
+            migration_attempt, candidates)
+
+        # Packet A (M2): recorded on its own tuple, then replayed from another
+        # worker to prove the shared zone rejects it before any reload.
+        sid_a = self.next_sid()
         boundary = self.mark()
-        wire, _ = self.opened(original, sid)
-        self.close(original, sid, 1)
+        wire_a, _ = self.opened(original, sid_a)
+        self.close(original, sid_a, 1)
         assert self.worker(original, boundary) == worker_a
         boundary = self.mark()
-        other.send(wire)
+        other.send(wire_a)
         received = self.receive([other])[other]
         assert not received, 'cross-worker replay was not globally rejected'
         assert self.worker(other, boundary) == worker_b
         self.record('cross-worker-replay', original_pid=worker_a, pid=worker_b,
                     source_port=other.getsockname()[1], recv_bytes=0)
+
+        # Packet B (M2): an independent recording whose migrated replay is the
+        # reload-inheritance witness. Prefer a replay socket on a worker other
+        # than the recording worker; the tuple difference carries the proof.
+        packet_b_sock, packet_b_pid = next(
+            (s, p) for s, p in pool if s is not original and s is not other)
+        replay_sock, replay_pid = next(
+            ((s, p) for s, p in pool
+             if s is not packet_b_sock and s is not original and p != packet_b_pid),
+            next((s, p) for s, p in pool if s is not packet_b_sock and s is not original))
+        sid_b = self.next_sid()
+        boundary = self.mark()
+        wire_b, _ = self.opened(packet_b_sock, sid_b)
+        self.close(packet_b_sock, sid_b, 1)
+        assert self.worker(packet_b_sock, boundary) == packet_b_pid
+        boundary = self.mark()
+        replay_sock.send(wire_b)
+        received = self.receive([replay_sock])[replay_sock]
+        assert not received, 'packet B was not recorded into the shared replay zone'
+        assert self.worker(replay_sock, boundary) == replay_pid
+        self.record('packet-b-replay', source_port=packet_b_sock.getsockname()[1],
+                    pid=replay_pid, recv_bytes=0)
+
         Path(self.args.ready).write_text(json.dumps({'stage': 'reload-ready'}))
-        deadline = time.monotonic() + 45
-        while not Path(self.args.resume).exists():
-            if time.monotonic() >= deadline:
-                raise RuntimeError('audited reload did not resume within 45s')
-            time.sleep(0.05)
-        self.workers = set(Path(self.args.resume).read_text().split())
-        assert len(self.workers) == 2
-        # Reload's new reuseport array can remap tuples: observe again rather
-        # than assuming that A/B survive worker generation replacement.
+        self.wait_reload(self.args.resume, 'same-size reload')
+
+        # The reload rebuilt the reuseport array: observe landings again before
+        # relying on any tuple, and prefer a cross-worker replay witness.
         worker_a = self.map_socket(original)
-        worker_b = self.map_socket(other)
-        if worker_a == worker_b:
+        packet_b_pid = self.map_socket(packet_b_sock)
+        replay_pid = self.map_socket(replay_sock)
+        if replay_pid == packet_b_pid:
             for sock, _ in pool:
-                if sock is original:
+                if sock is packet_b_sock or sock is original:
                     continue
                 pid = self.map_socket(sock)
-                if pid != worker_a:
-                    other, worker_b = sock, pid
+                if pid != packet_b_pid:
+                    replay_sock, replay_pid = sock, pid
                     break
-        assert worker_a != worker_b, 'no cross-worker reload witness'
-        original.send(wire)
-        received = self.receive([original])[original]
-        assert any(d['protocol'] == 3 and d['sid'] == sid for _, d in received), 'same-tuple reload positive control failed'
-        self.close(original, sid, 1)
+        # M2 order: the different-tuple packet-B replay must be rejected first
+        # (a non-inherited zone would accept it and this assertion goes red),
+        # then the same-tuple packet-A positive control.
         boundary = self.mark()
-        other.send(wire)
-        received = self.receive([other])[other]
-        assert not received, 'reload lost shared replay history'
-        assert self.worker(other, boundary) == worker_b
-        self.record('reload-inheritance', original_pid=worker_a, pid=worker_b,
-                    same_tuple_bytes='>0 authenticated OPEN response', migrated_bytes=0)
+        replay_sock.send(wire_b)
+        received = self.receive([replay_sock])[replay_sock]
+        assert not received, 'reload lost shared replay history for packet B'
+        assert self.worker(replay_sock, boundary) == replay_pid
+        original.send(wire_a)
+        received = self.receive([original])[original]
+        assert any(d['protocol'] == 3 and d['sid'] == sid_a for _, d in received), \
+            'same-tuple reload positive control failed'
+        same_tuple_bytes = sum(len(w) for w, _ in received)
+        self.close(original, sid_a, 1)
+        self.record('reload-inheritance',
+                    source_port=packet_b_sock.getsockname()[1],
+                    replay_pid=replay_pid, migrated_bytes=0,
+                    same_tuple_pid=worker_a,
+                    same_tuple_source_port=original.getsockname()[1],
+                    same_tuple_bytes=same_tuple_bytes)
+
+        Path(self.args.ready2).write_text(json.dumps({'stage': 'fresh-zone-ready'}))
+        self.wait_reload(self.args.resume2, 'fresh-zone reload')
+
+        # Fresh-zone counterexample (M2 red state): the size change rebuilt an
+        # empty zone, so the identical packet-B replay from a different tuple
+        # must now be accepted, proving the 0B assertion above can go red.
+        replay_pid = self.map_socket(replay_sock)
+        boundary = self.mark()
+        replay_sock.send(wire_b)
+        received = self.receive([replay_sock])[replay_sock]
+        fresh_bytes = sum(len(w) for w, _ in received)
+        assert fresh_bytes > 0, 'fresh zone did not accept the migrated packet-B replay'
+        assert any(d['protocol'] == 3 and d['sid'] == sid_b for _, d in received), received
+        self.close(replay_sock, sid_b, 1)
+        self.record('fresh-zone-replay', source_port=packet_b_sock.getsockname()[1],
+                    pid=self.worker(replay_sock, boundary), recv_bytes=fresh_bytes)
         return {'status': 'passed', 'events': self.events}
 
 
 def main():
     parser = argparse.ArgumentParser()
-    for name in ('codec', 'user', 'password', 'workers', 'access', 'known', 'ready', 'resume', 'result'):
+    for name in ('codec', 'user', 'password', 'workers', 'access', 'known', 'ready',
+                 'resume', 'ready2', 'resume2', 'result'):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--port', required=True, type=int)
     parser.add_argument('--http', required=True, type=int)

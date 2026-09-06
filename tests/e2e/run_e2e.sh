@@ -79,6 +79,26 @@
 #     自动运行（E2E_SKIP_SELFCHECK=1 跳过），也可 run_e2e.sh selfcheck
 #     单独执行。
 #
+# 加固说明（修复轮 1，V2b.2 多 worker UDP 审查 M1-M6/m1-m3）：
+#   - Gate 负例（M1/M5）：early/late/udp-no-reuseport 三个变体均由 renderer
+#     强制 workers=2；断言统一为“非零且非 timeout（rc=124 排除）+ 完整
+#     emerg 文案（含 [emerg] 与字面 '... udp reuseport'）”。workers=1
+#     无 reuseport 的合法配置单独成例（阳性放行）。
+#   - reload 继承双录制包（M2）：multiworker_udp.py 用包 A（同 tuple 阳性
+#     对照）与包 B（异源继承证明）两个独立录制；reload 后先验包 B 异源
+#     0B（zone 无继承则必非 0B），再验包 A 同 tuple 阳性；随后的 64m→32m
+#     reload 触发 zone 重建，包 B 异源重放必须被接受（fresh-zone 红面，
+#     证明 0B 断言确有判别力）。
+#   - 探针进程闭环（M3）：multiworker_udp.py 以 setsid 独立进程组 spawn，
+#     记录 pid+pgid+starttime 身份；所有失败出口经 multiudp_stop 有界
+#     停止回收（含 codec 子进程），cleanup trap 同路兑底。
+#   - 严格 JSON 校验（M4）：multiudp.json 交由 validate_multiudp.py 校验
+#     事件 schema、数字类型/范围、worker 关系与字节结果；负例由其
+#     --self-test 证明（selfcheck 接入）。
+#   - 迁移采样独立实现（M6）：multiworker_udp.migration_sampling 有界
+#     16 次、按实际落点分支，“全同 worker → SKIP+warning”路径由
+#     test_multiudp_logic.py 注入落点验证可达。
+#
 # 运行期产物全部在 build/e2e/（gitignore）。脚本可重复执行。
 #
 # 环境变量（均有默认值）：
@@ -146,6 +166,9 @@ RELOAD_BOUNDARY=""
 RELOAD_BOUNDARY_INODE=""
 RELOAD_BOUNDARY_BYTES=""
 REPLAY_PROBE_OUT=""
+MULTIUDP_PID=""              # 多 worker UDP 探针（本脚本直接子进程）
+MULTIUDP_PGID=""             # 探针独立进程组（探针与 codec 子进程同组，M3）
+MULTIUDP_ST=""               # 探针 starttime 身份（防 PID 复用，M3）
 
 # Shared bounded retry wrapper; selfcheck invokes the same implementation.
 source "$SCRIPT_DIR/worker_distribution_retry.sh"
@@ -251,6 +274,15 @@ proc_starttime() { # <pid>
     stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
     stat=${stat##*) }
     echo "$stat" | awk '{print $20}'
+}
+
+# /proc/<pid>/stat 剥掉 "pid (comm) " 后第 3 字段即 pgrp：setsid 后探针的
+# pgid 即自身 pid；读取失败说明 spawn 形态异常（如 setsid fork），直接拒绝。
+proc_pgid() { # <pid>
+    local stat
+    stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    stat=${stat##*) }
+    echo "$stat" | awk '{print $3}'
 }
 
 # 进程存在且非僵尸（僵尸 kill -0 仍成功，会误判为存活）。
@@ -444,6 +476,90 @@ print("; ".join(ev) if ev else "none")
 PYEOF
 }
 
+# ---- 多 worker UDP 探针生命周期（M3，修复轮 1） ----
+# 探针自身所有等待/收发均有内部期限，但失败出口必须回收它及其在飞的
+# codec 子进程：探针以 setsid 独立进程组 spawn，探针与 codec 子进程同组；
+# 有界组停止（先 TERM 后 KILL，均带僵尸安全的有界轮询），leader 已退出
+# 时仅回收 exe 身份核对为本探针 python/udp_codec 的遗留组成员。pgid 复用
+# 防护：组号只在探针存活期间有效，回收/自然退出后立即清空。
+multiudp_stop() {
+    [ -n "$MULTIUDP_PGID" ] || return 0
+    local i m exe st
+    if pid_alive "$MULTIUDP_PID"; then
+        st=$(proc_starttime "$MULTIUDP_PID") || st=""
+        if [ -n "$MULTIUDP_ST" ] && [ "$st" != "$MULTIUDP_ST" ]; then
+            log "multiudp：探针 PID $MULTIUDP_PID 身份已变（疑似 PID 复用），放弃组回收"
+            MULTIUDP_PGID=""; MULTIUDP_PID=""; MULTIUDP_ST=""
+            return 0
+        fi
+        kill -TERM "-$MULTIUDP_PGID" 2>/dev/null || true
+        for i in $(seq 1 50); do
+            pid_alive "$MULTIUDP_PID" || break
+            sleep 0.1
+        done
+        if pid_alive "$MULTIUDP_PID"; then
+            kill -KILL "-$MULTIUDP_PGID" 2>/dev/null || true
+            for i in $(seq 1 30); do
+                pid_alive "$MULTIUDP_PID" || break
+                sleep 0.1
+            done
+            pid_alive "$MULTIUDP_PID" \
+                && bad "multi-worker UDP 探针 SIGKILL 后 3s 仍未退出"
+        fi
+    fi
+    wait "$MULTIUDP_PID" 2>/dev/null || true
+    # leader 已退出时，组内只可能是它遗留的 codec 子进程：按 exe 身份核对后回收。
+    for m in $(pgrep -g "$MULTIUDP_PGID" 2>/dev/null); do
+        exe=$(readlink "/proc/$m/exe" 2>/dev/null) || continue
+        case "$exe" in
+            */python3*|"$REPO_ROOT"/tests/bin/udp_codec*)
+                kill -KILL "$m" 2>/dev/null || true ;;
+            *) log "multiudp 组 $MULTIUDP_PGID 成员 $m 身份不符（$exe），跳过" ;;
+        esac
+    done
+    MULTIUDP_PGID=""; MULTIUDP_PID=""; MULTIUDP_ST=""
+    return 0
+}
+
+# 有界等待探针落盘指定 ready 文件；探针中途死亡或超时都返回非零，
+# 由调用方 multiudp_fail 统一回收并终止。
+multiudp_wait_ready() { # <ready-file> <timeout_sec> <phase>
+    local file=$1 tmo=$2 phase=$3 i
+    for i in $(seq 1 $((tmo * 10))); do
+        [ -f "$file" ] && return 0
+        if ! pid_alive "$MULTIUDP_PID"; then
+            bad "multi-worker UDP 探针在 $phase 阶段退出"
+            return 1
+        fi
+        sleep 0.1
+    done
+    bad "multi-worker UDP $phase 阶段未在 ${tmo}s 内就绪"
+    return 1
+}
+
+# 有界等待探针自然退出并收割；超时则回收并返回 124。返回探针退出码。
+multiudp_wait_done() { # <timeout_sec>
+    local tmo=$1 i rc=0
+    for i in $(seq 1 $((tmo * 10))); do
+        pid_alive "$MULTIUDP_PID" || break
+        sleep 0.1
+    done
+    if pid_alive "$MULTIUDP_PID"; then
+        bad "multi-worker UDP 探针未在 ${tmo}s 内退出，已回收"
+        multiudp_stop
+        return 124
+    fi
+    wait "$MULTIUDP_PID" 2>/dev/null || rc=$?
+    MULTIUDP_PGID=""   # 已自然退出并收割：清组号防 PID 复用误杀
+    return $rc
+}
+
+# 所有探针相关失败出口的统一兑底：先有界回收（含 codec 子进程），再终止。
+multiudp_fail() { # <message>
+    multiudp_stop
+    die "$1；见 $LOG_DIR/multiudp.log"
+}
+
 cleanup() {
     if [ "$KEEP_E2E" = 1 ]; then
         log "KEEP_E2E=1：保留进程与 $RUN_DIR"
@@ -501,6 +617,7 @@ cleanup() {
             kill_verified "$m" 5 || log "cleanup：组 $pgid 成员 $m 5s 内未退出"
         done
     done
+    multiudp_stop
     if [ -n "$RELAY_PID" ]; then
         kill "$RELAY_PID" 2>/dev/null
         wait "$RELAY_PID" 2>/dev/null
@@ -1157,6 +1274,11 @@ render_nginx_conf "$PASS1"
 render_client_conf "$RUN_DIR/client1.json" "$PASS1" "$PORT_MIERU"
 
 # ---------------- UDP gate acceptance (R1/R2): -t only ----------------
+# M1/M5（修复轮 1）：early/late/udp-no-reuseport 三个负例变体均由 renderer
+# 强制 workers=2（与实际运行 WORKERS 无关），统一要求“非零且非 timeout +
+# 完整 emerg 文案（含 [emerg] 与字面 '... udp reuseport'）”；timeout
+# （rc=124）不是拒绝证据。workers=1 无 reuseport 的合法配置单独成例
+# （阳性放行），不再借 gate 变体覆盖。
 if [ "$WORKERS" -ge 1 ]; then
     for gate in early late udp-no-reuseport; do
         gate_dir=$RUN_DIR/gate-$gate
@@ -1168,17 +1290,37 @@ if [ "$WORKERS" -ge 1 ]; then
         rc=0
         timeout 15 "$NGINX_BIN" -p "$gate_dir" -c "$gate_dir/nginx.conf" -t \
             > "$LOG_DIR/gate-$gate.log" 2>&1 || rc=$?
-        if [ "$WORKERS" -eq 1 ] && [ "$gate" = "udp-no-reuseport" ]; then
-            if [ "$rc" -eq 0 ]; then ok "UDP gate $gate: workers=1 allowed"; else die "UDP gate $gate unexpectedly rejected"; fi
-        elif [ "$WORKERS" -eq 1 ]; then
-            if [ "$rc" -ne 0 ] && grep -q 'mieru UDP with multiple workers requires listen' "$LOG_DIR/gate-$gate.log"; then ok "UDP gate $gate: workers=2 rejected"; else die "UDP gate $gate unexpectedly accepted"; fi
-        elif [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] \
-            && grep -q 'mieru UDP with multiple workers requires listen' "$LOG_DIR/gate-$gate.log"; then
-            ok "UDP gate $gate: nginx -t rejected missing reuseport"
+        if [ "$rc" -eq 124 ]; then
+            cat "$LOG_DIR/gate-$gate.log"
+            die "UDP gate $gate：nginx -t 超时（timeout 不是拒绝证据）"
+        elif [ "$rc" -eq 0 ]; then
+            cat "$LOG_DIR/gate-$gate.log"
+            die "UDP gate $gate unexpectedly accepted (workers=2 must be rejected)"
+        elif grep -q '\[emerg\]' "$LOG_DIR/gate-$gate.log" \
+            && grep -qF 'mieru UDP with multiple workers requires listen ... udp reuseport' \
+                "$LOG_DIR/gate-$gate.log"; then
+            ok "UDP gate $gate：nginx -t 拒绝且 emerg 文案完整（[emerg] + '... udp reuseport'）"
         else
-            die "UDP gate $gate failed (rc=$rc); see $LOG_DIR/gate-$gate.log"
+            cat "$LOG_DIR/gate-$gate.log"
+            die "UDP gate $gate rejected without the mandated emerg wording (rc=$rc)"
         fi
     done
+    # workers=1 阳性放行单独成例（M1）：无 reuseport 的单 worker UDP 合法。
+    gate_dir=$RUN_DIR/gate-udp-single-worker
+    mkdir -p "$gate_dir/logs"
+    python3 "$SCRIPT_DIR/render_conf.py" nginx --module "$MODULE_SO" \
+        --run "$gate_dir" --port "$PORT_MIERU" --user "$MIERU_USER" \
+        --password "$PASS1" --workers 1 --replay-size "$REPLAY_SHM_SIZE" \
+        --udp > "$gate_dir/nginx.conf" || die "gate rendering failed"
+    rc=0
+    timeout 15 "$NGINX_BIN" -p "$gate_dir" -c "$gate_dir/nginx.conf" -t \
+        > "$LOG_DIR/gate-udp-single-worker.log" 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        ok "UDP workers=1 无 reuseport：nginx -t 放行（合法单 worker 配置，单独成例）"
+    else
+        cat "$LOG_DIR/gate-udp-single-worker.log"
+        die "UDP workers=1 no-reuseport positive case unexpectedly rejected (rc=$rc)"
+    fi
     render_nginx_conf "$PASS1"
 fi
 
@@ -1308,39 +1450,61 @@ fi
 
 # ---------------- V2b.2: WORKERS=2 UDP reuseport affinity ----------------
 # Lightweight even under E2E_SKIP_BIG_FILE; leave the existing TCP stages intact.
+# 修复轮 1：M2 两段握手（同 size reload 继承 + 64m→32m fresh-zone 红面反例），
+# M3 setsid 探针进程组与全部失败出口有界回收，M4 validate_multiudp.py
+# 严格校验（worker 关系取 reload 前后各代并集）。
 if [ "$WORKERS" -eq 2 ]; then
     make -C "$REPO_ROOT/tests" bin/udp_codec > "$LOG_DIR/udp-codec-build.log" 2>&1 \
         || die "UDP codec build failed"
     udp_live_workers=$(pgrep -P "$NGINX_MASTER_PID" | tr '\n' ' ')
-    timeout 120 python3 "$SCRIPT_DIR/multiworker_udp.py" \
+    # M3：setsid 独立进程组 spawn（探针与 codec 子进程同组），记录
+    # pid+pgid+starttime 三元组身份；setsid 建组完成前 pgrp 仍是本脚本的
+    # 组——轮询到 pgrp==pid 才认领组号，绝不拿本脚本组号发组信号。
+    setsid python3 "$SCRIPT_DIR/multiworker_udp.py" \
         --codec "$REPO_ROOT/tests/bin/udp_codec" --user "$MIERU_USER" --password "$PASS1" \
         --workers "$udp_live_workers" --access "$RUN_DIR/mieru-access.log" \
         --known "$RUN_DIR/www/known.txt" --port "$PORT_MIERU" --http "$PORT_HTTP" \
         --ready "$RUN_DIR/multiudp.ready" --resume "$RUN_DIR/multiudp.resume" \
+        --ready2 "$RUN_DIR/multiudp.ready2" --resume2 "$RUN_DIR/multiudp.resume2" \
         --result "$RUN_DIR/multiudp.json" > "$LOG_DIR/multiudp.log" 2>&1 &
     MULTIUDP_PID=$!
-    for i in $(seq 1 600); do
-        [ -f "$RUN_DIR/multiudp.ready" ] && break
-        kill -0 "$MULTIUDP_PID" 2>/dev/null || die "multi-worker UDP probe failed; see $LOG_DIR/multiudp.log"
+    MULTIUDP_PGID=""
+    for i in $(seq 1 50); do
+        pg=$(proc_pgid "$MULTIUDP_PID") || { sleep 0.1; continue; }
+        if [ "$pg" = "$MULTIUDP_PID" ]; then
+            MULTIUDP_PGID=$pg
+            break
+        fi
         sleep 0.1
     done
-    [ -f "$RUN_DIR/multiudp.ready" ] || die "multi-worker UDP ready deadline exceeded"
+    [ -n "$MULTIUDP_PGID" ] \
+        || multiudp_fail "multi-worker UDP probe spawn failed（setsid 进程组未建立）"
+    MULTIUDP_ST=$(proc_starttime "$MULTIUDP_PID") \
+        || multiudp_fail "multi-worker UDP probe spawn failed（starttime 不可读）"
+    multiudp_wait_ready "$RUN_DIR/multiudp.ready" 60 "pre-reload" \
+        || multiudp_fail "multi-worker UDP pre-reload phase failed"
     reload_nginx_checked "multi-worker UDP same-size reload" "$PASS1" "$REPLAY_SHM_SIZE" \
-        || die "multi-worker UDP reload audit failed"
+        || multiudp_fail "multi-worker UDP reload audit failed"
     pgrep -P "$NGINX_MASTER_PID" > "$RUN_DIR/multiudp.resume"
+    # M2 第一段：reload 继承证据——异源包 B 0B 在前、同 tuple 包 A 阳性在后。
+    multiudp_wait_ready "$RUN_DIR/multiudp.ready2" 120 "inheritance" \
+        || multiudp_fail "multi-worker UDP inheritance phase failed"
+    # M2 红面反例：64m→32m 触发 zone 重建，同一异源包 B 重放必须被接受，
+    # 证明 0B 断言在 zone 清空时确实会红。
+    reload_nginx_checked "multi-worker UDP fresh-zone reload(64m→32m)" "$PASS1" "32m" \
+        || multiudp_fail "multi-worker UDP fresh-zone reload audit failed"
+    pgrep -P "$NGINX_MASTER_PID" > "$RUN_DIR/multiudp.resume2"
     rc=0
-    wait "$MULTIUDP_PID" || rc=$?
-    [ "$rc" -eq 0 ] || die "multi-worker UDP probe failed/timeout rc=$rc; see $LOG_DIR/multiudp.log"
-    python3 - "$RUN_DIR/multiudp.json" <<'PY' || die "invalid multi-worker UDP result"
-import json,sys
-result=json.load(open(sys.argv[1]))
-assert result['status']=='passed'
-names={e['assertion'] for e in result['events']}
-assert {'affinity','distribution','cross-worker-replay','reload-inheritance'} <= names
-assert {'migration-cross','migration-cross-SKIP'} & names
-PY
+    multiudp_wait_done 120 || rc=$?
+    [ "$rc" -eq 0 ] \
+        || multiudp_fail "multi-worker UDP probe failed rc=$rc"
+    # M4：严格校验事件 schema、数字类型/范围、worker 关系与字节结果；
+    # worker 集取 reload 前后各代并集（探针事件跨代出现）。
+    multiudp_union="$udp_live_workers $(cat "$RUN_DIR/multiudp.resume" 2>/dev/null) $(cat "$RUN_DIR/multiudp.resume2" 2>/dev/null)"
+    python3 "$SCRIPT_DIR/validate_multiudp.py" --result "$RUN_DIR/multiudp.json" \
+        --workers $multiudp_union || die "multi-worker UDP result failed strict validation"
     cat "$LOG_DIR/multiudp.log"
-    ok "multi-worker UDP affinity/distribution/migration/cross-worker replay/reload inheritance"
+    ok "multi-worker UDP affinity/distribution/migration/cross-worker replay/reload inheritance + fresh-zone counterexample"
     client_start_checked "$RUN_DIR/client-udp.json" "$LOG_DIR/client-udp.log" "multi-worker UDP reload reconnect"
     curl --noproxy '' -sS --max-time 20 -x "socks5h://127.0.0.1:$PORT_SOCKS5" \
         "http://127.0.0.1:$PORT_HTTP/known.txt" > "$RUN_DIR/multiudp-reconnect.out" \
@@ -1349,6 +1513,8 @@ PY
         || die "multi-worker UDP reconnect content mismatch"
     ok "multi-worker UDP client reconnected after audited reload"
     client_stop "$RUN_DIR/client-udp.json" "$LOG_DIR/client-udp.log"
+    # 恢复常规 zone 大小：fresh-zone 反例后不把 32m 留给后续阶段。
+    reload_nginx_checked "multi-worker UDP 恢复 size reload(32m→64m)" "$PASS1" "$REPLAY_SHM_SIZE"
 fi
 
 # ---------------- 步骤 4：官方客户端（正确密码） ----------------
