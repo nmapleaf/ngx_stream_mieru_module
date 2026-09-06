@@ -1268,11 +1268,11 @@ if [ "$WORKERS" -eq 1 ]; then
     curl --noproxy '' -sS --max-time 20 -x "socks5h://127.0.0.1:$PORT_SOCKS5" http://127.0.0.1:$PORT_HTTP/known.txt > /dev/null || die "UDP replay recording failed"
     same=$(timeout 20 python3 "$SCRIPT_DIR/replay_probe_udp.py" replay --control "$UDP_CTL") || die "R4 replay probe timeout/failure"
 
-    [ "$(printf '%s' "$same" | sed -n 's/.*"recv_bytes": \([0-9]*\).*/\1/p')" = 0 ] || die "R4 replay failed"
+    [ "$(udp_result_field "$same" recv_bytes)" = 0 ] || die "R4 replay failed"
     ok "R4 UDP same tuple replay 0B"
     moved=$(timeout 20 python3 "$SCRIPT_DIR/replay_probe_udp.py" replay --control "$UDP_CTL" --migrate) || die "R5 replay probe timeout/failure"
 
-    [ "$(printf '%s' "$moved" | sed -n 's/.*"recv_bytes": \([0-9]*\).*/\1/p')" = 0 ] || die "R5 replay failed"
+    [ "$(udp_result_field "$moved" recv_bytes)" = 0 ] || die "R5 replay failed"
     ok "R5 UDP migrated source replay 0B"
     curl --noproxy '' -sS --max-time 20 -x "socks5h://127.0.0.1:$PORT_SOCKS5" http://127.0.0.1:$PORT_HTTP/known.txt > /dev/null || die "R5 session was broken"
     ok "R5 original UDP session remains usable"
@@ -1280,12 +1280,12 @@ if [ "$WORKERS" -eq 1 ]; then
         || die "R6 UDP reload 闭环失败"
     post_reload=$(timeout 20 python3 "$SCRIPT_DIR/replay_probe_udp.py" replay --control "$UDP_CTL") || die "R6 replay probe timeout/failure"
 
-    [ "$(printf '%s' "$post_reload" | sed -n 's/.*"recv_bytes": \([0-9]*\).*/\1/p')" -gt 0 ] \
+    [ "$(udp_result_field "$post_reload" recv_bytes)" -gt 0 ] \
         || die "R6 valid same-tuple replay did not produce response"
     ok "R6 same-size reload retained valid replay (positive control)"
     migrated_reload=$(timeout 20 python3 "$SCRIPT_DIR/replay_probe_udp.py" replay --control "$UDP_CTL" --migrate) || die "R6 migrated replay probe timeout/failure"
 
-    [ "$(printf '%s' "$migrated_reload" | sed -n 's/.*"recv_bytes": \([0-9]*\).*/\1/p')" = 0 ] \
+    [ "$(udp_result_field "$migrated_reload" recv_bytes)" = 0 ] \
         || die "R6 shm replay history was not inherited"
     ok "R6 same-size reload retained replay history for migrated source (0B)"
     client_stop "$RUN_DIR/client-udp-replay.json" "$LOG_DIR/client-udp-replay.log"

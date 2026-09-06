@@ -978,12 +978,12 @@ else
     bad "worker 分布负面夹具：缺失 worker 期望 rc=1，实得 rc=$rc out=$worker_dist_out"
 fi
 
-# WORKERS=2 remains TCP-only; UDP gate is tested with nginx -t.
-for needle in 'replay_probe_udp.py' 'UDP' 'RECV_BYTES=0' 'worker_processes 2'; do
-    if grep -q "$needle" "$SCRIPT_DIR/run_e2e.sh" "$SCRIPT_DIR/replay_probe_udp.py" "$SCRIPT_DIR/nginx.conf.tpl"; then
-        ok "UDP 结构断言：存在 $needle"
+# UDP wiring anchors must be concrete, not generic UDP text.
+for needle in 'replay_probe_udp.py" replay --control' 'post_reload" recv_bytes' 'migrated_reload" recv_bytes'; do
+    if grep -q "$needle" "$SCRIPT_DIR/run_e2e.sh"; then
+        ok "UDP 结构断言：存在锚点 $needle"
     else
-        bad "UDP 结构断言：缺少 $needle"
+        bad "UDP 结构断言：缺少锚点 $needle"
     fi
 done
 
