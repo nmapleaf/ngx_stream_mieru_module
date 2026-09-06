@@ -1492,7 +1492,9 @@ if [ "$WORKERS" -eq 2 ]; then
         || multiudp_fail "multi-worker UDP pre-reload phase failed"
     reload_nginx_checked "multi-worker UDP same-size reload" "$PASS1" "$REPLAY_SHM_SIZE" \
         || multiudp_fail "multi-worker UDP reload audit failed"
-    pgrep -P "$NGINX_MASTER_PID" > "$RUN_DIR/multiudp.resume"
+    # 原子握手：先写 .tmp 再 mv，避免探针 exists() 竞态读到空文件。
+    pgrep -P "$NGINX_MASTER_PID" > "$RUN_DIR/multiudp.resume.tmp" \
+        && mv -f "$RUN_DIR/multiudp.resume.tmp" "$RUN_DIR/multiudp.resume"
     # M2 第一段：reload 继承证据——异源包 B 0B 在前、同 tuple 包 A 阳性在后。
     multiudp_wait_ready "$RUN_DIR/multiudp.ready2" 120 "inheritance" \
         || multiudp_fail "multi-worker UDP inheritance phase failed"
@@ -1500,7 +1502,8 @@ if [ "$WORKERS" -eq 2 ]; then
     # 证明 0B 断言在 zone 清空时确实会红。
     reload_nginx_checked "multi-worker UDP fresh-zone reload(64m→32m)" "$PASS1" "32m" \
         || multiudp_fail "multi-worker UDP fresh-zone reload audit failed"
-    pgrep -P "$NGINX_MASTER_PID" > "$RUN_DIR/multiudp.resume2"
+    pgrep -P "$NGINX_MASTER_PID" > "$RUN_DIR/multiudp.resume2.tmp" \
+        && mv -f "$RUN_DIR/multiudp.resume2.tmp" "$RUN_DIR/multiudp.resume2"
     rc=0
     multiudp_wait_done 120 || rc=$?
     [ "$rc" -eq 0 ] \

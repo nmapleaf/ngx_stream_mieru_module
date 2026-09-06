@@ -1039,6 +1039,10 @@ checks = [
     ('reload order', all(x >= 0 for x in (
         runner.find('multiudp.resume'), runner.find('post_reload'),
         runner.find('multiudp.resume2'), runner.find('fresh-zone reload')))),
+    ('resume atomic write', 'multiudp.resume.tmp' in runner
+        and 'multiudp.resume2.tmp' in runner and runner.count('mv -f') >= 2),
+    ('probe tolerates incomplete resume', 'len(workers) == 2' in probe
+        and 'did not resume within 45s' in probe),
 ]
 for label, okv in checks:
     print(('OK ' if okv else 'FAIL ') + label)

@@ -111,12 +111,16 @@ class Experiment:
 
     def wait_reload(self, path, label):
         deadline = time.monotonic() + 45
-        while not Path(path).exists():
+        while True:
+            if Path(path).exists():
+                # 防御性容错：读到不完整内容时在上限内重试（原子写后不可达）。
+                workers = set(Path(path).read_text().split())
+                if len(workers) == 2:
+                    self.workers = workers
+                    return
             if time.monotonic() >= deadline:
                 raise RuntimeError(f'{label} did not resume within 45s')
             time.sleep(0.05)
-        self.workers = set(Path(path).read_text().split())
-        assert len(self.workers) == 2, self.workers
 
     def record(self, name, **values):
         event = {'assertion': name, **values}
