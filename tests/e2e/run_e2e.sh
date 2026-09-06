@@ -1504,10 +1504,7 @@ if [ "$WORKERS" -eq 2 ]; then
         || multiudp_fail "multi-worker UDP fresh-zone reload audit failed"
     pgrep -P "$NGINX_MASTER_PID" > "$RUN_DIR/multiudp.resume2.tmp" \
         && mv -f "$RUN_DIR/multiudp.resume2.tmp" "$RUN_DIR/multiudp.resume2"
-    rc=0
-    multiudp_wait_done 120 || rc=$?
-    [ "$rc" -eq 0 ] \
-        || multiudp_fail "multi-worker UDP probe failed rc=$rc"
+    multiudp_wait_done 120 || multiudp_fail "multi-worker UDP probe failed rc=$?"
     # M4：严格校验事件 schema、数字类型/范围、worker 关系与字节结果；
     # worker 集取 reload 前后各代并集（探针事件跨代出现）。
     multiudp_union="$udp_live_workers $(cat "$RUN_DIR/multiudp.resume" 2>/dev/null) $(cat "$RUN_DIR/multiudp.resume2" 2>/dev/null)"
@@ -1524,7 +1521,8 @@ if [ "$WORKERS" -eq 2 ]; then
     ok "multi-worker UDP client reconnected after audited reload"
     client_stop "$RUN_DIR/client-udp.json" "$LOG_DIR/client-udp.log"
     # 恢复常规 zone 大小：fresh-zone 反例后不把 32m 留给后续阶段。
-    reload_nginx_checked "multi-worker UDP 恢复 size reload(32m→64m)" "$PASS1" "$REPLAY_SHM_SIZE"
+    reload_nginx_checked "multi-worker UDP 恢复 size reload(32m→64m)" "$PASS1" "$REPLAY_SHM_SIZE" \
+        || die "multi-worker UDP restore-size reload audit failed"
 fi
 
 # ---------------- 步骤 4：官方客户端（正确密码） ----------------

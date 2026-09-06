@@ -1024,32 +1024,98 @@ else
 fi
 
 # m1：执行结构契约，剥除注释后按函数/调用关系验证，避免删接线留注释假绿。
-structure_out=$(python3 - "$SCRIPT_DIR/run_e2e.sh" "$SCRIPT_DIR/multiworker_udp.py" <<'PYEOF'
-import re, sys
-runner, probe = [open(p, encoding='utf-8').read() for p in sys.argv[1:]]
+rc=0
+structure_out=$(python3 - "$SCRIPT_DIR/run_e2e.sh" "$SCRIPT_DIR/multiworker_udp.py" "$SC_DIR" <<'PYEOF'
+import pathlib
+import re
+import sys
+
+runner, probe = [pathlib.Path(p).read_text(encoding='utf-8') for p in sys.argv[1:3]]
+
+def strip_comments(text):
+    # Preserve quoted/escaped hashes and shell parameter operators such as ${x##*/}.
+    return re.sub(r"('(?:[^']*)'|\"(?:\\.|[^\"\\])*\"|\\.)|(?<!\S)#[^\n]*",
+                  lambda m: m.group(1) or '', text)
+
 def body(text, name):
     m = re.search(r'(?m)^%s\(\) \{(.*?)(?=^\}|\Z)' % re.escape(name), text, re.S)
-    return re.sub(r'(?m)^\s*#.*$', '', m.group(1)) if m else ''
-b = body(runner, 'multiudp_wait_done')
-checks = [
-    ('wait_done preserves failure identity', 'multiudp_stop' in b),
-    ('wait_done returns original rc', 'return "$rc"' in b),
-    ('probe uses setsid', 'setsid python3 "$SCRIPT_DIR/multiworker_udp.py"' in runner),
-    ('probe failure wired', 'multiudp_fail' in runner),
-    ('reload order', all(x >= 0 for x in (
-        runner.find('multiudp.resume'), runner.find('post_reload'),
-        runner.find('multiudp.resume2'), runner.find('fresh-zone reload')))),
-    ('resume atomic write', 'multiudp.resume.tmp' in runner
-        and 'multiudp.resume2.tmp' in runner and runner.count('mv -f') >= 2),
-    ('probe tolerates incomplete resume', 'len(workers) == 2' in probe
-        and 'did not resume within 45s' in probe),
+    return m.group(1) if m else ''
+
+stages = [
+    ('pre-reload', 'multiudp_wait_ready "$RUN_DIR/multiudp.ready" 60 "pre-reload"'),
+    ('inheritance reload', 'reload_nginx_checked "multi-worker UDP same-size reload" "$PASS1" "$REPLAY_SHM_SIZE"'),
+    ('inheritance ready', 'multiudp_wait_ready "$RUN_DIR/multiudp.ready2" 120 "inheritance"'),
+    ('fresh-zone', 'reload_nginx_checked "multi-worker UDP fresh-zone reload(64m→32m)" "$PASS1" "32m"'),
+    ('final', 'multiudp_wait_done 120'),
 ]
-for label, okv in checks:
-    print(('OK ' if okv else 'FAIL ') + label)
-sys.exit(0 if all(v for _, v in checks) else 1)
+spawn = 'setsid python3 "$SCRIPT_DIR/multiworker_udp.py"'
+validate = 'python3 "$SCRIPT_DIR/validate_multiudp.py" --result "$RUN_DIR/multiudp.json"'
+resume = 'mv -f "$RUN_DIR/multiudp.resume.tmp" "$RUN_DIR/multiudp.resume"'
+resume2 = 'mv -f "$RUN_DIR/multiudp.resume2.tmp" "$RUN_DIR/multiudp.resume2"'
+
+def contract(text):
+    text = strip_comments(text)
+    text = re.sub(r'\\\n[ \t]*', ' ', text)
+    b = body(text, 'multiudp_wait_done')
+    start, end = text.find(spawn), text.find(validate)
+    lifecycle = text[start:end] if 0 <= start < end else ''
+    checks = [
+        ('wait_done preserves failure identity', 'multiudp_stop' in b),
+        ('wait_done returns original rc', 'return "$rc"' in b),
+        ('probe uses setsid', start >= 0),
+    ]
+    for label, call in stages:
+        matches = list(re.finditer(r'(?m)^[ \t]*' + re.escape(call)
+                                  + r'[ \t]*\|\|[ \t]+multiudp_fail[ \t]+"[^"\n]+"[ \t]*$', lifecycle))
+        checks.append((label + ' failure edge', len(matches) == 1))
+    calls = re.findall(r'(?m)^[ \t]*(multiudp_wait_ready|reload_nginx_checked|multiudp_wait_done)\s+', lifecycle)
+    checks.append(('all lifecycle calls covered', calls == [call.split()[0] for _, call in stages]))
+    anchors = [spawn, stages[0][1], stages[1][1], resume, stages[2][1],
+               stages[3][1], resume2, stages[4][1], validate]
+    positions = []
+    for anchor in anchors:
+        prefix = r'&&[ \t]+' if anchor in (resume, resume2) else r'(?m)^[ \t]*'
+        matches = list(re.finditer(prefix + re.escape(anchor), text))
+        positions.append(matches[0].start() if len(matches) == 1 else -1)
+    checks.extend([
+        ('reload execution order', all(p >= 0 for p in positions)
+         and all(a < b for a, b in zip(positions, positions[1:]))),
+        ('resume atomic write', all(re.search(
+            r'(?m)^[ \t]*pgrep -P "\$NGINX_MASTER_PID" > "\$RUN_DIR/'
+            + name + r'\.tmp"[ \t]*&&[ \t]+' + re.escape(move), lifecycle)
+            for name, move in [('multiudp.resume', resume), ('multiudp.resume2', resume2)])),
+        ('probe tolerates incomplete resume', 'len(workers) == 2' in probe
+         and 'did not resume within 45s' in probe),
+    ])
+    return [label for label, passed in checks if not passed]
+
+# Persist the exact green/red inputs for independent replay and inspection.
+clean = re.sub(r'\\\n[ \t]*', ' ', strip_comments(runner))
+green_path = pathlib.Path(sys.argv[3]) / 'multiudp-contract-original.sh'
+green_path.write_text(clean, encoding='utf-8')
+failures = contract(green_path.read_text(encoding='utf-8'))
+for label in failures:
+    print('FAIL ' + label)
+print(('FAIL' if failures else 'OK') + ' original contract (comment-stripped copy)')
+for i, (label, call) in enumerate(stages):
+    mutant, count = re.subn(r'(?m)^([ \t]*' + re.escape(call)
+                            + r')[ \t]*\|\|[ \t]+multiudp_fail[ \t]+"[^"\n]+"[ \t]*$',
+                            r'\1', clean)
+    path = pathlib.Path(sys.argv[3]) / ('multiudp-contract-missing-edge-%d.sh' % i)
+    path.write_text(mutant, encoding='utf-8')
+    rejected = contract(path.read_text(encoding='utf-8'))
+    expected = label + ' failure edge'
+    passed = count == 1 and rejected == [expected]
+    print(('OK' if passed else 'FAIL') + ' mutation ' + label
+          + ': deleted wiring -> contract ' + ('FAIL' if rejected else 'OK')
+          + ' [' + ', '.join(rejected) + ']')
+    if not passed:
+        failures.append('mutation ' + label)
+sys.exit(1 if failures else 0)
 PYEOF
 ) || rc=$?
-if [ "${rc:-0}" -eq 0 ]; then ok "多 worker UDP 执行结构契约通过"; else bad "多 worker UDP 执行结构契约失败"; printf '%s\n' "$structure_out"; fi
+printf '%s\n' "$structure_out"
+if [ "$rc" -eq 0 ]; then ok "多 worker UDP 执行结构契约及删接线负向自检通过"; else bad "多 worker UDP 执行结构契约失败"; fi
 
 
 
