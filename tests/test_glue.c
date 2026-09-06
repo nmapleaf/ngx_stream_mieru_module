@@ -2967,18 +2967,31 @@ static void test_udp_gate_order(void) {
         const char *name;
         ngx_int_t before, after, expected, parse_expected;
         int type;
+        unsigned reuseport_mask;
+        int disabled, unresolved;
     } cases[] = {
-        {"udp gate order: omitted defaults to one", NGX_CONF_UNSET, NGX_CONF_UNSET, NGX_OK, NGX_OK, SOCK_DGRAM},
-        {"udp gate order: trailing one", NGX_CONF_UNSET, 1, NGX_OK, NGX_OK, SOCK_DGRAM},
-        {"udp gate order: trailing two", NGX_CONF_UNSET, 2, NGX_ERROR, NGX_OK, SOCK_DGRAM},
+        {"udp gate order: leading two all", 2, 2, NGX_OK, NGX_OK, SOCK_DGRAM, 3, 0, 0},
+        {"udp gate order: leading two partial", 2, 2, NGX_ERROR, NGX_ERROR, SOCK_DGRAM, 1, 0, 0},
+        {"udp gate order: leading two none", 2, 2, NGX_ERROR, NGX_ERROR, SOCK_DGRAM, 0, 0, 0},
+        {"udp gate order: trailing two all", NGX_CONF_UNSET, 2, NGX_OK, NGX_OK, SOCK_DGRAM, 3, 0, 0},
+        {"udp gate order: trailing two partial", NGX_CONF_UNSET, 2, NGX_ERROR, NGX_OK, SOCK_DGRAM, 1, 0, 0},
+        {"udp gate order: trailing two none", NGX_CONF_UNSET, 2, NGX_ERROR, NGX_OK, SOCK_DGRAM, 0, 0, 0},
+        /* Omitted worker_processes resolves to one in core init_conf. */
+        {"udp gate order: omitted all", NGX_CONF_UNSET, NGX_CONF_UNSET, NGX_OK, NGX_OK, SOCK_DGRAM, 3, 0, 0},
+        {"udp gate order: omitted partial", NGX_CONF_UNSET, NGX_CONF_UNSET, NGX_OK, NGX_OK, SOCK_DGRAM, 1, 0, 0},
+        {"udp gate order: omitted none", NGX_CONF_UNSET, NGX_CONF_UNSET, NGX_OK, NGX_OK, SOCK_DGRAM, 0, 0, 0},
+        {"udp gate order: trailing one", NGX_CONF_UNSET, 1, NGX_OK, NGX_OK, SOCK_DGRAM, 0, 0, 0},
+        {"udp gate order: leading one", 1, 1, NGX_OK, NGX_OK, SOCK_DGRAM, 0, 0, 0},
         /* nginx's auto setter expands to ngx_ncpu before postconfiguration. */
-        {"udp gate order: leading auto four", 4, 4, NGX_ERROR, NGX_ERROR, SOCK_DGRAM},
-        {"udp gate order: leading two", 2, 2, NGX_ERROR, NGX_ERROR, SOCK_DGRAM},
-        {"udp gate order: leading one", 1, 1, NGX_OK, NGX_OK, SOCK_DGRAM},
-        {"udp gate order: leading auto one", 1, 1, NGX_OK, NGX_OK, SOCK_DGRAM},
-        {"udp gate order: trailing auto four", NGX_CONF_UNSET, 4, NGX_ERROR, NGX_OK, SOCK_DGRAM},
-        {"udp gate order: TCP two", 2, 2, NGX_OK, NGX_OK, SOCK_STREAM},
-        {"udp gate order: unresolved is not one", NGX_CONF_UNSET, NGX_CONF_UNSET, NGX_ERROR, NGX_OK, SOCK_DGRAM}
+        {"udp gate order: leading auto four none", 4, 4, NGX_ERROR, NGX_ERROR, SOCK_DGRAM, 0, 0, 0},
+        {"udp gate order: leading auto four all", 4, 4, NGX_OK, NGX_OK, SOCK_DGRAM, 3, 0, 0},
+        {"udp gate order: leading auto one", 1, 1, NGX_OK, NGX_OK, SOCK_DGRAM, 0, 0, 0},
+        {"udp gate order: trailing auto four none", NGX_CONF_UNSET, 4, NGX_ERROR, NGX_OK, SOCK_DGRAM, 0, 0, 0},
+        {"udp gate order: trailing auto four all", NGX_CONF_UNSET, 4, NGX_OK, NGX_OK, SOCK_DGRAM, 3, 0, 0},
+        {"udp gate order: TCP two", 2, 2, NGX_OK, NGX_OK, SOCK_STREAM, 0, 0, 0},
+        {"udp gate order: non-mieru UDP two", 2, 2, NGX_OK, NGX_OK, SOCK_DGRAM, 0, 1, 0},
+        {"udp gate order: unresolved none", NGX_CONF_UNSET, NGX_CONF_UNSET, NGX_ERROR, NGX_OK, SOCK_DGRAM, 0, 0, 1},
+        {"udp gate order: unresolved all", NGX_CONF_UNSET, NGX_CONF_UNSET, NGX_OK, NGX_OK, SOCK_DGRAM, 3, 0, 1}
     };
     size_t i;
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -2990,6 +3003,19 @@ static void test_udp_gate_order(void) {
         check_true("udp gate order: merge", conf_merge(&f) == NGX_CONF_OK);
         check_true("udp gate order: main conf", conf_init_main(&f) == NGX_CONF_OK);
         udp_config_listen(&f, cases[i].type);
+        {
+            ngx_stream_conf_port_t *port = f.cmcf->ports->elts;
+            ngx_stream_conf_addr_t *addr = port->addrs.elts;
+            addr->opt.reuseport = (cases[i].reuseport_mask & 1) != 0;
+            addr = ngx_array_push(&port->addrs);
+            memset(addr, 0, sizeof(*addr));
+            addr->opt.type = cases[i].type;
+            addr->opt.reuseport = (cases[i].reuseport_mask & 2) != 0;
+            addr->default_server = &f.config_cscf;
+        }
+        if (cases[i].disabled) {
+            f.conf->enable = 0;
+        }
         f.ccf.worker_processes = cases[i].before;
         ngx_stub_log_clear();
         {
@@ -2999,13 +3025,13 @@ static void test_udp_gate_order(void) {
                       cases[i].parse_expected);
         }
         if (cases[i].parse_expected == NGX_ERROR) {
-            check_log_contains("udp gate order: early diagnostic", "mieru UDP requires worker_processes 1");
+            check_log_contains("udp gate order: early diagnostic", "mieru UDP with multiple workers requires listen ... udp reuseport");
             check_int("udp gate order: early emerg", ngx_stub_last_log_level, NGX_LOG_EMERG);
         }
         /* Independently verify the final guard, even after an early rejection. */
         /* Finish parsing trailing directives, then core init_conf defaults. */
         f.ccf.worker_processes = cases[i].after;
-        if (i == 0 && f.ccf.worker_processes == NGX_CONF_UNSET) {
+        if (!cases[i].unresolved && f.ccf.worker_processes == NGX_CONF_UNSET) {
             f.ccf.worker_processes = 1;
         }
         check_int("udp gate order: shared memory", ngx_stub_shared_memory_init(&f.cycle, NULL), NGX_OK);
@@ -3014,7 +3040,7 @@ static void test_udp_gate_order(void) {
         if (ngx_stream_mieru_module.init_module != NULL) {
             check_int(cases[i].name, ngx_stream_mieru_module.init_module(&f.cycle), cases[i].expected);
             if (cases[i].expected == NGX_ERROR) {
-                check_log_contains("udp gate order: diagnostic", "mieru UDP requires worker_processes 1");
+                check_log_contains("udp gate order: diagnostic", "mieru UDP with multiple workers requires listen ... udp reuseport");
                 check_int("udp gate order: emerg", ngx_stub_last_log_level, NGX_LOG_EMERG);
             }
         }
@@ -3024,6 +3050,7 @@ static void test_udp_gate_order(void) {
 
 static void test_udp_gate(void) {
     conf_fxt_t f;
+    ngx_stream_mieru_main_conf_t *main;
     ngx_stream_conf_port_t *port;
     ngx_stream_conf_addr_t *addr;
     conf_fxt_init(&f);
@@ -3042,7 +3069,7 @@ static void test_udp_gate(void) {
     f.ccf.worker_processes = 2;
     ngx_stub_log_clear();
     check_int("udp gate: two workers rejected", conf_postconfiguration(&f, NULL), NGX_ERROR);
-    check_log_contains("udp gate: diagnostic", "mieru UDP requires worker_processes 1");
+    check_log_contains("udp gate: diagnostic", "mieru UDP with multiple workers requires listen ... udp reuseport");
     check_int("udp gate: emerg", ngx_stub_last_log_level, NGX_LOG_EMERG);
     f.ccf.worker_processes = 1;
     check_int("udp gate: one worker accepted", conf_postconfiguration(&f, NULL), NGX_OK);
@@ -3057,6 +3084,22 @@ static void test_udp_gate(void) {
     addr->servers = *ngx_array_create(f.pool, 1, sizeof(ngx_stream_core_srv_conf_t *));
     *(ngx_stream_core_srv_conf_t **) ngx_array_push(&addr->servers) = &f.config_cscf;
     check_int("udp gate: non-default enabled server rejected", conf_postconfiguration(&f, NULL), NGX_ERROR);
+    main = f.main_conf;
+    check_int("udp gate: missing reuseport counted", main->udp_no_reuseport, 1);
+    addr->opt.reuseport = 1;
+    check_int("udp gate: non-default reuseport accepted", conf_postconfiguration(&f, NULL), NGX_OK);
+    check_int("udp gate: missing reuseport reset", main->udp_no_reuseport, 0);
+    check_true("udp gate: reuseport keeps UDP enabled", main->udp_enabled);
+    /* An unrelated UDP address without reuseport must not inherit enablement. */
+    addr = ngx_array_push(&port->addrs);
+    memset(addr, 0, sizeof(*addr));
+    addr->opt.type = SOCK_DGRAM;
+    check_int("udp gate: unrelated UDP ignored", conf_postconfiguration(&f, NULL), NGX_OK);
+    check_int("udp gate: unrelated UDP not counted", main->udp_no_reuseport, 0);
+    f.cmcf->ports = NULL;
+    check_int("udp gate: no ports accepted", conf_postconfiguration(&f, NULL), NGX_OK);
+    check_int("udp gate: no ports clears enablement", main->udp_enabled, 0);
+    check_int("udp gate: no ports clears count", main->udp_no_reuseport, 0);
     conf_fxt_destroy(&f);
 }
 

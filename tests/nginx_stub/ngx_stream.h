@@ -95,6 +95,7 @@ typedef struct {
 
 typedef struct {
     int type;
+    unsigned reuseport : 1;
 } ngx_stream_listen_opt_t;
 typedef struct {
     ngx_stream_listen_opt_t opt;

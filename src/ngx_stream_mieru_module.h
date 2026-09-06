@@ -23,6 +23,7 @@ typedef struct ngx_stream_mieru_uapp_s ngx_stream_mieru_uapp_t;
 typedef struct {
     size_t replay_shm_size;
     void *udp_worker;
+    ngx_uint_t udp_no_reuseport;
     unsigned udp_enabled : 1;
 } ngx_stream_mieru_main_conf_t;
 
