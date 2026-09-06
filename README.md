@@ -282,7 +282,7 @@ maxAckDelay 为 1ms；普通分片为 `mtu-88`，队列压力返回 EAGAIN
 - **任务 1-7 后续接线已闭环**：RTT/CUBIC 接入可靠性层、packet AEAD/黄金向量、
   nginx SOCKS/egress/timer、官方 UDP 客户端互操作均已有实现/测试；不能继续
   写成“UDP 尚未接入”（[可靠性初始化](src/mieru_usession.c#L102)、
-  [黄金向量入口](tests/test_packet.c#L1198)、[胶水应用层](src/mieru_udp_ngx.c#L344)、
+  [黄金向量入口](tests/test_packet.c#L1198)、[胶水应用层](src/mieru_udp_ngx.c#L353)、
   [e2e](tests/e2e/run_e2e.sh#L1385)）。D6-rev 顺序、remote binding、R5/R6
   判重口径与 ER-1 至 ER-4 已按上文裁定闭环，不表示未实现的优化已完成。
 - **v2b.2 评估清单**：tag_hash 升 64-bit；shard 容量统计与 Go 单代容量的
