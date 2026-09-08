@@ -12,6 +12,45 @@
 /* 公共小工具                                                          */
 /* ------------------------------------------------------------------ */
 
+/* Go net.IP semantics: RFC1918 + ULA only; link-local is public here. */
+mieru_ip_class_t mieru_egress_ip_classify(const uint8_t *ip, size_t len) {
+    static const uint8_t mapped_prefix[12] = {0,0,0,0,0,0,0,0,0,0,255,255};
+    static const uint8_t loopback[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+    if (ip == NULL) return MIERU_IP_PUBLIC;
+    if (len == 16 && memcmp(ip, mapped_prefix, 12) == 0) {
+        ip += 12;
+        len = 4;
+    }
+    if (len == 4) {
+        if (ip[0] == 127) return MIERU_IP_LOOPBACK;
+        if (ip[0] == 10 || (ip[0] == 172 && (ip[1] & 0xf0) == 16) ||
+            (ip[0] == 192 && ip[1] == 168)) return MIERU_IP_PRIVATE;
+    } else if (len == 16) {
+        if (memcmp(ip, loopback, 16) == 0) return MIERU_IP_LOOPBACK;
+        if ((ip[0] & 0xfe) == 0xfc) return MIERU_IP_PRIVATE;
+    }
+    return MIERU_IP_PUBLIC;
+}
+
+int mieru_egress_wellknown_local(const uint8_t *host, size_t host_len,
+                                 uint8_t *mapped, size_t *mapped_len) {
+    static const char *const names[] = {
+        "localhost", "localhost4", "localhost.localdomain", "localhost4.localdomain4",
+        "localhost6", "ip6-localhost", "ip6-loopback", "localhost6.localdomain6"
+    };
+    size_t i;
+    if (!host || !mapped || !mapped_len) return 0;
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        if (host_len != strlen(names[i]) || memcmp(host, names[i], host_len)) continue;
+        *mapped_len = i < 4 ? 4 : 16;
+        memset(mapped, 0, *mapped_len);
+        if (i < 4) mapped[0] = 127;
+        mapped[*mapped_len - 1] = 1;
+        return 1;
+    }
+    return 0;
+}
+
 static char *xstrdup(const char *s) {
     size_t n = strlen(s) + 1;
     char *p = malloc(n);

@@ -3,6 +3,7 @@
  * pkg/appctl/appctlcommon/dns.go、apis/common/dns.go（语义逐条见
  * src/mieru_egress.h 头注释）。
  * main() returns non-zero on failure. */
+#include <arpa/inet.h>
 #include <stdio.h>
 #include <string.h>
 #include "../src/mieru_egress.h"
@@ -778,7 +779,53 @@ static void test_command_and_default(void) {
     mieru_egress_free(eg);
 }
 
+static void test_ip_precheck_helpers(void) {
+    static const struct { const char *ip; mieru_ip_class_t cls; } cases[] = {
+        {"10.0.0.1", MIERU_IP_PRIVATE}, {"172.16.0.1", MIERU_IP_PRIVATE},
+        {"172.31.255.255", MIERU_IP_PRIVATE}, {"172.32.0.1", MIERU_IP_PUBLIC},
+        {"192.168.1.1", MIERU_IP_PRIVATE}, {"169.254.1.1", MIERU_IP_PUBLIC},
+        {"127.0.0.1", MIERU_IP_LOOPBACK}, {"127.255.255.255", MIERU_IP_LOOPBACK},
+        {"fc00::1", MIERU_IP_PRIVATE}, {"fd00::1", MIERU_IP_PRIVATE},
+        {"fe80::1", MIERU_IP_PUBLIC}, {"::1", MIERU_IP_LOOPBACK},
+        {"8.8.8.8", MIERU_IP_PUBLIC}, {"::ffff:127.0.0.1", MIERU_IP_LOOPBACK},
+        {"::ffff:10.0.0.1", MIERU_IP_PRIVATE}, {"::ffff:169.254.1.1", MIERU_IP_PUBLIC},
+        {"::", MIERU_IP_PUBLIC}, {"0.0.0.0", MIERU_IP_PUBLIC}
+    };
+    static const char *const names[] = {
+        "localhost", "localhost4", "localhost.localdomain", "localhost4.localdomain4",
+        "localhost6", "ip6-localhost", "ip6-loopback", "localhost6.localdomain6",
+        "LocalHost", "localhost.", "mylocalhost", "localhost\0evil"
+    };
+    uint8_t ip[16], want[16];
+    size_t i, len;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        len = strchr(cases[i].ip, ':') ? 16 : 4;
+        check_int("classification parse", inet_pton(len == 4 ? AF_INET : AF_INET6,
+                                                   cases[i].ip, ip), 1);
+        check_int(cases[i].ip, mieru_egress_ip_classify(ip, len), cases[i].cls);
+    }
+    check_int("classification bad length", mieru_egress_ip_classify(ip, 3), MIERU_IP_PUBLIC);
+    check_int("classification NULL", mieru_egress_ip_classify(NULL, 16), MIERU_IP_PUBLIC);
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        len = 99;
+        memset(ip, 0xab, sizeof(ip));
+        check_int(names[i], mieru_egress_wellknown_local((const uint8_t *) names[i],
+                    i == 11 ? 14 : strlen(names[i]), ip, &len), i < 8);
+        if (i < 8) {
+            check_size("local mapped length", len, i < 4 ? 4 : 16);
+            memset(want, 0, sizeof(want));
+            if (i < 4) want[0] = 127;
+            want[len - 1] = 1;
+            check_bytes("local mapped bytes", ip, want, len);
+        } else {
+            check_size("local miss leaves length", len, 99);
+            check_int("local miss leaves buffer", ip[0], 0xab);
+        }
+    }
+}
+
 int main(void) {
+    test_ip_precheck_helpers();
     test_dns_map();
     test_proxy_validation();
     test_rule_validation();

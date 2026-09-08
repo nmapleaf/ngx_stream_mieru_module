@@ -59,6 +59,7 @@ typedef struct ngx_stream_mieru_usess_s ngx_stream_mieru_usess_t;
 typedef struct {
     ngx_flag_t enable;
     size_t mtu;
+    ngx_flag_t allow_loopback_destination;
     ngx_flag_t user_hint_mandatory;
     ngx_int_t egress_default; /* NGX_CONF_UNSET；0=allow(DIRECT) 1=deny(REJECT) */
     ngx_array_t *users;       /* ngx_stream_mieru_user_pair_t，NULL=未配置 */
@@ -152,7 +153,7 @@ uint64_t ngx_stream_mieru_monotonic_ms(void);
 /* openSession 回调入口：egress 决策 + 直连/解析 + 拨号发起。
  * REJECT/PROXY(不可达)/立即失败一律 error close 静默断开。 */
 void ngx_stream_mieru_egress_open(ngx_stream_mieru_conn_t *conn,
-                                  uint32_t sid, const mieru_socks_request_t *req);
+                                  uint32_t sid, const mieru_socks_request_t *req, const char *user_name);
 
 /* 客户端 → upstream 数据：已连接直接发，否则排队；发送失败按
  * upstream 故障 error close 会话。会话不存在（已关闭）时丢弃。 */

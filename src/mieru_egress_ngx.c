@@ -619,11 +619,55 @@ ngx_stream_mieru_resolve_handler(ngx_resolver_ctx_t *ctx)
     ngx_stream_mieru_try_next_connect(usess);
 }
 
+/* Mirror Go rejectPrivateAndLoopbackIPAction, egress.go:102-176.
+ * Do not resolve FQDNs here: that would leak the destination to DNS. */
+static int
+ngx_stream_mieru_egress_precheck(ngx_stream_mieru_conn_t *conn,
+    const mieru_socks_request_t *req, const char *user_name)
+{
+    uint8_t ip[16];
+    size_t ip_len = 0, name_len;
+    char host_z[256];
+    mieru_ip_class_t cls;
+    ngx_stream_mieru_user_pair_t *pairs;
+    ngx_uint_t i;
+
+    if (req->atyp == MIERU_ADDR_DOMAIN &&
+        mieru_egress_wellknown_local((const uint8_t *) req->host,
+                                    req->host_len, ip, &ip_len)) {
+        /* The well-known table supplies a literal loopback address. */
+    } else {
+        /* SOCKS stores IP targets as text, just like the DIRECT parser. */
+        if (req->host_len >= sizeof(host_z) ||
+            memchr(req->host, '\0', req->host_len) != NULL) return 0;
+        memcpy(host_z, req->host, req->host_len);
+        host_z[req->host_len] = '\0';
+        if ((req->atyp == MIERU_ADDR_IPV4 || req->atyp == MIERU_ADDR_DOMAIN) &&
+            inet_pton(AF_INET, host_z, ip) == 1) ip_len = 4;
+        else if ((req->atyp == MIERU_ADDR_IPV6 || req->atyp == MIERU_ADDR_DOMAIN) &&
+                 inet_pton(AF_INET6, host_z, ip) == 1) ip_len = 16;
+        else return 0;
+    }
+    cls = mieru_egress_ip_classify(ip, ip_len);
+    if (cls == MIERU_IP_PUBLIC) return 0;
+    if (cls == MIERU_IP_LOOPBACK && conn->conf->allow_loopback_destination) return 0;
+    if (!user_name || !*user_name || !conn->conf->users) return 1;
+    name_len = strlen(user_name);
+    pairs = conn->conf->users->elts;
+    for (i = 0; i < conn->conf->users->nelts; ++i) {
+        if (pairs[i].name.len != name_len ||
+            memcmp(pairs[i].name.data, user_name, name_len) != 0) continue;
+        return !((cls == MIERU_IP_PRIVATE && pairs[i].allow_private_ip) ||
+                 (cls == MIERU_IP_LOOPBACK && pairs[i].allow_loopback_ip));
+    }
+    return 1;
+}
+
 /* ---------------- openSession 入口 ---------------- */
 
 void
 ngx_stream_mieru_egress_open(ngx_stream_mieru_conn_t *conn, uint32_t sid,
-                             const mieru_socks_request_t *req)
+                             const mieru_socks_request_t *req, const char *user_name)
 {
     ngx_stream_mieru_usess_t *usess;
     mieru_egress_decision_t dec;
@@ -665,6 +709,10 @@ ngx_stream_mieru_egress_open(ngx_stream_mieru_conn_t *conn, uint32_t sid,
         *last = '\0';
     }
 
+    if (ngx_stream_mieru_egress_precheck(conn, req, user_name)) {
+        ngx_stream_mieru_usess_fail(usess);
+        return;
+    }
     mieru_egress_decide(conn->conf->egress, req, (uint32_t) ngx_random(),
                         &dec);
     if (dec.action != MIERU_EGRESS_DIRECT) {

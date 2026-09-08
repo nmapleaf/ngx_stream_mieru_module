@@ -332,8 +332,9 @@ static char *conf_userv(conf_fxt_t *f, const char **tokens, size_t n) {
 
 static void conf_fixture_user(conf_fxt_t *f, const char *user, const char *pass,
                               int quota) {
-    const char *tokens[] = {user, pass, "quota_days=1", "quota_mb=1"};
-    check_true("quota fixture: parse user", conf_userv(f, tokens, quota ? 4 : 2) == NGX_CONF_OK);
+    /* Data-plane fixtures intentionally dial loopback upstreams. */
+    const char *tokens[] = {user, pass, "allow_loopback_ip", "quota_days=1", "quota_mb=1"};
+    check_true("quota fixture: parse user", conf_userv(f, tokens, quota ? 5 : 3) == NGX_CONF_OK);
 }
 
 static char *conf_merge(conf_fxt_t *f) {
@@ -2606,7 +2607,8 @@ static void test_dp_static_ip_targets(void) {
     memcpy(req.host, "127.0.0.1", 9);
     req.host_len = 9;
     req.port = 8080;
-    ngx_stream_mieru_egress_open(dp_conn(&f), 77, &req);
+    dp_conn(&f)->conf->allow_loopback_destination = 1;
+    ngx_stream_mieru_egress_open(dp_conn(&f), 77, &req, NULL);
     check_int("static: v4 attempt", ngx_stub_connect_count, 1);
     sin = (struct sockaddr_in *) &ngx_stub_connect_addrs[0];
     check_int("static: v4 family", sin->sin_family, AF_INET);
@@ -2625,7 +2627,7 @@ static void test_dp_static_ip_targets(void) {
     memcpy(req.host, "::1", 3);
     req.host_len = 3;
     req.port = 9090;
-    ngx_stream_mieru_egress_open(dp_conn(&f), 78, &req);
+    ngx_stream_mieru_egress_open(dp_conn(&f), 78, &req, NULL);
     check_int("static: v6 attempt", ngx_stub_connect_count, 2);
     sin6 = (struct sockaddr_in6 *) &ngx_stub_connect_addrs[1];
     check_int("static: v6 family", sin6->sin6_family, AF_INET6);
@@ -2657,7 +2659,7 @@ static void test_dp_domain_ip_literal(void) {
     memcpy(req.host, "192.0.2.7", 9);
     req.host_len = 9;
     req.port = 443;
-    ngx_stream_mieru_egress_open(dp_conn(&f), 90, &req);
+    ngx_stream_mieru_egress_open(dp_conn(&f), 90, &req, NULL);
     check_true("domain-ip: no resolver used",
                ngx_stub_resolve_pending() == NULL);
     check_int("domain-ip: direct connect", ngx_stub_connect_count, 1);
@@ -2692,7 +2694,8 @@ static void test_dp_egress_name_formatter(void) {
     memcpy(req.host, "10.20.30.40", 11);
     req.host_len = 11;
     req.port = 65535;
-    ngx_stream_mieru_egress_open(dp_conn(&f), 42, &req);
+    ((ngx_stream_mieru_user_pair_t *) dp_conn(&f)->conf->users->elts)[0].allow_private_ip = 1;
+    ngx_stream_mieru_egress_open(dp_conn(&f), 42, &req, goldvec_stream_vector.username);
 
     /* egress_open 创建了 usess 并尝试直连。usess 的 name 由 ngx_snprintf 格式化。 */
     usess = dp_conn(&f)->usess_head;
@@ -3851,7 +3854,139 @@ static void test_quota_invalid_socks_udp(void) {
     }
 }
 
+static void test_egress_config(void) {
+    conf_fxt_t f;
+    conf_fxt_init(&f);
+    check_true("egress default merge", conf_merge(&f) == NGX_CONF_OK);
+    check_int("egress bypass default off", f.conf->allow_loopback_destination, 0);
+    conf_fxt_destroy(&f);
+    conf_fxt_init(&f);
+    f.prev->allow_loopback_destination = 1;
+    check_true("egress inherited merge", conf_merge(&f) == NGX_CONF_OK);
+    check_int("egress bypass inherited", f.conf->allow_loopback_destination, 1);
+    conf_fxt_destroy(&f);
+    conf_fxt_init(&f);
+    f.prev->allow_loopback_destination = 1;
+    check_true("egress explicit off", conf_directive(&f, f.conf,
+        "mieru_allow_loopback_destination", "off", NULL) == NGX_CONF_OK);
+    check_true("egress override merge", conf_merge(&f) == NGX_CONF_OK);
+    check_int("egress bypass overridden", f.conf->allow_loopback_destination, 0);
+    conf_fxt_destroy(&f);
+}
+
+static void test_egress_precheck(void) {
+    static const struct {
+        const char *host;
+        mieru_addr_type_t atyp;
+        int bypass, user, private_ip, loopback_ip, allow;
+    } cases[] = {
+        {"127.0.0.1", MIERU_ADDR_IPV4, 0, 1, 0, 0, 0},
+        {"127.0.0.1", MIERU_ADDR_IPV4, 0, 1, 0, 1, 1},
+        {"127.0.0.1", MIERU_ADDR_IPV4, 1, 0, 0, 0, 1},
+        {"127.0.0.1", MIERU_ADDR_IPV4, 0, 0, 0, 1, 0},
+        {"10.0.0.1", MIERU_ADDR_IPV4, 0, 0, 1, 0, 0},
+        {"10.0.0.1", MIERU_ADDR_IPV4, 1, 1, 0, 1, 0},
+        {"10.0.0.1", MIERU_ADDR_IPV4, 0, 1, 1, 0, 1},
+        {"127.0.0.1", MIERU_ADDR_IPV4, 0, 1, 1, 0, 0},
+        {"::1", MIERU_ADDR_IPV6, 0, 1, 0, 0, 0},
+        {"::1", MIERU_ADDR_IPV6, 0, 1, 0, 1, 1},
+        {"fc00::1", MIERU_ADDR_IPV6, 0, 1, 0, 1, 0},
+        {"fc00::1", MIERU_ADDR_IPV6, 0, 1, 1, 0, 1},
+        {"8.8.8.8", MIERU_ADDR_IPV4, 0, 0, 0, 0, 1},
+        {"169.254.1.1", MIERU_ADDR_IPV4, 0, 0, 0, 0, 1},
+        {"fe80::1", MIERU_ADDR_IPV6, 0, 0, 0, 0, 1},
+        {"localhost", MIERU_ADDR_DOMAIN, 0, 1, 0, 0, 0},
+        {"localhost6", MIERU_ADDR_DOMAIN, 0, 1, 0, 0, 0},
+        {"LocalHost", MIERU_ADDR_DOMAIN, 0, 0, 0, 0, 1},
+        {"example.com", MIERU_ADDR_DOMAIN, 0, 0, 0, 0, 1},
+        {"10.0.0.1", MIERU_ADDR_DOMAIN, 0, 1, 0, 0, 0},
+        {"127.0.0.1", MIERU_ADDR_DOMAIN, 0, 1, 0, 1, 1},
+        {"::ffff:127.0.0.1", MIERU_ADDR_IPV6, 0, 1, 0, 0, 0},
+        {"localhost\0evil", MIERU_ADDR_DOMAIN, 0, 0, 0, 0, 1},
+        {"127.0.0.1\0evil", MIERU_ADDR_DOMAIN, 0, 0, 0, 0, 1},
+        {"127.0.0.1", MIERU_ADDR_IPV4, 0, 2, 0, 1, 0},
+        {"10.0.0.1", MIERU_ADDR_IPV4, 0, 3, 1, 0, 0},
+        {"127.0.0.1", MIERU_ADDR_IPV4, 1, 2, 0, 0, 1}
+    };
+    size_t i;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        dp_fxt_t f;
+        mieru_socks_request_t req = {0};
+        ngx_stream_mieru_user_pair_t *pair;
+        dp_fxt_init(&f, 1);
+        pair = f.cf.conf->users->elts;
+        pair->allow_private_ip = cases[i].private_ip;
+        pair->allow_loopback_ip = cases[i].loopback_ip;
+        f.cf.conf->allow_loopback_destination = cases[i].bypass;
+        req.cmd = MIERU_SOCKS_CMD_CONNECT;
+        req.atyp = cases[i].atyp;
+        req.host_len = i == 22 || i == 23 ? 14 : strlen(cases[i].host);
+        memcpy(req.host, cases[i].host, req.host_len);
+        req.port = 80;
+        ngx_stream_mieru_egress_open(dp_conn(&f), 909, &req,
+            cases[i].user == 1 ? goldvec_stream_vector.username :
+            cases[i].user == 2 ? NULL : cases[i].user == 3 ? "" : "unregistered");
+        check_int(cases[i].host, ngx_stub_connect_count +
+                  (ngx_stub_resolve_pending() != NULL), cases[i].allow);
+        if (!cases[i].allow) check_true("precheck reject: no upstream session",
+                                       dp_conn(&f)->usess_head == NULL);
+        dp_fxt_destroy(&f);
+    }
+    /* Authenticated wire: default rejects without dial; user permission dials. */
+    for (i = 0; i < 2; ++i) {
+        dp_fxt_t f;
+        mieru_cipher_t cipher;
+        uint8_t wire[256];
+        size_t len = 0;
+        const uint8_t socks[] = {5,1,0,1,127,0,0,1,0,80};
+        dp_fxt_init(&f, 1);
+        ((ngx_stream_mieru_user_pair_t *)f.cf.conf->users->elts)->allow_loopback_ip = i;
+        check_int("precheck wire cipher", glue_init_client_cipher(
+            goldvec_stream_vector.unix_sec, &cipher), 0);
+        check_int("precheck wire build", glue_append_session_segment(&cipher,
+            goldvec_stream_vector.unix_sec, MIERU_PROTOCOL_OPEN_SESSION_REQUEST,
+            910, 0, 0, socks, sizeof(socks), wire, sizeof(wire), &len), 0);
+        mieru_cipher_clean(&cipher);
+        dp_feed(&f, wire, len);
+        check_int("precheck wire dial", ngx_stub_connect_count, i);
+        check_int("precheck wire session", dp_conn(&f)->usess_head != NULL, i);
+        if (!i) {
+            mieru_cipher_t recv;
+            size_t off = 0;
+            check_int("precheck wire decode init", glue_init_client_cipher(
+                goldvec_stream_vector.unix_sec, &recv), 0);
+            check_int("precheck wire open response", glue_decrypt_open_resp(&recv,
+                f.down->send_q, f.down->send_len, &off), 0);
+            check_int("precheck wire silent fail: only open response",
+                      f.down->send_len, off);
+            check_true("precheck wire session removed",
+                       mieru_mux_session_user(dp_conn(&f)->mux, 910) == NULL);
+            mieru_cipher_clean(&recv);
+        }
+        dp_fxt_destroy(&f);
+    }
+    /* UDP must consume the authenticated app user at the same egress gate. */
+    for (i = 0; i < 2; ++i) {
+        dp_fxt_t f;
+        uint8_t wire[1400];
+        size_t len;
+        const uint8_t socks[] = {5,1,0,1,127,0,0,1,0,80};
+        udp_fxt_init_quota(&f, "127.0.0.9", 0);
+        ((ngx_stream_mieru_user_pair_t *)f.cf.conf->users->elts)->allow_loopback_ip = i;
+        len = udp_wire(&f, 911, 2, 0, 0, 16, socks, sizeof(socks), wire);
+        check_true("precheck UDP wire encoded", len != 0);
+        ngx_stub_udp_first(f.down, wire, len);
+        check_int("precheck UDP takeover", f.content(&f.s), NGX_DONE);
+        check_int("precheck UDP dial", ngx_stub_connect_count, i);
+        check_int("precheck UDP upstream", dp_conn(&f)->usess_head != NULL, i);
+        if (!i) check_true("precheck UDP app closed", dp_conn(&f)->uapps == NULL);
+        dp_fxt_destroy(&f);
+    }
+}
+
 int main(void) {
+    test_egress_config();
+    test_egress_precheck();
     test_quota_invalid_socks_udp();
     test_quota_config();
     test_quota_lifecycle();

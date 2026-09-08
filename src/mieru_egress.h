@@ -72,9 +72,8 @@
  *      响应。
  *
  * 与 Go 的已知偏离（均有意）：
- *   - FindAction 的 rejectPrivateAndLoopbackIPAction 预检未实现：
- *     它依赖 per-user 的 AllowPrivateIP/AllowLoopbackIP 与
- *     server 级 AllowLoopbackDestination 配置，留待后续任务；
+ *   - FindAction 的私网/环回预检由 nginx 胶水层在规则决策前执行；
+ *     libc 分类器严格对齐 Go IsPrivate/IsLoopback（不含链路本地）。
  *   - C API 的规则动作是显式参数，不存在 Go proto 中 action 未设
  *     置时 GetAction() 回退为 PROXY(0) 的隐式默认；
  *   - add_rule 在构建期强制 PROXY 规则引用已定义代理（对齐
@@ -90,6 +89,15 @@
 #include <stdint.h>
 
 #include "mieru_socks.h"
+
+typedef enum { MIERU_IP_PUBLIC, MIERU_IP_PRIVATE, MIERU_IP_LOOPBACK } mieru_ip_class_t;
+/* len 4/16; other lengths (or NULL) classify as PUBLIC. IPv4-mapped IPv6
+ * is classified as IPv4, matching Go net.IP. */
+mieru_ip_class_t mieru_egress_ip_classify(const uint8_t *ip, size_t len);
+/* Exact case-sensitive bytes; returns 1 on match, fills 4/16 mapped bytes.
+ * Returns 0 on miss without changing outputs. No DNS lookup. */
+int mieru_egress_wellknown_local(const uint8_t *host, size_t host_len,
+                                 uint8_t *mapped, size_t *mapped_len);
 
 /* socks5 响应码（apis/constant/socks5.go），REJECT 决策时由
  * socks5_reply 输出，接线层据此序列化 socks5 响应（线序：

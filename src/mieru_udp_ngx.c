@@ -407,7 +407,7 @@ ngx_stream_mieru_udp_application(ngx_stream_mieru_conn_t *conn)
                     break;
                 }
                 app->opened = 1;
-                ngx_stream_mieru_egress_open(conn, app->sid, &req);
+                ngx_stream_mieru_egress_open(conn, app->sid, &req, app->user);
             } else {
                 ngx_stream_mieru_egress_session_data(conn, app->sid, buf, (size_t) n);
             }

@@ -116,6 +116,13 @@ static ngx_command_t ngx_stream_mieru_commands[] = {
       offsetof(ngx_stream_mieru_srv_conf_t, mtu),
       NULL },
 
+    { ngx_string("mieru_allow_loopback_destination"),
+      NGX_STREAM_SRV_CONF|NGX_CONF_FLAG,
+      ngx_conf_set_flag_slot,
+      NGX_STREAM_SRV_CONF_OFFSET,
+      offsetof(ngx_stream_mieru_srv_conf_t, allow_loopback_destination),
+      NULL },
+
     { ngx_string("mieru_user_hint_mandatory"),
       NGX_STREAM_SRV_CONF|NGX_CONF_FLAG,
       ngx_conf_set_flag_slot,
@@ -224,6 +231,7 @@ ngx_stream_mieru_create_srv_conf(ngx_conf_t *cf)
     }
     conf->enable = NGX_CONF_UNSET;
     conf->mtu = NGX_CONF_UNSET_SIZE;
+    conf->allow_loopback_destination = NGX_CONF_UNSET;
     conf->user_hint_mandatory = NGX_CONF_UNSET;
     conf->egress_default = NGX_CONF_UNSET;
     conf->users = NULL;
@@ -519,6 +527,8 @@ ngx_stream_mieru_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_stream_mieru_deny_t *denies;
     ngx_uint_t i;
 
+    ngx_conf_merge_value(conf->allow_loopback_destination,
+                         prev->allow_loopback_destination, 0);
     ngx_conf_merge_value(conf->enable, prev->enable, 0);
     ngx_conf_merge_size_value(conf->mtu, prev->mtu, 1400);
     ngx_conf_merge_value(conf->user_hint_mandatory,
@@ -1087,8 +1097,8 @@ ngx_stream_mieru_on_open_session(mieru_mux_t *m, uint32_t sid,
     if (conn->closing) {
         return;
     }
-    (void) m;
-    ngx_stream_mieru_egress_open(conn, sid, req);
+    ngx_stream_mieru_egress_open(conn, sid, req,
+                                mieru_mux_session_user(m, sid));
 }
 
 static void
