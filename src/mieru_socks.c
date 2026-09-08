@@ -100,8 +100,17 @@ static void fmt_ipv6(char *out, const uint8_t ip[16]) {
 
 int mieru_socks_read_request(const uint8_t *in, size_t inlen,
                              mieru_socks_request_t *out) {
+    return mieru_socks_read_request_ex(in, inlen, out, NULL);
+}
+
+int mieru_socks_read_request_ex(const uint8_t *in, size_t inlen,
+                                mieru_socks_request_t *out,
+                                size_t *consumed_on_error) {
     size_t need;
 
+    if (consumed_on_error != NULL) {
+        *consumed_on_error = 0;
+    }
     if (in == NULL || out == NULL) {
         return MIERU_SOCKS_ERR_MALFORMED;
     }
@@ -115,6 +124,7 @@ int mieru_socks_read_request(const uint8_t *in, size_t inlen,
         /* Go Request.ReadFromSocks5（socks.go 约 57-76 行）：
          * "invalid version"。ReadSocks5Request（约 40-53 行）不校验
          * 版本，服务端路径 Accept 调用的是前者。 */
+        if (consumed_on_error != NULL) *consumed_on_error = 3;
         return MIERU_SOCKS_ERR_MALFORMED;
     }
     /* 命令字不校验：任意值均原样保留进 out->cmd（对齐 Go：解析期保留
@@ -139,6 +149,7 @@ int mieru_socks_read_request(const uint8_t *in, size_t inlen,
         need = 4 + 1 + (size_t)in[4] + 2;
         break;
     default:
+        if (consumed_on_error != NULL) *consumed_on_error = 4;
         return MIERU_SOCKS_ERR_MALFORMED; /* Go: ErrUnrecognizedAddrType */
     }
 

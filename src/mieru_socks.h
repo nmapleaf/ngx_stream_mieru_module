@@ -81,6 +81,14 @@ typedef struct {
 int mieru_socks_read_request(const uint8_t *in, size_t inlen,
                              mieru_socks_request_t *out);
 
+/* Extended parser: same return/out semantics; optional consumed_on_error is
+ * reset to zero, then reports the bytes read before MALFORMED (bad version:
+ * 3; unknown ATYP: 4; invalid API arguments: 0). NEED_MORE/success leave it
+ * zero. Domain lengths are one byte and always fit host[256]. */
+int mieru_socks_read_request_ex(const uint8_t *in, size_t inlen,
+                                mieru_socks_request_t *out,
+                                size_t *consumed_on_error);
+
 /* socks5 响应序列化（对齐 Go apis/model/socks.go
  * Response.WriteToSocks5 + addr.go AddrSpec.WriteToSocks5）。
  * 官方服务端在 CONNECT 拨号成功后总会把成功响应写回会话

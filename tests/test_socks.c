@@ -255,7 +255,42 @@ static void test_write_reply(void) {
     }
 }
 
+static void test_error_consumption(void) {
+    uint8_t in[] = {5, 1, 0, 1, 127, 0, 0, 1, 0, 80};
+    mieru_socks_request_t req, original;
+    size_t used, n;
+    int bad_version;
+    memset(&original, 0xAA, sizeof(original));
+    for (bad_version = 0; bad_version < 2; ++bad_version) {
+        size_t boundary = bad_version ? 3 : 4;
+        in[0] = bad_version ? 4 : 5;
+        in[3] = 99;
+        for (n = 0; n <= sizeof(in); ++n) {
+            req = original;
+            used = 999;
+            check_int("ex invalid prefix status",
+                      mieru_socks_read_request_ex(in, n, &req, &used),
+                      n < boundary ? MIERU_SOCKS_ERR_NEED_MORE : MIERU_SOCKS_ERR_MALFORMED);
+            check_int("ex invalid prefix consumption", used, n < boundary ? 0 : boundary);
+            check_int("ex error leaves output intact", memcmp(&req, &original, sizeof(req)), 0);
+        }
+    }
+    used = 999;
+    check_int("ex NULL input", mieru_socks_read_request_ex(NULL, 10, &req, &used), -1);
+    check_int("ex NULL input consumed nothing", used, 0);
+    used = 999;
+    check_int("ex NULL output", mieru_socks_read_request_ex(in, 10, NULL, &used), -1);
+    check_int("ex NULL output consumed nothing", used, 0);
+    in[0] = 5;
+    in[3] = 1;
+    used = 999;
+    check_int("ex success", mieru_socks_read_request_ex(in, sizeof(in), &req, &used), 10);
+    check_int("ex success clears error consumption", used, 0);
+    check_int("ex optional counter", mieru_socks_read_request_ex(in, sizeof(in), &req, NULL), 10);
+}
+
 int main(void) {
+    test_error_consumption();
     /* ---------- 合法用例 ---------- */
 
     /* IPv4 CONNECT 127.0.0.1:443 */

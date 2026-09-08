@@ -1395,20 +1395,22 @@ done:
 }
 
 static void test_invalid_socks_accounting(void) {
-    const uint8_t invalid[] = {5, 1, 0, 99, 127, 0, 0, 1, 0, 80};
+    uint8_t invalid[] = {5, 1, 0, 99, 127, 0, 0, 1, 0, 80};
     int split;
-    for (split = 0; split <= 1; ++split) {
+    for (split = 0; split <= 2; ++split) {
+        int fragmented = split == 1;
         fixture_t f;
         mieru_cipher_t cipher;
         uint8_t wire[1024];
         size_t len = 0;
+        invalid[0] = split == 2 ? 4 : 5;
         check_long("invalid SOCKS fixture", fixture_init(&f, 97 + split), 0);
         check_long("invalid SOCKS cipher", init_client_cipher(goldvec_stream_vector.unix_sec, &cipher), 0);
         check_long("invalid SOCKS open", append_session_segment(&cipher,
             goldvec_stream_vector.unix_sec, 2, 991, 0, 0, invalid,
-            split ? 3 : sizeof(invalid), wire, sizeof(wire), &len), 0);
+            fragmented ? 3 : sizeof(invalid), wire, sizeof(wire), &len), 0);
         /* Duplicate opens must not count, even while SOCKS is incomplete. */
-        if (split) {
+        if (fragmented) {
             check_long("duplicate open", append_session_segment(&cipher,
                 goldvec_stream_vector.unix_sec, 2, 991, 0, 0, invalid, 3,
                 wire, sizeof(wire), &len), 0);
@@ -1421,9 +1423,10 @@ static void test_invalid_socks_accounting(void) {
             goldvec_stream_vector.unix_sec, 6, 991, 2, 0, invalid,
             sizeof(invalid), wire, sizeof(wire), &len), 0);
         mieru_cipher_clean(&cipher);
-        (void)feed_random_slices(f.mux, wire, len);
-        check_size(split ? "split invalid SOCKS exact upload" : "invalid SOCKS exact upload",
-                   f.log.upload, sizeof(invalid));
+        check_long("invalid SOCKS complete feed", feed_random_slices(f.mux, wire, len), 0);
+        check_size(split == 2 ? "invalid version exact upload" :
+                   fragmented ? "split invalid SOCKS exact upload" : "invalid SOCKS exact upload",
+                   f.log.upload, split == 2 ? 3 : 4);
         check_long("invalid SOCKS never dials", f.log.open_calls, 0);
         fixture_destroy(&f, 1);
     }

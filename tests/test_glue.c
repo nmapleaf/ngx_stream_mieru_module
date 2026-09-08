@@ -3822,7 +3822,37 @@ static void test_quota_udp(void) {
     }
 }
 
+static void test_quota_invalid_socks_udp(void) {
+    uint8_t invalid[] = {5, 1, 0, 99, 127, 0, 0, 1, 0, 80};
+    int version;
+    for (version = 0; version < 2; ++version) {
+        dp_fxt_t f;
+        uint8_t wire[1400];
+        size_t len;
+        size_t expected = version ? 3 : 4;
+        invalid[0] = version ? 4 : 5;
+        udp_fxt_init_quota(&f, "127.0.0.9", 1);
+        /* The UDP app reads SOCKS one byte at a time. Match test_mux's same
+         * invalid request, including TCP's 3-byte + 7-byte fragmentation. */
+        ngx_stream_mieru_quota_account(&f.cf.log, goldvec_stream_vector.username,
+                                       2097152 - expected - 1, 0);
+        len = udp_wire(&f, 905, 2, 0, 0, 16, invalid, sizeof(invalid), wire);
+        check_true("invalid SOCKS UDP: encoded", len != 0);
+        ngx_stub_udp_first(f.down, wire, len);
+        check_int("invalid SOCKS UDP: takeover", f.content(&f.s), NGX_DONE);
+        check_int("invalid SOCKS UDP: never dials", ngx_stub_connect_count, 0);
+        check_int("invalid SOCKS UDP: no tail overcount",
+                  ngx_stream_mieru_quota_check(goldvec_stream_vector.username, &f.cf.log), 0);
+        ngx_stream_mieru_quota_account(&f.cf.log, goldvec_stream_vector.username, 1, 0);
+        check_int(version ? "invalid version UDP: exactly 3 like TCP" :
+                  "invalid ATYP UDP: exactly 4 like split TCP",
+                  ngx_stream_mieru_quota_check(goldvec_stream_vector.username, &f.cf.log), 1);
+        dp_fxt_destroy(&f);
+    }
+}
+
 int main(void) {
+    test_quota_invalid_socks_udp();
     test_quota_config();
     test_quota_lifecycle();
     test_quota_tcp();

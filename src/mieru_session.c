@@ -280,6 +280,7 @@ static int consume_client_bytes(mieru_session_t *s,
     const uint8_t *parse_input;
     size_t total_len;
     size_t remaining_len;
+    size_t consumed_on_error;
     mieru_socks_request_t target;
     int consumed;
     int rc;
@@ -311,9 +312,8 @@ static int consume_client_bytes(mieru_session_t *s,
         parse_input = s->socks_buffer;
     }
 
-    /* Only newly supplied bytes, not the buffered prefix, entered Read. */
-    s->upload_consumed += payload_len;
-    consumed = mieru_socks_read_request(parse_input, total_len, &target);
+    consumed = mieru_socks_read_request_ex(parse_input, total_len, &target,
+                                           &consumed_on_error);
     if (consumed == MIERU_SOCKS_ERR_NEED_MORE) {
         if (total_len > sizeof(s->socks_buffer)) {
             free(combined);
@@ -323,8 +323,17 @@ static int consume_client_bytes(mieru_session_t *s,
             memcpy(s->socks_buffer, parse_input, total_len);
         }
         s->socks_buffer_len = total_len;
+        /* Accepted partial reads count once; replaying this prefix does not. */
+        s->upload_consumed += payload_len;
         free(combined);
         return MIERU_SESSION_OK;
+    }
+    if (consumed == MIERU_SOCKS_ERR_MALFORMED) {
+        if (consumed_on_error > s->socks_buffer_len) {
+            s->upload_consumed += consumed_on_error - s->socks_buffer_len;
+        }
+    } else if (consumed >= 0 && (size_t)consumed <= total_len) {
+        s->upload_consumed += payload_len;
     }
     if (consumed < 0 || (size_t)consumed > total_len ||
         target.cmd != MIERU_SOCKS_CMD_CONNECT) {
