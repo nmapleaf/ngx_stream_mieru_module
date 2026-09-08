@@ -333,7 +333,9 @@ static int consume_client_bytes(mieru_session_t *s,
             s->upload_consumed += consumed_on_error - s->socks_buffer_len;
         }
     } else if (consumed >= 0 && (size_t)consumed <= total_len) {
-        s->upload_consumed += payload_len;
+        if ((size_t)consumed > s->socks_buffer_len) {
+            s->upload_consumed += (size_t)consumed - s->socks_buffer_len;
+        }
     }
     if (consumed < 0 || (size_t)consumed > total_len ||
         target.cmd != MIERU_SOCKS_CMD_CONNECT) {
@@ -349,6 +351,7 @@ static int consume_client_bytes(mieru_session_t *s,
             free(combined);
             return session_fail(s, rc);
         }
+        s->upload_consumed += remaining_len;
     }
     s->target = target;
     s->has_target = 1;

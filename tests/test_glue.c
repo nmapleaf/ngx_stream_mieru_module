@@ -3854,6 +3854,62 @@ static void test_quota_invalid_socks_udp(void) {
     }
 }
 
+static void test_quota_rejected_socks_tail(void) {
+    int udp, connect, split;
+    for (udp = 0; udp < 2; ++udp) {
+        for (connect = 0; connect < 2; ++connect) {
+            for (split = 0; split <= (udp ? 1 : 0); ++split) {
+                dp_fxt_t f;
+                mieru_cipher_t cipher;
+                uint8_t request[] = {5,2,0,1,127,0,0,1,0,80,'a','b','c','d','e','f'};
+                uint8_t wire[1400];
+                size_t len = 0;
+                size_t expected = !udp && connect ? 16 : 10;
+                char name[128];
+                request[1] = connect ? 1 : 2;
+                if (udp) udp_fxt_init_quota(&f, "127.0.0.9", 1);
+                else dp_fxt_init_quota(&f, 0, 1);
+                ((ngx_stream_mieru_user_pair_t *)f.cf.conf->users->elts)->allow_loopback_ip = 0;
+                /* One byte below exhaustion after exactly the expected usage. */
+                ngx_stream_mieru_quota_account(&f.cf.log, goldvec_stream_vector.username,
+                                               2097152 - expected - 1, 0);
+                if (udp) {
+                    len = udp_wire(&f, 906, 2, 0, 0, 16, request,
+                                   split ? 10 : sizeof(request), wire);
+                    check_true("rejected SOCKS UDP: encoded", len != 0);
+                    ngx_stub_udp_first(f.down, wire, len);
+                    check_int("rejected SOCKS UDP: takeover", f.content(&f.s), NGX_DONE);
+                    if (split) {
+                        len = udp_wire(&f, 906, 6, 1, 1, 16, request + 10, 6, wire);
+                        check_true("rejected SOCKS UDP: tail encoded", len != 0);
+                        ngx_stub_udp_deliver(f.down, wire, len);
+                    }
+                    check_true("rejected SOCKS UDP: app removed",
+                               dp_conn(&f) == NULL || dp_conn(&f)->uapps == NULL);
+                } else {
+                    check_int("rejected SOCKS TCP: cipher", glue_init_client_cipher(fake_wall_sec, &cipher), 0);
+                    check_int("rejected SOCKS TCP: encoded", glue_append_session_segment(
+                        &cipher, fake_wall_sec, 2, 906, 0, 0, request, sizeof(request),
+                        wire, sizeof(wire), &len), 0);
+                    mieru_cipher_clean(&cipher);
+                    dp_feed(&f, wire, len);
+                    check_true("rejected SOCKS TCP: session removed",
+                               mieru_mux_session_user(dp_conn(&f)->mux, 906) == NULL);
+                }
+                check_int("rejected SOCKS: never dials", ngx_stub_connect_count, 0);
+                snprintf(name, sizeof(name), "%s %s split=%d: no tail overcount",
+                         udp ? "UDP" : "TCP", connect ? "precheck" : "command", split);
+                check_int(name, ngx_stream_mieru_quota_check(goldvec_stream_vector.username, &f.cf.log), 0);
+                ngx_stream_mieru_quota_account(&f.cf.log, goldvec_stream_vector.username, 1, 0);
+                snprintf(name, sizeof(name), "%s %s split=%d: exactly %zu bytes",
+                         udp ? "UDP" : "TCP", connect ? "precheck" : "command", split, expected);
+                check_int(name, ngx_stream_mieru_quota_check(goldvec_stream_vector.username, &f.cf.log), 1);
+                dp_fxt_destroy(&f);
+            }
+        }
+    }
+}
+
 static void test_egress_config(void) {
     conf_fxt_t f;
     conf_fxt_init(&f);
@@ -4011,6 +4067,7 @@ static void test_egress_precheck(void) {
 }
 
 int main(void) {
+    test_quota_rejected_socks_tail();
     test_egress_config();
     test_egress_precheck();
     test_quota_invalid_socks_udp();

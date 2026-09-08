@@ -1088,7 +1088,96 @@ static void test_invalid_initialization(void) {
     mieru_session_destroy(NULL);
 }
 
+static void test_rejected_command_accounting(void) {
+    const uint8_t request[] = {5,2,0,1,127,0,0,1,0,80,'a','b','c','d','e','f'};
+    const size_t splits[] = {0, 3, 10};
+    size_t i;
+
+    for (i = 0; i < ARRAY_LEN(splits); ++i) {
+        mieru_session_t s;
+        callback_log_t log;
+        mieru_data_meta_t meta;
+        size_t split = splits[i];
+        check_long("rejected command: init", init_session(&s, &log, 99, 1),
+                   MIERU_SESSION_OK);
+        if (split == 0) {
+            check_long("rejected command with tail: open",
+                       open_session(&s, request, sizeof(request), 2),
+                       MIERU_SESSION_ERR_PROTOCOL);
+        } else {
+            check_long("rejected command: first fragment",
+                       open_session(&s, request, split, 2),
+                       split == 10 ? MIERU_SESSION_ERR_PROTOCOL : MIERU_SESSION_OK);
+            check_size("rejected command: first fragment counted once",
+                       s.upload_consumed, split);
+            meta = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER, s.id,
+                             1, 0, 16, 0, sizeof(request) - split);
+            check_true("rejected command: next fragment rejected",
+                       mieru_session_handle_data(&s, &meta, request + split,
+                           sizeof(request) - split, 3) != MIERU_SESSION_OK);
+        }
+        check_size("rejected command with tail: exactly 10 upload bytes",
+                   s.upload_consumed, 10);
+        check_size("rejected command: no delivered tail", mieru_session_data_count(&s), 0);
+        check_long("rejected command: no connect callback", log.connect_calls, 0);
+        mieru_session_destroy(&s);
+    }
+}
+
+static void reject_connect(mieru_session_t *s,
+                           const mieru_socks_request_t *target, void *ctx) {
+    (void)target;
+    (void)ctx;
+    mieru_session_upstream_result(s, 1, 3);
+}
+
+static void test_rejected_connect_accounting(void) {
+    const uint8_t request[] = {5,1,0,1,127,0,0,1,0,80,'a','b','c','d','e','f'};
+    const size_t splits[] = {0, 3, 10};
+    size_t i;
+
+    for (i = 0; i < ARRAY_LEN(splits); ++i) {
+        mieru_session_t s;
+        callback_log_t log;
+        mieru_data_meta_t meta;
+        mieru_session_data_t data;
+        size_t split = splits[i];
+        size_t expected = split == 10 ? 10 : 16;
+        check_long("rejected connect: init", init_session(&s, &log, 98, 1),
+                   MIERU_SESSION_OK);
+        s.callbacks.on_upstream_connect = reject_connect;
+        if (split == 0) {
+            check_true("rejected connect: open fails",
+                       open_session(&s, request, sizeof(request), 2) < 0);
+        } else {
+            check_long("rejected connect: first fragment",
+                       open_session(&s, request, split, 2),
+                       split == 10 ? MIERU_SESSION_ERR_UPSTREAM : MIERU_SESSION_OK);
+            check_size("rejected connect: prefix counted once", s.upload_consumed, split);
+            meta = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER, s.id,
+                             1, 0, 16, 0, sizeof(request) - split);
+            check_true("rejected connect: next fragment fails",
+                       mieru_session_handle_data(&s, &meta, request + split,
+                           sizeof(request) - split, 4) != MIERU_SESSION_OK);
+        }
+        check_size("rejected connect: header plus delivered tail only", s.upload_consumed, expected);
+        check_size("rejected connect: delivered queue retained",
+                   mieru_session_data_count(&s), expected == 16 ? 1 : 0);
+        if (expected == 16) {
+            check_long("rejected connect: tail readable after close",
+                       mieru_session_pop_data(&s, &data), MIERU_SESSION_OK);
+            check_size("rejected connect: tail length", data.len, 6);
+            check_bytes("rejected connect: tail bytes", data.data, request + 10, 6);
+            mieru_session_data_release(&data);
+            check_size("rejected connect: pop does not recount", s.upload_consumed, expected);
+        }
+        mieru_session_destroy(&s);
+    }
+}
+
 int main(void) {
+    test_rejected_connect_accounting();
+    test_rejected_command_accounting();
     test_open_response_and_duplicate();
     test_open_stream_accumulation_and_timeout();
     test_protocol_and_egress_errors_are_silent();
