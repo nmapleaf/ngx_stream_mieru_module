@@ -15,6 +15,10 @@ stream {
     @UDP_SERVER_BLOCK@
     server {
         listen 127.0.0.1:@PORT_MIERU@@REUSEPORT_OPT@;
+        # Server-level logs replace inheritance: retain the combined log and
+        # add a TCP-only log so other protocols cannot alias source ports.
+        access_log @RUN_DIR@/mieru-access.log mieru_pid;
+        access_log @RUN_DIR@/mieru-tcp-access.log mieru_pid;
         mieru on;
         mieru_user name=@MIERU_USER@ password=@MIERU_PASSWORD@;
         mieru_mtu 1400;

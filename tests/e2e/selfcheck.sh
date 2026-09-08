@@ -742,7 +742,7 @@ import sys
 path = sys.argv[1]
 text = open(path, encoding="utf-8").read()
 start = text.index("reload_nginx_checked() {")
-end = text.index("\n}\n\n# ---- 端口预检", start) + 2
+end = text.index("\n}\n\n# Validate the complete port plan", start) + 2
 body = text[start:end]
 success_guard = '&& pid_is_nginx "$NGINX_MASTER_PID"; then'
 if body.count(success_guard) != 1:
@@ -836,6 +836,9 @@ template, runner, relay, retry = [open(path, encoding="utf-8").read()
 checks = {
     "log_format": "log_format mieru_pid '$pid $remote_port';" in template,
     "access_log": "access_log @RUN_DIR@/mieru-access.log mieru_pid;" in template,
+    "tcp_log_and_combined_log": template.count('access_log @RUN_DIR@/mieru-access.log mieru_pid;') == 2 and
+        'access_log @RUN_DIR@/mieru-tcp-access.log mieru_pid;' in template and
+        'REPLAY_ACCESS_LOG=$RUN_DIR/mieru-tcp-access.log' in runner,
     "reuseport_placeholder": "@REUSEPORT_OPT@" in template,
     "conditional_reuseport": 'render_conf.py' in runner and
                               'REUSEPORT_OPT' in template,
@@ -851,7 +854,7 @@ checks = {
 missing = [name for name, present in checks.items() if not present]
 if missing:
     raise SystemExit("missing " + ",".join(missing))
-print("wiring: access-log pid/port + conditional reuseport + shared bounded retry + relay port")
+print("wiring: combined + TCP-only access logs pid/port + conditional reuseport + shared bounded retry + relay port")
 PYEOF
 ) && rc=0 || rc=$?
 if [ "$rc" -eq 0 ]; then
@@ -1003,6 +1006,15 @@ if [ "$rc" -eq 0 ] && printf '%s' "$config_out" | grep -q '^OK$'; then
 else
     bad "配置契约：test_udp_config.py 失败（rc=$rc）"
     printf '%s\n' "$config_out"
+fi
+
+rc=0
+v2c_out=$(python3 "$SCRIPT_DIR/test_quota_egress.py" 2>&1) || rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$v2c_out" | grep -q '^OK$'; then
+    ok "V2c 配置/官方会话证据/跨 worker 配额审计正负例通过"
+else
+    bad "V2c 自检失败（rc=$rc）"
+    printf '%s\n' "$v2c_out"
 fi
 
 rc=0

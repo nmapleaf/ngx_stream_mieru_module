@@ -15,7 +15,7 @@ def substitute(name, values):
 
 
 def render_nginx(module, run, port, user, password, workers, replay_size, gate='',
-                 udp_reuseport=True, udp=False):
+                 udp_reuseport=True, udp=False, scenario=''):
     reuseport = ' reuseport' if workers >= 2 and udp_reuseport and not gate else ''
     tcp_reuseport = ' reuseport' if workers >= 2 else ''
     udp = (f'server {{ listen 127.0.0.1:{port} udp{reuseport}; mieru on; '
@@ -30,7 +30,19 @@ def render_nginx(module, run, port, user, password, workers, replay_size, gate='
     })
     if gate == 'late':
         text = text.replace('worker_processes 2;\n', '') + '\nworker_processes 2;\n'
-    return text
+    if scenario:
+        primary = f'mieru_user name={user} password={password};'
+        if scenario.startswith('quota-'):
+            users = (f'mieru_user name=quota_user password={password} quota_days=1 quota_mb=1; '
+                     f'mieru_user name=alice password={password};')
+            text = text.replace('stream {', 'stream {\n    mieru_quota_shm_size 16m;')
+        else:
+            users = (f'mieru_user name=strict_user password={password}; '
+                     f'mieru_user name=loop_user password={password} allow_loopback_ip;')
+        text = text.replace(primary, users)
+        if scenario == 'egress':
+            return text
+    return text.replace('mieru on;', 'mieru on; mieru_allow_loopback_destination on;')
 
 
 def render_client(port, socks, rpc, user, password, workers, protocol):
@@ -58,14 +70,25 @@ def main():
     parser.add_argument('--workers', type=int, required=True)
     parser.add_argument('--replay-size', default='64m')
     parser.add_argument('--gate', choices=['early', 'late', 'udp-no-reuseport'], default='')
+    parser.add_argument('--quota-invalid', choices=['days-zero', 'mb-zero', 'days-33', 'unpaired'])
+    parser.add_argument('--scenario', choices=['', 'quota-TCP', 'quota-UDP', 'egress', 'global'], default='')
     parser.add_argument('--udp', action='store_true')
     parser.add_argument('--no-udp-reuseport', action='store_true')
     parser.add_argument('--protocol', choices=['TCP', 'UDP'], default='TCP')
     args = parser.parse_args()
     if args.kind == 'nginx':
-        print(render_nginx(args.module, args.run, args.port, args.user, args.password,
-                           args.workers, args.replay_size, args.gate,
-                           not args.no_udp_reuseport, args.udp), end='')
+        text = render_nginx(args.module, args.run, args.port, args.user, args.password,
+                            args.workers, args.replay_size, args.gate,
+                            not args.no_udp_reuseport, args.udp, args.scenario)
+        if args.quota_invalid:
+            if not args.scenario.startswith('quota-'):
+                parser.error('--quota-invalid requires a quota scenario')
+            invalid = {'days-zero': 'quota_days=0 quota_mb=1',
+                       'mb-zero': 'quota_days=1 quota_mb=0',
+                       'days-33': 'quota_days=33 quota_mb=1',
+                       'unpaired': 'quota_days=1'}
+            text = text.replace('quota_days=1 quota_mb=1', invalid[args.quota_invalid])
+        print(text, end='')
     else:
         print(render_client(args.port, args.socks, args.rpc, args.user, args.password,
                             args.workers, args.protocol), end='')

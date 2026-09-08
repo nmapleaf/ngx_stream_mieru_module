@@ -114,6 +114,9 @@
 #   BIG_FILE_MB=100  CONCURRENCY=50
 #   E2E_SKIP_BIG_FILE=0  设为 1 跳过 100MB 大文件项（WORKERS=2 精简冒烟用）
 #   KEEP_E2E=1   测试结束后不清理（保留进程与日志供排查）
+#   默认基线通过后追加 quota-TCP/quota-UDP/egress/global 四个独立 nginx 运行，
+#   每组端口分别为基线端口 +100/+200/+300/+400；全部端口须可用。
+#   E2E_V2C_SCENARIO 可单独选择上述场景（排查用，不替代默认全量验收）。
 
 set -u
 
@@ -138,6 +141,12 @@ BIG_FILE_MB=${BIG_FILE_MB:-100}
 CONCURRENCY=${CONCURRENCY:-50}
 E2E_SKIP_BIG_FILE=${E2E_SKIP_BIG_FILE:-0}
 KEEP_E2E=${KEEP_E2E:-0}
+# Internal isolated runs reuse the same process ownership and reload machinery.
+V2C_SCENARIO=${E2E_V2C_SCENARIO:-}
+case "$V2C_SCENARIO" in
+    ''|quota-TCP|quota-UDP|egress|global) ;;
+    *) printf 'invalid E2E_V2C_SCENARIO\n' >&2; exit 2 ;;
+esac
 REPLAY_DUMP_BYTES=1400
 
 # 每轮独立运行目录：日志不跨轮追加，grep 只读本轮内容（Minor 1）。
@@ -243,13 +252,13 @@ render_nginx_conf() { # <password> [workers] [replay-shm-size]
     python3 "$SCRIPT_DIR/render_conf.py" nginx --module "$MODULE_SO" \
         --run "$RUN_DIR" --port "$PORT_MIERU" --user "$MIERU_USER" \
         --password "$1" --workers "${2:-$WORKERS}" \
-        --replay-size "${3:-$REPLAY_SHM_SIZE}" --udp > "$RUN_DIR/nginx.conf" \
+        --replay-size "${3:-$REPLAY_SHM_SIZE}" --scenario "$V2C_SCENARIO" --udp > "$RUN_DIR/nginx.conf" \
         || die "nginx configuration rendering failed"
 }
 
 render_client_conf() { # <out> <password> <server_port> [TCP|UDP]
     python3 "$SCRIPT_DIR/render_conf.py" client --port "$3" \
-        --socks "$PORT_SOCKS5" --rpc "$PORT_RPC" --user "$MIERU_USER" \
+        --socks "$PORT_SOCKS5" --rpc "$PORT_RPC" --user "${5:-$MIERU_USER}" \
         --password "$2" --workers "$WORKERS" --protocol "${4:-TCP}" > "$1" \
         || die "client configuration rendering failed"
 }
@@ -1271,6 +1280,18 @@ reload_nginx_checked() { # <name> <password> <replay-shm-size>
     return 1
 }
 
+# Validate the complete port plan before any processes are launched. Each
+# isolated run still performs the existing TCP/UDP occupancy and owner checks.
+python3 - "$V2C_SCENARIO" "$PORT_MIERU" "$PORT_HTTP" "$PORT_SOCKS5" "$PORT_RPC" "$PORT_RELAY" <<'PY'
+import sys
+ports = [int(p) for p in sys.argv[2:]]
+offsets = [0] if sys.argv[1] else [0, 100, 200, 300, 400]
+plan = [p + offset for offset in offsets for p in ports]
+if len(set(plan)) != len(plan) or any(p < 1 or p > 65535 for p in plan):
+    sys.exit('e2e baseline/V2c port plan must contain distinct ports in 1..65535')
+PY
+[ "$?" -eq 0 ] || die "invalid e2e port plan"
+
 # ---- 端口预检：不做全局清场，只报占用者并退出（Important 4） ----
 for p in "$PORT_MIERU" "$PORT_HTTP" "$PORT_SOCKS5" "$PORT_RPC" "$PORT_RELAY"; do
     if ! port_free "$p"; then
@@ -1352,6 +1373,30 @@ if [ "$WORKERS" -ge 1 ]; then
     render_nginx_conf "$PASS1"
 fi
 
+# ---------------- V2c quota configuration rejection matrix ----------------
+if [[ "$V2C_SCENARIO" = quota-* ]]; then
+    for invalid in days-zero mb-zero days-33 unpaired; do
+        invalid_dir=$RUN_DIR/quota-invalid-$invalid
+        mkdir -p "$invalid_dir/logs"
+        python3 "$SCRIPT_DIR/render_conf.py" nginx --module "$MODULE_SO" \
+            --run "$invalid_dir" --port "$PORT_MIERU" --user "$MIERU_USER" \
+            --password "$PASS1" --workers "$WORKERS" --udp \
+            --scenario "$V2C_SCENARIO" --quota-invalid "$invalid" \
+            > "$invalid_dir/nginx.conf" || die "quota negative rendering failed"
+        rc=0
+        timeout 15 "$NGINX_BIN" -p "$invalid_dir" -c "$invalid_dir/nginx.conf" -t \
+            > "$LOG_DIR/quota-invalid-$invalid.log" 2>&1 || rc=$?
+        message='invalid quota in mieru_user'
+        [ "$invalid" = unpaired ] && message='quota_days and quota_mb must be paired'
+        if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ] \
+            || ! grep -q '\[emerg\]' "$LOG_DIR/quota-invalid-$invalid.log" \
+            || ! grep -qF "$message" "$LOG_DIR/quota-invalid-$invalid.log"; then
+            die "quota invalid $invalid: rc=$rc or missing precise emerg"
+        fi
+        ok "V2c nginx -t quota $invalid rejected: $message"
+    done
+fi
+
 # ---------------- 步骤 1：nginx -t ----------------
 
 if nginx_ctl -t >> "$LOG_DIR/nginx-t.log" 2>&1; then
@@ -1403,17 +1448,23 @@ except Exception as e: print('invalid UDP replay JSON: '+str(e),file=sys.stderr)
 PY
 }
 
+# Verify UDP ownership for both the baseline and isolated V2c scenarios.
+udp_owners=$(ss -ulnpH "sport = :$PORT_MIERU" | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u)
+[ -n "$udp_owners" ] || die "UDP listener has no visible owner"
+for owner in $udp_owners; do
+    case " $NGINX_MASTER_PID $START_WORKERS " in
+        *" $owner "*) ;;
+        *) die "UDP listener owned by unexpected pid=$owner" ;;
+    esac
+done
+ok "UDP listener ownership verified after gate recovery"
+
+if [ -n "$V2C_SCENARIO" ]; then
+    source "$SCRIPT_DIR/quota_egress.sh"
+    run_v2c_scenario
+else
 # UDP interoperability/replay baseline runs in both worker configurations.
 if [ "$WORKERS" -ge 1 ]; then
-    udp_owners=$(ss -ulnpH "sport = :$PORT_MIERU" | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u)
-    [ -n "$udp_owners" ] || die "UDP listener has no visible owner"
-    for owner in $udp_owners; do
-        case " $NGINX_MASTER_PID $START_WORKERS " in
-            *" $owner "*) ;;
-            *) die "UDP listener owned by unexpected pid=$owner" ;;
-        esac
-    done
-    ok "UDP listener ownership verified after gate recovery"
     render_client_conf "$RUN_DIR/client-udp.json" "$PASS1" "$PORT_MIERU" UDP
     client_start_checked "$RUN_DIR/client-udp.json" "$LOG_DIR/client-udp.log" "UDP client"
     rc=0
@@ -1792,7 +1843,9 @@ if [ "$WORKERS" -eq 2 ]; then
     sleep 0.5
     relay_stop
 
-    REPLAY_ACCESS_LOG=$RUN_DIR/mieru-access.log
+    # TCP has its own source-port namespace; retain every TCP generation but
+    # avoid aliasing historical UDP peers that happened to use the same port.
+    REPLAY_ACCESS_LOG=$RUN_DIR/mieru-tcp-access.log
     REPLAY_PROBES=$RUN_DIR/replay-probes.tsv
     : > "$REPLAY_PROBES"
     replay_dump_size=$(stat -c %s "$REPLAY_DUMP" 2>/dev/null || echo 0)
@@ -1909,6 +1962,8 @@ if [ "$WORKERS" -eq 2 ]; then
         log "fresh-zone 穿透连接排干后 HTTP established=${replay_estab:-0}"
     fi
 fi
+
+fi # baseline / isolated V2c scenario
 
 # ---------------- 步骤 9：会话/连接无残留 ----------------
 
@@ -2059,6 +2114,28 @@ if [ "$leftover" -eq 0 ]; then
     ok "mieru 客户端无残留（本轮记录 PID 均已退出）"
 else
     bad "mieru 客户端残留 $leftover 个进程"
+fi
+
+if [ -n "$V2C_SCENARIO" ]; then
+    python3 "$SCRIPT_DIR/assert_quota_egress.py" audit --run "$RUN_DIR" \
+        --scenario "$V2C_SCENARIO" --initial-workers "$START_WORKERS" \
+        || die "V2c access/session worker audit failed"
+    ok "V2c requests correlated with nginx worker access logs"
+fi
+
+# Run each V2c scenario in a separate nginx lifetime and distinct port set.
+# Child runs execute the identical pidfd cleanup and reload/quit audit paths.
+if [ -z "$V2C_SCENARIO" ] && [ "$FAIL" -eq 0 ]; then
+    offset=100
+    for scenario in quota-TCP quota-UDP egress global; do
+        env E2E_V2C_SCENARIO="$scenario" E2E_SKIP_BIG_FILE=1 E2E_SKIP_SELFCHECK=1 \
+            PORT_MIERU=$((PORT_MIERU + offset)) PORT_HTTP=$((PORT_HTTP + offset)) \
+            PORT_SOCKS5=$((PORT_SOCKS5 + offset)) PORT_RPC=$((PORT_RPC + offset)) \
+            PORT_RELAY=$((PORT_RELAY + offset)) WORKERS="$WORKERS" \
+            bash "$SCRIPT_DIR/run_e2e.sh" || die "isolated V2c $scenario failed"
+        ok "isolated V2c $scenario completed"
+        offset=$((offset + 100))
+    done
 fi
 
 # ---------------- 汇总 ----------------
