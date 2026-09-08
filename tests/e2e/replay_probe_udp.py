@@ -47,6 +47,11 @@ def serve(args):
     by_upstream = {}
     first = None
     payload = None
+    # Bounded authenticated-wire sample; do not record entire large downloads.
+    wire = {'c2s': [], 's2c': []}
+    def record(direction, data):
+        if args.wire and len(wire[direction]) < 64:
+            wire[direction].append({'wall': int(time.time()), 'hex': data.hex()})
     try:
         front = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sockets.append(front)
@@ -115,6 +120,7 @@ def serve(args):
                         raise RuntimeError('UDP datagram exceeds max-bytes')
                     if upstream.send(data) != len(data):
                         raise RuntimeError('partial UDP forward')
+                    record('c2s', data)
                     state['c2s_bytes'] += len(data)
                     state['datagrams'] += 1
                     if first is None:
@@ -131,7 +137,9 @@ def serve(args):
                         elif sock is first:
                             pending['old_recv_bytes'] += len(data)
                     if sock in by_upstream:
-                        front.sendto(data, by_upstream[sock])
+                        if front.sendto(data, by_upstream[sock]) != len(data):
+                            raise RuntimeError('partial UDP reverse forward')
+                        record('s2c', data)
             if pending and time.monotonic() >= pending['deadline']:
                 result = {k: pending[k] for k in
                           ('recv_bytes', 'old_recv_bytes', 'source_port', 'migrated')}
@@ -150,6 +158,8 @@ def serve(args):
         for sock in sockets:
             sock.close()
         Path(args.counts).write_text(json.dumps(state) + '\n')
+        if args.wire:
+            Path(args.wire).write_text(json.dumps(wire) + '\n')
     return 0
 
 
@@ -160,6 +170,7 @@ def main():
     parser.add_argument('--listen-port', type=int)
     parser.add_argument('--target-port', type=int)
     parser.add_argument('--dump')
+    parser.add_argument('--wire', help='record at most 64 datagrams per direction')
     parser.add_argument('--counts')
     parser.add_argument('--ready')
     parser.add_argument('--max-bytes', type=int, default=1048576)

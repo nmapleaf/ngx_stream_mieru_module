@@ -45,13 +45,15 @@ def render_nginx(module, run, port, user, password, workers, replay_size, gate='
     return text.replace('mieru on;', 'mieru on; mieru_allow_loopback_destination on;')
 
 
-def render_client(port, socks, rpc, user, password, workers, protocol):
+def render_client(port, socks, rpc, user, password, workers, protocol, low_entropy=''):
     udp = ', ' + json.dumps({'port': port, 'protocol': 'UDP'}) if protocol == 'UDP' else ''
     text = substitute('client_config.json.tpl', {
         'PORT_SERVER': port, 'PORT_SOCKS5': socks, 'PORT_RPC': rpc,
         'MIERU_USER': user, 'MIERU_PASSWORD': password, 'UDP_PORT_BINDING': udp,
     })
     config = json.loads(text)
+    if low_entropy:
+        config['profiles'][0]['trafficPattern'] = {'lowEntropy': {'mode': low_entropy}}
     server = config['profiles'][0]['servers'][0]
     server['portBindings'] = [b for b in server['portBindings'] if b['protocol'] == protocol]
     return json.dumps(config, indent=4) + '\n'
@@ -75,6 +77,8 @@ def main():
     parser.add_argument('--udp', action='store_true')
     parser.add_argument('--no-udp-reuseport', action='store_true')
     parser.add_argument('--protocol', choices=['TCP', 'UDP'], default='TCP')
+    parser.add_argument('--low-entropy', choices=['', 'LOW_ENTROPY_MODE_32',
+                                                'LOW_ENTROPY_MODE_56'], default='')
     args = parser.parse_args()
     if args.kind == 'nginx':
         text = render_nginx(args.module, args.run, args.port, args.user, args.password,
@@ -91,7 +95,7 @@ def main():
         print(text, end='')
     else:
         print(render_client(args.port, args.socks, args.rpc, args.user, args.password,
-                            args.workers, args.protocol), end='')
+                            args.workers, args.protocol, args.low_entropy), end='')
 
 
 if __name__ == '__main__':

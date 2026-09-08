@@ -1009,6 +1009,15 @@ else
 fi
 
 rc=0
+transport_out=$(timeout 30 python3 "$SCRIPT_DIR/test_transport.py" 2>&1) || rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$transport_out" | grep -q '^OK$'; then
+    ok "UDP load/LE profile/wire/log contracts and deleted-assertion negative cases passed"
+else
+    bad "UDP load/LE contracts failed (rc=$rc)"
+    printf '%s\n' "$transport_out"
+fi
+
+rc=0
 v2c_out=$(python3 "$SCRIPT_DIR/test_quota_egress.py" 2>&1) || rc=$?
 if [ "$rc" -eq 0 ] && printf '%s' "$v2c_out" | grep -q '^OK$'; then
     ok "V2c 配置/官方会话证据/跨 worker 配额审计正负例通过"

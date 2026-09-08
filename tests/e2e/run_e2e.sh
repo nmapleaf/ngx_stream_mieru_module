@@ -116,6 +116,11 @@
 #   KEEP_E2E=1   测试结束后不清理（保留进程与日志供排查）
 #   默认基线通过后追加 quota-TCP/quota-UDP/egress/global 四个独立 nginx 运行，
 #   每组端口分别为基线端口 +100/+200/+300/+400；全部端口须可用。
+#   随后追加 LE UDP/TCP 独立场景（+500/+600），E2E_LE_SCENARIO=UDP|TCP 可单跑。
+#   LE 为 LOW_ENTROPY_MODE_32；当前 nginx 只启用 LE 接收，因此 wire 断言
+#   C2S DATA=10、S2C DATA=7（服务端 LE 发送配置另批实现）。录制仅用于小文件，
+#   100MB LE UDP 负载走直连；UDP/LE UDP 大文件期限分别 600/900 秒。
+#   E2E_SKIP_BIG_FILE 同时控制普通 TCP/UDP 与 LE UDP 大文件，UDP 并发始终运行。
 #   E2E_V2C_SCENARIO 可单独选择上述场景（排查用，不替代默认全量验收）。
 
 set -u
@@ -147,6 +152,10 @@ case "$V2C_SCENARIO" in
     ''|quota-TCP|quota-UDP|egress|global) ;;
     *) printf 'invalid E2E_V2C_SCENARIO\n' >&2; exit 2 ;;
 esac
+LE_SCENARIO=${E2E_LE_SCENARIO:-}
+case "$LE_SCENARIO" in ''|TCP|UDP) ;; *) printf 'invalid E2E_LE_SCENARIO\n' >&2; exit 2 ;; esac
+[ -z "$LE_SCENARIO" ] || [ -z "$V2C_SCENARIO" ] || { printf 'conflicting scenarios\n' >&2; exit 2; }
+source "$SCRIPT_DIR/low_entropy.sh"
 REPLAY_DUMP_BYTES=1400
 
 # 每轮独立运行目录：日志不跨轮追加，grep 只读本轮内容（Minor 1）。
@@ -256,10 +265,11 @@ render_nginx_conf() { # <password> [workers] [replay-shm-size]
         || die "nginx configuration rendering failed"
 }
 
-render_client_conf() { # <out> <password> <server_port> [TCP|UDP]
+render_client_conf() { # <out> <password> <server_port> [TCP|UDP] [user] [LE mode]
     python3 "$SCRIPT_DIR/render_conf.py" client --port "$3" \
         --socks "$PORT_SOCKS5" --rpc "$PORT_RPC" --user "${5:-$MIERU_USER}" \
-        --password "$2" --workers "$WORKERS" --protocol "${4:-TCP}" > "$1" \
+        --password "$2" --workers "$WORKERS" --protocol "${4:-TCP}" \
+        --low-entropy "${6:-}" > "$1" \
         || die "client configuration rendering failed"
 }
 
@@ -655,6 +665,7 @@ cleanup() {
         done
     done
     multiudp_stop
+    le_relay_stop || log "cleanup: LE relay cleanup failed"
     if [ -n "$RELAY_PID" ]; then
         kill "$RELAY_PID" 2>/dev/null
         wait "$RELAY_PID" 2>/dev/null
@@ -1282,13 +1293,13 @@ reload_nginx_checked() { # <name> <password> <replay-shm-size>
 
 # Validate the complete port plan before any processes are launched. Each
 # isolated run still performs the existing TCP/UDP occupancy and owner checks.
-python3 - "$V2C_SCENARIO" "$PORT_MIERU" "$PORT_HTTP" "$PORT_SOCKS5" "$PORT_RPC" "$PORT_RELAY" <<'PY'
+python3 - "$V2C_SCENARIO$LE_SCENARIO" "$PORT_MIERU" "$PORT_HTTP" "$PORT_SOCKS5" "$PORT_RPC" "$PORT_RELAY" <<'PY'
 import sys
 ports = [int(p) for p in sys.argv[2:]]
-offsets = [0] if sys.argv[1] else [0, 100, 200, 300, 400]
+offsets = [0] if sys.argv[1] else [0, 100, 200, 300, 400, 500, 600]
 plan = [p + offset for offset in offsets for p in ports]
 if len(set(plan)) != len(plan) or any(p < 1 or p > 65535 for p in plan):
-    sys.exit('e2e baseline/V2c port plan must contain distinct ports in 1..65535')
+    sys.exit('e2e baseline/V2c/LE port plan must contain distinct ports in 1..65535')
 PY
 [ "$?" -eq 0 ] || die "invalid e2e port plan"
 
@@ -1459,7 +1470,9 @@ for owner in $udp_owners; do
 done
 ok "UDP listener ownership verified after gate recovery"
 
-if [ -n "$V2C_SCENARIO" ]; then
+if [ -n "$LE_SCENARIO" ]; then
+    run_low_entropy
+elif [ -n "$V2C_SCENARIO" ]; then
     source "$SCRIPT_DIR/quota_egress.sh"
     run_v2c_scenario
 else
@@ -1475,6 +1488,34 @@ if [ "$WORKERS" -ge 1 ]; then
         die "UDP interoperability failed (rc=$rc); R10: stop for glue investigation"
     fi
     ok "UDP SOCKS5 known.txt byte-exact"
+    # Same UDP-only daemon and SOCKS listener; each curl opens its own session.
+    if [ "$E2E_SKIP_BIG_FILE" -eq 0 ]; then
+        curl --noproxy '' -sS --max-time 600 -x "socks5h://127.0.0.1:$PORT_SOCKS5" \
+            -o "$RUN_DIR/udp-big.dl" "http://127.0.0.1:$PORT_HTTP/big.bin" \
+            2> "$LOG_DIR/udp-big.log" || die "UDP big file download failed"
+        h1=$(sha256sum "$BIG" | cut -d' ' -f1)
+        h2=$(sha256sum "$RUN_DIR/udp-big.dl" | cut -d' ' -f1)
+        [ "$h1" = "$h2" ] || die "UDP big file sha256 mismatch"
+        ok "UDP ${BIG_FILE_MB}MB sha256 consistent ($h1)"
+    fi
+    udp_pids=""
+    for i in $(seq 1 "$CONCURRENCY"); do
+        curl --noproxy '' -sS --max-time 60 -x "socks5h://127.0.0.1:$PORT_SOCKS5" \
+            "http://127.0.0.1:$PORT_HTTP/known.txt" > "$RUN_DIR/udp-cc-$i.out" \
+            2> "$LOG_DIR/udp-cc-$i.log" &
+        udp_pids="$udp_pids $!"
+    done
+    udp_fail=0
+    for p in $udp_pids; do wait "$p" || udp_fail=$((udp_fail + 1)); done
+    for i in $(seq 1 "$CONCURRENCY"); do
+        cmp -s "$RUN_DIR/udp-cc-$i.out" "$RUN_DIR/www/known.txt" || udp_fail=$((udp_fail + 1))
+    done
+    [ "$udp_fail" -eq 0 ] || die "UDP concurrency failed ($udp_fail errors)"
+    ok "UDP $CONCURRENCY concurrent connections byte-exact"
+    cp "$LOG_DIR/client-udp.log" "$LOG_DIR/client-udp-load.log"
+    timeout 5 python3 "$SCRIPT_DIR/assert_transport.py" log "$LOG_DIR/client-udp-load.log" \
+        || die "UDP load client unexpected close"
+    ok "UDP load client log: no unexpected close"
     UDP_CTL=$RUN_DIR/udp-replay.sock
     UDP_READY=$RUN_DIR/udp-replay.ready
     UDP_COUNTS=$RUN_DIR/udp-replay.json
@@ -2125,7 +2166,7 @@ fi
 
 # Run each V2c scenario in a separate nginx lifetime and distinct port set.
 # Child runs execute the identical pidfd cleanup and reload/quit audit paths.
-if [ -z "$V2C_SCENARIO" ] && [ "$FAIL" -eq 0 ]; then
+if [ -z "$V2C_SCENARIO$LE_SCENARIO" ] && [ "$FAIL" -eq 0 ]; then
     offset=100
     for scenario in quota-TCP quota-UDP egress global; do
         env E2E_V2C_SCENARIO="$scenario" E2E_SKIP_BIG_FILE=1 E2E_SKIP_SELFCHECK=1 \
@@ -2134,6 +2175,19 @@ if [ -z "$V2C_SCENARIO" ] && [ "$FAIL" -eq 0 ]; then
             PORT_RELAY=$((PORT_RELAY + offset)) WORKERS="$WORKERS" \
             bash "$SCRIPT_DIR/run_e2e.sh" || die "isolated V2c $scenario failed"
         ok "isolated V2c $scenario completed"
+        offset=$((offset + 100))
+    done
+fi
+
+if [ -z "$V2C_SCENARIO$LE_SCENARIO" ] && [ "$FAIL" -eq 0 ]; then
+    offset=500
+    for protocol in UDP TCP; do
+        env E2E_LE_SCENARIO="$protocol" E2E_SKIP_SELFCHECK=1 \
+            PORT_MIERU=$((PORT_MIERU + offset)) PORT_HTTP=$((PORT_HTTP + offset)) \
+            PORT_SOCKS5=$((PORT_SOCKS5 + offset)) PORT_RPC=$((PORT_RPC + offset)) \
+            PORT_RELAY=$((PORT_RELAY + offset)) WORKERS="$WORKERS" \
+            bash "$SCRIPT_DIR/run_e2e.sh" || die "isolated LE $protocol failed"
+        ok "isolated LE $protocol completed"
         offset=$((offset + 100))
     done
 fi
