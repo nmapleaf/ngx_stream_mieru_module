@@ -3979,7 +3979,33 @@ static void test_egress_precheck(void) {
         check_int("precheck UDP takeover", f.content(&f.s), NGX_DONE);
         check_int("precheck UDP dial", ngx_stub_connect_count, i);
         check_int("precheck UDP upstream", dp_conn(&f)->usess_head != NULL, i);
-        if (!i) check_true("precheck UDP app closed", dp_conn(&f)->uapps == NULL);
+        if (!i) {
+            mieru_useg_node_t seg = {0};
+            check_true("precheck UDP app closed", dp_conn(&f)->uapps == NULL);
+            check_int("precheck UDP: only open response, ACK and close request",
+                      f.down->datagram_count, 3);
+            check_int("precheck UDP open response decodes", udp_decode(f.down, 0, &seg), 0);
+            check_int("precheck UDP open response protocol", seg.protocol,
+                      MIERU_PROTOCOL_OPEN_SESSION_RESPONSE);
+            check_int("precheck UDP open response session", seg.session_id, 911);
+            check_int("precheck UDP open response has no SOCKS payload", seg.payload_len, 0);
+            free(seg.payload);
+            memset(&seg, 0, sizeof(seg));
+            check_int("precheck UDP ACK decodes", udp_decode(f.down, 1, &seg), 0);
+            check_int("precheck UDP ACK protocol", seg.protocol,
+                      MIERU_PROTOCOL_ACK_SERVER_TO_CLIENT);
+            check_int("precheck UDP ACK session", seg.session_id, 911);
+            check_int("precheck UDP ACK has no SOCKS payload", seg.payload_len, 0);
+            free(seg.payload);
+            memset(&seg, 0, sizeof(seg));
+            check_int("precheck UDP close request decodes", udp_decode(f.down, 2, &seg), 0);
+            check_int("precheck UDP close request protocol", seg.protocol,
+                      MIERU_PROTOCOL_CLOSE_SESSION_REQUEST);
+            check_int("precheck UDP close request session", seg.session_id, 911);
+            check_int("precheck UDP close request status", seg.status_code, 0);
+            check_int("precheck UDP close request has no SOCKS error payload", seg.payload_len, 0);
+            free(seg.payload);
+        }
         dp_fxt_destroy(&f);
     }
 }
