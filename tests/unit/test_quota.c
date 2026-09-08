@@ -1,4 +1,8 @@
+#define _GNU_SOURCE
 #include <assert.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -239,6 +243,96 @@ static void test_clock_rollback_and_per_user_retention(void)
     mieru_quota_table_free(t);
 }
 
+static void test_shm(void)
+{
+    size_t size = 65536;
+    void *block = calloc(1, size), *copy = calloc(1, size);
+    mieru_quota_table_t *config = one_user(2, 1);
+    quota_shm_header_t *h = block;
+    assert(block && copy);
+    assert(mieru_quota_shm_format(NULL, size, 1) == -1);
+    assert(mieru_quota_shm_format(block, 8, 1) == -1);
+    assert(mieru_quota_shm_format((char *)block + 1, size - 1, 1) == -1);
+    assert(mieru_quota_shm_format(block, size, 0) == -1);
+    assert(mieru_quota_shm_format(block, size, 1) == 0);
+    assert(mieru_quota_shm_lock(block) == (char *)block + 16);
+    assert(mieru_quota_shm_sync(block, size, config, 1) == 1);
+    assert(mieru_quota_shm_add(block, size, "alice", MIB, MIB, 100 * DAY) == 0);
+    assert(mieru_quota_shm_check(block, size, "alice", 100 * DAY) == 1);
+    assert(mieru_quota_shm_check(block, size, "unknown", 100 * DAY) == -1);
+    assert(mieru_quota_shm_add(block, size, "unknown", 1, 1, 100 * DAY) == 0);
+    h->lock[0] = 123;
+    assert(mieru_quota_shm_format(block, size, 0) == 0);
+    assert(h->lock[0] == 123); /* Inheritance never resets a live worker lock. */
+    h->lock[0] = 0;
+    memcpy(copy, block, size); /* No process-private pointer is in the block. */
+    assert(mieru_quota_shm_check(copy, size, "alice", 102 * DAY) == 1);
+    assert(mieru_quota_shm_check(copy, size, "alice", 103 * DAY) == 0);
+    assert(mieru_quota_shm_sync(block, size, config, 2) == 0);
+    assert(mieru_quota_shm_check(block, size, "alice", 101 * DAY) == 1);
+    config->users[0].rules[0].megabytes = 2;
+    assert(mieru_quota_shm_sync(block, size, config, 3) == 1);
+    assert(mieru_quota_shm_check(block, size, "alice", 101 * DAY) == 0);
+    assert(mieru_quota_shm_add(block, size, "alice", 3 * MIB, 0, 101 * DAY) == 0);
+    assert(mieru_quota_shm_sync(block, size, config, 3) == 0);
+    assert(mieru_quota_shm_check(block, size, "alice", 101 * DAY) == 1);
+    config->users[0].rules[0].megabytes = 1;
+    assert(mieru_quota_shm_sync(block, size, config, 2) == 0); /* Stale worker. */
+    assert(shm_view(block).users[0].rules[0].megabytes == 2);
+    config->n_users = 0;
+    assert(mieru_quota_shm_sync(block, size, config, 4) == 1);
+    assert(mieru_quota_shm_check(block, size, "alice", 101 * DAY) == -1);
+    config->n_users = 1;
+    assert(mieru_quota_shm_sync(block, size, config, 5) == 1);
+    assert(mieru_quota_shm_check(block, size, "alice", 101 * DAY) == 0);
+    shm_view(block).users[0].n_rules = 100;
+    assert(mieru_quota_shm_check(block, size, "alice", 101 * DAY) == -1);
+    h->magic ^= 1;
+    assert(mieru_quota_shm_format(block, size, 0) == -1);
+    assert(mieru_quota_shm_add(block, size, "alice", 1, 1, 0) == -1);
+    h->magic ^= 1;
+    h->n_users = h->capacity + 1;
+    assert(mieru_quota_shm_format(block, size, 0) == -1);
+    free(copy);
+    free(block);
+    mieru_quota_table_free(config);
+}
+
+static void test_shm_workers(void)
+{
+    const size_t size = 65536;
+    void *block = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                       MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    mieru_quota_table_t *config = one_user(1, 1);
+    uint64_t *lock;
+    pid_t workers[4];
+    assert(block != MAP_FAILED);
+    assert(mieru_quota_shm_format(block, size, 1) == 0);
+    assert(mieru_quota_shm_sync(block, size, config, 1) == 1);
+    lock = mieru_quota_shm_lock(block);
+    for (int i = 0; i < 4; ++i) {
+        workers[i] = fork();
+        assert(workers[i] >= 0);
+        if (!workers[i]) {
+            for (int j = 0; j < 1000; ++j) {
+                while (__sync_lock_test_and_set(lock, 1)) {}
+                assert(mieru_quota_shm_add(block, size, "alice", 7, 11, 100 * DAY) == 0);
+                __sync_lock_release(lock);
+            }
+            _exit(0);
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        int status;
+        assert(waitpid(workers[i], &status, 0) == workers[i]);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    assert(shm_view(block).users[0].upload.buckets[100 % 33] == 28000);
+    assert(shm_view(block).users[0].download.buckets[100 % 33] == 44000);
+    assert(munmap(block, size) == 0);
+    mieru_quota_table_free(config);
+}
+
 int main(void)
 {
     test_basic();
@@ -252,6 +346,8 @@ int main(void)
     test_directions_and_overflow();
     test_oom();
     test_clock_rollback_and_per_user_retention();
-    puts("quota: 10 required cases + clock/per-user retention passed");
+    test_shm();
+    test_shm_workers();
+    puts("quota: daily buckets + shm format/reload/4-worker accounting passed");
     return 0;
 }

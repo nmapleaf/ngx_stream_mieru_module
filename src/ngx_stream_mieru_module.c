@@ -60,12 +60,15 @@ static ngx_int_t ngx_stream_mieru_replay_zone_init(ngx_shm_zone_t *zone,
 static size_t ngx_stream_mieru_replay_block_size(ngx_shm_zone_t *zone);
 static ngx_int_t ngx_stream_mieru_init_process(ngx_cycle_t *cycle);
 static void ngx_stream_mieru_exit_process(ngx_cycle_t *cycle);
-static void ngx_stream_mieru_replay_lock(void *ctx);
-static void ngx_stream_mieru_replay_unlock(void *ctx);
+
 static ngx_int_t ngx_stream_mieru_content_handler(ngx_stream_session_t *s);
 static void ngx_stream_mieru_downstream_read(ngx_event_t *rev);
 static void ngx_stream_mieru_downstream_write(ngx_event_t *wev);
 static void ngx_stream_mieru_tick_handler(ngx_event_t *ev);
+static int ngx_stream_mieru_on_admit_session(mieru_mux_t *m, uint32_t sid,
+    void *ctx);
+static void ngx_stream_mieru_on_account(void *ctx, const char *user,
+    uint64_t up, uint64_t down);
 static void ngx_stream_mieru_on_open_session(mieru_mux_t *m, uint32_t sid,
     const mieru_socks_request_t *req, void *ctx);
 static void ngx_stream_mieru_on_session_data(mieru_mux_t *m, uint32_t sid,
@@ -85,6 +88,13 @@ static ngx_command_t ngx_stream_mieru_commands[] = {
       offsetof(ngx_stream_mieru_main_conf_t, replay_shm_size),
       NULL },
 
+    { ngx_string("mieru_quota_shm_size"),
+      NGX_STREAM_MAIN_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_size_slot,
+      NGX_STREAM_MAIN_CONF_OFFSET,
+      offsetof(ngx_stream_mieru_main_conf_t, quota_shm_size),
+      NULL },
+
     { ngx_string("mieru"),
       NGX_STREAM_SRV_CONF|NGX_CONF_FLAG,
       ngx_conf_set_flag_slot,
@@ -93,7 +103,7 @@ static ngx_command_t ngx_stream_mieru_commands[] = {
       NULL },
 
     { ngx_string("mieru_user"),
-      NGX_STREAM_SRV_CONF|NGX_CONF_TAKE2,
+      NGX_STREAM_SRV_CONF|NGX_CONF_1MORE,
       ngx_stream_mieru_user,
       NGX_STREAM_SRV_CONF_OFFSET,
       0,
@@ -174,6 +184,7 @@ ngx_stream_mieru_create_main_conf(ngx_conf_t *cf)
         return NULL;
     }
     conf->replay_shm_size = NGX_CONF_UNSET_SIZE;
+    conf->quota_shm_size = NGX_CONF_UNSET_SIZE;
     return conf;
 }
 
@@ -183,6 +194,14 @@ ngx_stream_mieru_init_main_conf(ngx_conf_t *cf, void *conf)
     ngx_stream_mieru_main_conf_t *mmcf = conf;
 
     (void) cf; /* stub 日志宏不求值 cf；真实 nginx 宏会使用。 */
+    if (mmcf->quota_shm_size == NGX_CONF_UNSET_SIZE) {
+        mmcf->quota_shm_size = 16 * 1024 * 1024;
+    }
+    if (mmcf->quota_shm_size < 64 * 1024) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "mieru_quota_shm_size must be at least 64k");
+        return NGX_CONF_ERROR;
+    }
     if (mmcf->replay_shm_size == NGX_CONF_UNSET_SIZE) {
         mmcf->replay_shm_size = NGX_STREAM_MIERU_REPLAY_SHM_DEFAULT_SIZE;
     }
@@ -257,6 +276,9 @@ ngx_stream_mieru_user(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_stream_mieru_user_pair_t *pairs;
     ngx_uint_t i;
     uint8_t hashed[MIERU_SHA256_LEN];
+    mieru_quota_rule_t quotas[MIERU_QUOTA_MAX_RULES] = {{0, 0}};
+    size_t ndays = 0, nmb = 0;
+    ngx_flag_t allow_private = 0, allow_loopback = 0;
 
     (void) cmd;
 
@@ -272,6 +294,32 @@ ngx_stream_mieru_user(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         {
             password.len = value[i].len - 9;
             password.data = value[i].data + 9;
+        } else if ((value[i].len > 11 &&
+                    ngx_strncmp(value[i].data, "quota_days=", 11) == 0) ||
+                   (value[i].len > 9 &&
+                    ngx_strncmp(value[i].data, "quota_mb=", 9) == 0))
+        {
+            int days = value[i].data[6] == 'd';
+            size_t prefix = days ? 11 : 9;
+            ngx_int_t n = ngx_atoi(value[i].data + prefix, value[i].len - prefix);
+            size_t *count = days ? &ndays : &nmb;
+            if (n < 1 || n > (days ? 32 : INT32_MAX) ||
+                *count == MIERU_QUOTA_MAX_RULES)
+            {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                   "invalid quota in mieru_user");
+                goto fail;
+            }
+            if (days) quotas[(*count)++].days = (uint32_t) n;
+            else quotas[(*count)++].megabytes = (uint32_t) n;
+        } else if (value[i].len == 16 &&
+                   ngx_strncmp(value[i].data, "allow_private_ip", 16) == 0)
+        {
+            allow_private = 1;
+        } else if (value[i].len == 17 &&
+                   ngx_strncmp(value[i].data, "allow_loopback_ip", 17) == 0)
+        {
+            allow_loopback = 1;
         } else {
             ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                                "invalid parameter \"%V\" in mieru_user",
@@ -280,6 +328,11 @@ ngx_stream_mieru_user(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         }
     }
 
+    if (ndays != nmb) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "quota_days and quota_mb must be paired");
+        goto fail;
+    }
     if (name.len == 0) {
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                            "mieru_user requires non-empty name=");
@@ -329,6 +382,11 @@ ngx_stream_mieru_user(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     if (pair == NULL) {
         goto fail;
     }
+    ngx_memzero(pair, sizeof(*pair));
+    ngx_memcpy(pair->quotas, quotas, sizeof(quotas));
+    pair->n_quotas = ndays;
+    pair->allow_private_ip = allow_private;
+    pair->allow_loopback_ip = allow_loopback;
     pair->name.data = ngx_pnalloc(cf->pool, name.len + 1);
     pair->password.data = ngx_pnalloc(cf->pool, MIERU_SHA256_LEN);
     if (pair->name.data == NULL || pair->password.data == NULL) {
@@ -639,7 +697,7 @@ ngx_stream_mieru_postconfiguration(ngx_conf_t *cf)
         return NGX_ERROR;
     }
     zone->init = ngx_stream_mieru_replay_zone_init;
-    return NGX_OK;
+    return ngx_stream_mieru_quota_register(cf);
 }
 
 static size_t
@@ -733,7 +791,7 @@ ngx_stream_mieru_replay_find_zone(ngx_cycle_t *cycle)
     return NULL;
 }
 
-static void
+void
 ngx_stream_mieru_replay_lock(void *ctx)
 {
     ngx_atomic_t *lock = ctx;
@@ -751,7 +809,7 @@ ngx_stream_mieru_replay_lock(void *ctx)
     }
 }
 
-static void
+void
 ngx_stream_mieru_replay_unlock(void *ctx)
 {
     ngx_atomic_t *lock = ctx;
@@ -822,7 +880,12 @@ ngx_stream_mieru_init_process(ngx_cycle_t *cycle)
         return NGX_ERROR;
     }
     mieru_replay_shm_set_default(ngx_stream_mieru_replay);
+    if (ngx_stream_mieru_quota_attach(cycle) != NGX_OK) {
+        ngx_stream_mieru_replay_detach();
+        return NGX_ERROR;
+    }
     if (ngx_stream_mieru_udp_init(cycle) != NGX_OK) {
+        ngx_stream_mieru_quota_detach();
         ngx_stream_mieru_replay_detach();
         return NGX_ERROR;
     }
@@ -833,6 +896,7 @@ static void
 ngx_stream_mieru_exit_process(ngx_cycle_t *cycle)
 {
     ngx_stream_mieru_udp_exit(cycle);
+    ngx_stream_mieru_quota_detach();
     ngx_stream_mieru_replay_detach();
 }
 
@@ -934,6 +998,8 @@ ngx_stream_mieru_content_handler(ngx_stream_session_t *s)
     conn->conf = mscf;
 
     ngx_memzero(&handler, sizeof(handler));
+    handler.on_admit_session = ngx_stream_mieru_on_admit_session;
+    handler.on_account = ngx_stream_mieru_on_account;
     handler.on_open_session = ngx_stream_mieru_on_open_session;
     handler.on_session_data = ngx_stream_mieru_on_session_data;
     handler.on_close_session = ngx_stream_mieru_on_close_session;
@@ -998,16 +1064,30 @@ ngx_stream_mieru_content_handler(ngx_stream_session_t *s)
  * 禁止销毁 mux/会话；致命错误一律置 conn->closing，由回调返回后的
  * 事件层代码统一 teardown。 */
 
+static int
+ngx_stream_mieru_on_admit_session(mieru_mux_t *m, uint32_t sid, void *ctx)
+{
+    ngx_stream_mieru_conn_t *conn = ctx;
+    return ngx_stream_mieru_quota_check(mieru_mux_session_user(m, sid), conn->c->log);
+}
+
+static void
+ngx_stream_mieru_on_account(void *ctx, const char *user, uint64_t up, uint64_t down)
+{
+    ngx_stream_mieru_conn_t *conn = ctx;
+    ngx_stream_mieru_quota_account(conn->c->log, user, up, down);
+}
+
 static void
 ngx_stream_mieru_on_open_session(mieru_mux_t *m, uint32_t sid,
                                  const mieru_socks_request_t *req, void *ctx)
 {
     ngx_stream_mieru_conn_t *conn = ctx;
 
-    (void) m;
     if (conn->closing) {
         return;
     }
+    (void) m;
     ngx_stream_mieru_egress_open(conn, sid, req);
 }
 

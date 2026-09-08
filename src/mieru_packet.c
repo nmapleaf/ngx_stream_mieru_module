@@ -485,12 +485,18 @@ int mieru_packet_input(mieru_packet_t *pk, const uint8_t *wire, size_t len,
         e->next = pk->sessions[bucket];
         pk->sessions[bucket] = e;
         pk->count++;
+        /* Admission precedes open response construction. The ready callback
+         * may reject by closing this attached session, but never frees it. */
+        if (pk->cfg.ready) pk->cfg.ready(pk->cfg.ctx, e->id, e->session, e->block.username);
+        if (mieru_usession_state(e->session) == MIERU_USESSION_CLOSED) {
+            result = 1;
+            goto done;
+        }
         if (mieru_usession_input(e->session, &seg, now_us)) {
             pk->sessions[bucket] = e->next;
             pk->count--;
-            free_entry(e); result = -1; goto done;
+            retire_entry(e); result = -1; goto done;
         }
-        if (pk->cfg.ready) pk->cfg.ready(pk->cfg.ctx, e->id, e->session, e->block.username);
         if (auth_id) cache_record(pk, key, auth_id, (uint32_t)(now_us / 1000000));
         result = 1;
     } else if (seg.protocol == 4 || seg.protocol == 5 || data_protocol(seg.protocol)) {

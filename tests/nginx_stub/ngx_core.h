@@ -419,6 +419,18 @@ struct ngx_command_s {
 #define NGX_CONF_NOARGS 0x00000001
 #define NGX_CONF_TAKE1  0x00000002
 #define NGX_CONF_TAKE2  0x00000004
+#define NGX_CONF_1MORE  0x00000800
+
+static inline ngx_int_t ngx_atoi(u_char *line, size_t n) {
+    ngx_int_t value = 0;
+    if (!n) return NGX_ERROR;
+    while (n--) {
+        if (*line < '0' || *line > '9' ||
+            value > (INTPTR_MAX - (*line - '0')) / 10) return NGX_ERROR;
+        value = value * 10 + (*line++ - '0');
+    }
+    return value;
+}
 #define NGX_CONF_FLAG   0x00000200
 
 #define NGX_CONF_UNSET       -1

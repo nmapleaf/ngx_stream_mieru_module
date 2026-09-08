@@ -11,7 +11,7 @@ find_user(const mieru_quota_table_t *table, const char *name)
 {
     size_t i;
     for (i = 0; i < table->n_users; ++i) {
-        if (strcmp(table->users[i].name, name) == 0) {
+        if (strncmp(table->users[i].name, name, MIERU_QUOTA_MAX_USERNAME_LEN + 1) == 0) {
             return &table->users[i];
         }
     }
@@ -102,7 +102,7 @@ mieru_quota_table_add_user(mieru_quota_table_t *table, const char *name,
     }
     for (i = 0; i < n_rules; ++i) {
         if (rules[i].days == 0 || rules[i].days > MIERU_QUOTA_MAX_DAYS ||
-            rules[i].megabytes == 0) {
+            rules[i].megabytes == 0 || rules[i].megabytes > INT32_MAX) {
             return -1;
         }
         if (rules[i].days > days_max) {
@@ -164,6 +164,13 @@ mieru_quota_check(const mieru_quota_table_t *table, const char *name,
     if (user == NULL) {
         return -1;
     }
+    if (user->n_rules > MIERU_QUOTA_MAX_RULES ||
+        user->days_max > MIERU_QUOTA_MAX_DAYS) return -1;
+    for (i = 0; i < user->n_rules; ++i) {
+        if (!user->rules[i].days || user->rules[i].days > MIERU_QUOTA_MAX_DAYS ||
+            !user->rules[i].megabytes || user->rules[i].megabytes > INT32_MAX)
+            return -1;
+    }
     day = advance_day(user, now_unix_sec);
     for (i = 0; i < user->n_rules; ++i) {
         uint64_t total = 0;
@@ -183,4 +190,127 @@ mieru_quota_check(const mieru_quota_table_t *table, const char *name,
         }
     }
     return 0;
+}
+
+#define QUOTA_MAGIC UINT64_C(0x4d51554f54413031)
+typedef struct {
+    uint64_t magic;
+    uint32_t version, stride;
+    uint64_t lock[2];
+    uint64_t capacity, n_users, generation;
+} quota_shm_header_t;
+
+_Static_assert(offsetof(quota_shm_header_t, lock) == MIERU_QUOTA_SHM_LOCK_OFFSET,
+    "quota lock offset");
+
+int
+mieru_quota_shm_format(void *block, size_t size, int init)
+{
+    quota_shm_header_t *h = block;
+    size_t capacity, i, j;
+    mieru_quota_user_t *rows;
+    if (!block || (uintptr_t) block % _Alignof(quota_shm_header_t) ||
+        size < sizeof(*h) + sizeof(mieru_quota_user_t)) return -1;
+    capacity = (size - sizeof(*h)) / sizeof(mieru_quota_user_t);
+    if (init) {
+        memset(block, 0, size);
+        h->magic = QUOTA_MAGIC;
+        h->version = 1;
+        h->stride = sizeof(mieru_quota_user_t);
+        h->capacity = capacity;
+    }
+    if (h->magic != QUOTA_MAGIC || h->version != 1 ||
+        h->stride != sizeof(mieru_quota_user_t) || h->capacity != capacity ||
+        h->n_users > capacity) return -1;
+    rows = (mieru_quota_user_t *) (h + 1);
+    for (i = 0; i < h->n_users; ++i) {
+        uint32_t days_max = 0;
+        if (!rows[i].name[0] || !memchr(rows[i].name, 0, sizeof(rows[i].name)) ||
+            rows[i].n_rules > MIERU_QUOTA_MAX_RULES) return -1;
+        for (j = 0; j < rows[i].n_rules; ++j) {
+            if (!rows[i].rules[j].days || rows[i].rules[j].days > MIERU_QUOTA_MAX_DAYS ||
+                !rows[i].rules[j].megabytes || rows[i].rules[j].megabytes > INT32_MAX)
+                return -1;
+            if (rows[i].rules[j].days > days_max) days_max = rows[i].rules[j].days;
+        }
+        if (rows[i].days_max != days_max) return -1;
+    }
+    return 0;
+}
+
+void *mieru_quota_shm_lock(void *block)
+{
+    return block ? (unsigned char *) block + MIERU_QUOTA_SHM_LOCK_OFFSET : NULL;
+}
+
+/* Stack-only view lets heap and shm share ALL accounting/window algorithms. */
+static mieru_quota_table_t
+shm_view(void *block)
+{
+    quota_shm_header_t *h = block;
+    mieru_quota_table_t t = { (mieru_quota_user_t *) (h + 1),
+        (size_t) h->capacity, (size_t) h->n_users };
+    return t;
+}
+
+int
+mieru_quota_shm_sync(void *block, size_t size,
+    const mieru_quota_table_t *config, uint64_t generation)
+{
+    quota_shm_header_t *h = block;
+    mieru_quota_table_t t;
+    size_t i, j;
+    int changed = 0;
+    if (mieru_quota_shm_format(block, size, 0) || !config || !generation ||
+        config->n_users > h->capacity) return -1;
+    if (generation <= h->generation) return 0;
+    t = shm_view(block);
+    /* Remove first so additions can reuse the capacity, preserving named rows
+     * even when the order of configuration directives changes. */
+    for (i = 0; i < t.n_users;) {
+        if (!find_user(config, t.users[i].name)) {
+            t.users[i] = t.users[--t.n_users];
+            memset(&t.users[t.n_users], 0, sizeof(*t.users));
+            ++changed;
+        } else ++i;
+    }
+    for (i = 0; i < config->n_users; ++i) {
+        const mieru_quota_user_t *c = &config->users[i];
+        mieru_quota_user_t *u = find_user(&t, c->name);
+        int same = u && u->n_rules == c->n_rules;
+        if (same) for (j = 0; j < c->n_rules; ++j) {
+            if (u->rules[j].days != c->rules[j].days ||
+                u->rules[j].megabytes != c->rules[j].megabytes) same = 0;
+        }
+        if (same) continue;
+        if (!u) u = &t.users[t.n_users++];
+        memset(u, 0, sizeof(*u));
+        memcpy(u->name, c->name, sizeof(u->name));
+        memcpy(u->rules, c->rules, sizeof(u->rules));
+        u->n_rules = c->n_rules;
+        u->days_max = c->days_max;
+        ++changed;
+    }
+    h->n_users = t.n_users;
+    h->generation = generation;
+    return changed;
+}
+
+int
+mieru_quota_shm_check(void *block, size_t size, const char *user, uint64_t now)
+{
+    mieru_quota_table_t t;
+    if (mieru_quota_shm_format(block, size, 0)) return -1;
+    t = shm_view(block);
+    return mieru_quota_check(&t, user, now);
+}
+
+int
+mieru_quota_shm_add(void *block, size_t size, const char *user,
+    uint64_t up, uint64_t down, uint64_t now)
+{
+    mieru_quota_table_t t;
+    if (mieru_quota_shm_format(block, size, 0)) return -1;
+    t = shm_view(block);
+    return mieru_quota_add(&t, user, up, down, now);
 }

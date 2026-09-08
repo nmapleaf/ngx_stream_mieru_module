@@ -300,6 +300,42 @@ static char *conf_directive(conf_fxt_t *f, void *conf, const char *name,
     }
 }
 
+/* Arbitrary-arity mieru_user callback, with the real password wipe invariant. */
+static char *conf_userv(conf_fxt_t *f, const char **tokens, size_t n) {
+    ngx_command_t *cmd = ngx_stream_mieru_module.commands;
+    ngx_array_t *args = ngx_array_create(f->pool, (ngx_uint_t)n + 1, sizeof(ngx_str_t));
+    ngx_str_t *v;
+    size_t i;
+    char *rc;
+    while (strcmp((const char *) cmd->name.data, "mieru_user")) ++cmd;
+    check_true("quota config: arbitrary arity flag", (cmd->type & NGX_CONF_1MORE) != 0);
+    for (i = 0; i <= n; ++i) {
+        const char *s = i ? tokens[i - 1] : "mieru_user";
+        v = ngx_array_push(args);
+        v->len = strlen(s);
+        v->data = ngx_pnalloc(f->pool, v->len + 1);
+        memcpy(v->data, s, v->len + 1);
+    }
+    f->cf.args = args;
+    rc = cmd->set(&f->cf, cmd, f->conf);
+    v = args->elts;
+    for (i = 1; i <= n; ++i) {
+        if (v[i].len > 9 && !memcmp(v[i].data, "password=", 9)) {
+            size_t j;
+            int wiped = 1;
+            for (j = 9; j < v[i].len; ++j) wiped &= v[i].data[j] == 0;
+            check_true("quota config: password wiped", wiped);
+        }
+    }
+    return rc;
+}
+
+static void conf_fixture_user(conf_fxt_t *f, const char *user, const char *pass,
+                              int quota) {
+    const char *tokens[] = {user, pass, "quota_days=1", "quota_mb=1"};
+    check_true("quota fixture: parse user", conf_userv(f, tokens, quota ? 4 : 2) == NGX_CONF_OK);
+}
+
 static char *conf_merge(conf_fxt_t *f) {
     return module_ctx()->merge_srv_conf(&f->cf, f->prev, f->conf);
 }
@@ -1134,7 +1170,7 @@ static ngx_stream_mieru_conn_t *dp_conn(dp_fxt_t *f) {
 }
 
 /* 建立夹具并完成接管。with_resolver != 0 时配置 resolver。 */
-static void dp_fxt_init(dp_fxt_t *f, int with_resolver) {
+static void dp_fxt_init_quota(dp_fxt_t *f, int with_resolver, int quota) {
     ngx_stream_handler_pt *handlers;
     char user_arg[128];
     char pass_arg[160];
@@ -1150,7 +1186,7 @@ static void dp_fxt_init(dp_fxt_t *f, int with_resolver) {
     conf_directive(&f->cf, f->cf.main_conf, "mieru_replay_shm_size",
                    "1m", NULL);
     conf_directive(&f->cf, f->cf.conf, "mieru", "on", NULL);
-    conf_directive(&f->cf, f->cf.conf, "mieru_user", user_arg, pass_arg);
+    conf_fixture_user(&f->cf, user_arg, pass_arg, quota);
     if (conf_merge(&f->cf) != NGX_CONF_OK) {
         fprintf(stderr, "dp_fxt_init: merge failed: %s\n",
                 ngx_stub_last_log);
@@ -1183,6 +1219,10 @@ static void dp_fxt_init(dp_fxt_t *f, int with_resolver) {
     ngx_stub_connect_reset();
 
     f->takeover_rc = f->content(&f->s);
+}
+
+static void dp_fxt_init(dp_fxt_t *f, int with_resolver) {
+    dp_fxt_init_quota(f, with_resolver, 0);
 }
 
 static void dp_fxt_destroy(dp_fxt_t *f) {
@@ -3136,7 +3176,7 @@ static size_t udp_wire(dp_fxt_t *f, uint32_t sid, uint8_t protocol,
     return n > 0 ? (size_t) n : 0;
 }
 
-static void udp_fxt_init(dp_fxt_t *f, const char *peer)
+static void udp_fxt_init_quota(dp_fxt_t *f, const char *peer, int quota)
 {
     ngx_stream_handler_pt *handlers;
     memset(f, 0, sizeof(*f));
@@ -3149,7 +3189,7 @@ static void udp_fxt_init(dp_fxt_t *f, const char *peer)
         f->cf.conf->users = NULL;
         snprintf(user, sizeof(user), "name=%s", goldvec_stream_vector.username);
         snprintf(pass, sizeof(pass), "password=%s", goldvec_stream_vector.password);
-        conf_directive(&f->cf, f->cf.conf, "mieru_user", user, pass);
+        conf_fixture_user(&f->cf, user, pass, quota);
     }
     conf_directive(&f->cf, f->cf.main_conf, "mieru_replay_shm_size", "1m", NULL);
     check_true("udp setup: merge", conf_merge(&f->cf) == NGX_CONF_OK);
@@ -3170,6 +3210,10 @@ static void udp_fxt_init(dp_fxt_t *f, const char *peer)
     ngx_stub_connect_reset();
     ngx_stub_finalize_reset();
     udp_input_calls = 0;
+}
+
+static void udp_fxt_init(dp_fxt_t *f, const char *peer) {
+    udp_fxt_init_quota(f, peer, 0);
 }
 
 static int udp_decode(ngx_stub_conn_t *down, size_t index, mieru_useg_node_t *seg)
@@ -3505,7 +3549,251 @@ static void test_udp_worker_ownership(void)
     conf_fxt_destroy(&f);
 }
 
+static ngx_shm_zone_t *quota_zone(conf_fxt_t *f) {
+    ngx_list_part_t *part;
+    ngx_uint_t i;
+    for (part = &f->cycle.shared_memory.part; part; part = part->next) {
+        ngx_shm_zone_t *z = part->elts;
+        for (i = 0; i < part->nelts; ++i)
+            if (!strcmp((const char *)z[i].shm.name.data, "mieru_quota")) return &z[i];
+    }
+    return NULL;
+}
+
+static void test_quota_config(void) {
+    conf_fxt_t f;
+    const char *valid[] = {"quota_mb=7", "allow_private_ip", "quota_days=2",
+        "name=a", "quota_days=32", "password=b", "allow_loopback_ip", "quota_mb=2147483647"};
+    const char *bad[][5] = {
+        {"name=a", "password=b", "quota_days=0", "quota_mb=1", NULL},
+        {"name=a", "password=b", "quota_days=1", "quota_mb=0", NULL},
+        {"name=a", "password=b", "quota_days=33", "quota_mb=1", NULL},
+        {"name=a", "password=b", "quota_days=1", NULL, NULL},
+        {"quota_mb=2147483648", "password=b", "name=a", "quota_days=1", NULL},
+        {"unknown=yes", "password=b", "name=a", NULL, NULL},
+        {"quota_days=-1", "password=b", "name=a", "quota_mb=1", NULL},
+        {"quota_days=", "password=b", "name=a", NULL, NULL},
+        {"quota_mb=9999999999999999999999999", "password=b", "name=a", NULL, NULL},
+        {"quota_days=1x", "password=b", "name=a", NULL, NULL},
+        {"name=a", "password=b", "quota_mb=1", NULL, NULL}
+    };
+    size_t i, n;
+    conf_fxt_init(&f);
+    check_true("quota config: multiple out-of-order pairs", conf_userv(&f, valid, 8) == NGX_CONF_OK);
+    {
+        ngx_stream_mieru_user_pair_t *p = f.conf->users->elts;
+        check_int("quota config: two rules", p->n_quotas, 2);
+        check_int("quota config: first days", p->quotas[0].days, 2);
+        check_int("quota config: first mb", p->quotas[0].megabytes, 7);
+        check_int("quota config: second mb", p->quotas[1].megabytes, INT32_MAX);
+        check_true("quota config: permissions parsed", p->allow_private_ip && p->allow_loopback_ip);
+    }
+    check_true("quota config: disabled merge", conf_merge(&f) == NGX_CONF_OK);
+    check_int("quota config: disabled post", conf_postconfiguration(&f, NULL), NGX_OK);
+    check_true("quota zone: disabled server has no zone", quota_zone(&f) == NULL);
+    conf_fxt_destroy(&f);
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        conf_fxt_init(&f);
+        for (n = 0; n < 5 && bad[i][n]; ++n) {}
+        check_true("quota config: invalid rejected", conf_userv(&f, bad[i], n) == NGX_CONF_ERROR);
+        conf_fxt_destroy(&f);
+    }
+    {
+        const char *tokens[20] = {"name=a", "password=b"};
+        for (i = 2; i < 20; i += 2) {
+            tokens[i] = "quota_days=1"; tokens[i + 1] = "quota_mb=1";
+        }
+        conf_fxt_init(&f);
+        check_true("quota config: eight accepted", conf_userv(&f, tokens, 18) == NGX_CONF_OK);
+        conf_fxt_destroy(&f);
+        conf_fxt_init(&f);
+        check_true("quota config: nine rejected", conf_userv(&f, tokens, 20) == NGX_CONF_ERROR);
+        conf_fxt_destroy(&f);
+    }
+    conf_fxt_init(&f);
+    conf_directive(&f, f.main_conf, "mieru_quota_shm_size", "63k", NULL);
+    check_true("quota zone: minimum enforced", conf_init_main(&f) == NGX_CONF_ERROR);
+    conf_fxt_destroy(&f);
+    conf_fxt_init(&f);
+    conf_directive(&f, f.main_conf, "mieru_quota_shm_size", "64k", NULL);
+    check_true("quota zone: minimum accepted", conf_init_main(&f) == NGX_CONF_OK);
+    conf_fxt_destroy(&f);
+    conf_fxt_init(&f);
+    conf_directive(&f, f.conf, "mieru", "on", NULL);
+    conf_directive(&f, f.conf, "mieru_user", "name=a", "password=b");
+    conf_directive(&f, f.main_conf, "mieru_replay_shm_size", "1m", NULL);
+    check_true("quota zone: unlimited merge", conf_merge(&f) == NGX_CONF_OK);
+    check_int("quota zone: unlimited post", conf_postconfiguration(&f, NULL), NGX_OK);
+    check_true("quota zone: unlimited has no quota zone", quota_zone(&f) == NULL);
+    check_int("quota zone: default 16m", ((ngx_stream_mieru_main_conf_t *)f.main_conf)->quota_shm_size,
+              16 * 1024 * 1024);
+    conf_fxt_destroy(&f);
+}
+
+static void quota_conf(conf_fxt_t *f, const char *mb) {
+    const char *tokens[] = {"name=a", "password=b", "quota_days=1", mb};
+    conf_fxt_init(f);
+    conf_directive(f, f->main_conf, "mieru_replay_shm_size", "1m", NULL);
+    conf_directive(f, f->main_conf, "mieru_quota_shm_size", "64k", NULL);
+    conf_directive(f, f->conf, "mieru", "on", NULL);
+    check_true("quota reload: user", conf_userv(f, tokens, 4) == NGX_CONF_OK);
+    check_true("quota reload: merge", conf_merge(f) == NGX_CONF_OK);
+}
+
+static void test_quota_lifecycle(void) {
+    conf_fxt_t oldf, same, changed, absent;
+    void *block;
+    quota_conf(&oldf, "quota_mb=1");
+    check_int("quota lifecycle: old zone", conf_postconfiguration(&oldf, NULL), NGX_OK);
+    check_int("quota lifecycle: old worker", ngx_stream_mieru_module.init_process(&oldf.cycle), NGX_OK);
+    block = quota_zone(&oldf)->data;
+    ngx_stream_mieru_quota_account(&oldf.log, "a", 2097152, 0);
+    check_int("quota lifecycle: used", ngx_stream_mieru_quota_check("a", &oldf.log), 1);
+    ngx_stream_mieru_module.exit_process(&oldf.cycle);
+    quota_conf(&same, "quota_mb=1");
+    check_int("quota lifecycle: inherited zone", conf_postconfiguration(&same, &oldf.cycle), NGX_OK);
+    check_true("quota lifecycle: same block", quota_zone(&same)->data == block);
+    check_int("quota lifecycle: unnamed skips", ngx_stream_mieru_quota_check("", &same.log), 0);
+    check_log_contains("quota lifecycle: notice", "quota zone inherited");
+    check_int("quota lifecycle: new worker", ngx_stream_mieru_module.init_process(&same.cycle), NGX_OK);
+    check_int("quota lifecycle: counters preserved", ngx_stream_mieru_quota_check("a", &same.log), 1);
+    check_int("quota lifecycle: unknown fail-open", ngx_stream_mieru_quota_check("missing", &same.log), -1);
+    check_log_contains("quota lifecycle: error logged", "allowing session");
+    ngx_stream_mieru_module.exit_process(&same.cycle);
+    quota_conf(&changed, "quota_mb=2");
+    check_int("quota lifecycle: changed inherit", conf_postconfiguration(&changed, &same.cycle), NGX_OK);
+    check_int("quota lifecycle: changed attach", ngx_stream_mieru_module.init_process(&changed.cycle), NGX_OK);
+    check_log_contains("quota lifecycle: reset notice", "rebuilt");
+    check_int("quota lifecycle: changed row cleared", ngx_stream_mieru_quota_check("a", &changed.log), 0);
+    ngx_stream_mieru_quota_account(&changed.log, "a", 3145728, 0);
+    check_int("quota lifecycle: respawn attach", ngx_stream_mieru_module.init_process(&changed.cycle), NGX_OK);
+    check_int("quota lifecycle: respawn retains", ngx_stream_mieru_quota_check("a", &changed.log), 1);
+    ngx_stream_mieru_module.exit_process(&changed.cycle);
+    ((uint8_t *)block)[0] ^= 1;
+    check_int("quota lifecycle: corrupt attach fails", ngx_stream_mieru_module.init_process(&changed.cycle), NGX_ERROR);
+    check_int("quota lifecycle: attach emerg", ngx_stub_last_log_level, NGX_LOG_EMERG);
+    ngx_stream_mieru_module.exit_process(&changed.cycle);
+    conf_fxt_init(&absent);
+    check_true("quota lifecycle: absent merge", conf_merge(&absent) == NGX_CONF_OK);
+    check_int("quota lifecycle: absent init", conf_postconfiguration(&absent, NULL), NGX_OK);
+    check_int("quota lifecycle: absent cycle skipped", ngx_stream_mieru_module.init_process(&absent.cycle), NGX_OK);
+    check_int("quota lifecycle: detached fail-open", ngx_stream_mieru_quota_check("a", &absent.log), 0);
+    conf_fxt_destroy(&absent);
+    conf_fxt_destroy(&changed);
+    conf_fxt_destroy(&same);
+    conf_fxt_destroy(&oldf);
+}
+
+static void test_quota_tcp(void) {
+    int mode;
+    const uint8_t socks[] = {5,1,0,1,127,0,0,1,0,80};
+    for (mode = 0; mode < 4; ++mode) {
+        dp_fxt_t f;
+        mieru_cipher_t cipher;
+        uint8_t wire[512], plain[MIERU_METADATA_LEN];
+        size_t len = 0, got = 0;
+        mieru_session_meta_t meta;
+        dp_fxt_init_quota(&f, 0, 1);
+        check_true("quota TCP: zone registered", quota_zone(&f.cf) != NULL);
+        ngx_stream_mieru_quota_account(&f.cf.log, goldvec_stream_vector.username, 2097152, 0);
+        check_int("quota TCP: exhausted", ngx_stream_mieru_quota_check(goldvec_stream_vector.username, &f.cf.log), 1);
+        if (mode == 1) ngx_stream_mieru_quota_detach();
+        if (mode == 2) ((uint8_t *)quota_zone(&f.cf)->data)[0] ^= 1;
+        glue_init_client_cipher((uint64_t)fake_wall_sec, &cipher);
+        check_int("quota TCP: encode", glue_append_session_segment(&cipher, fake_wall_sec,
+            2, 901, 0, 0, mode == 3 ? NULL : socks, mode == 3 ? 0 : sizeof(socks),
+            wire, sizeof(wire), &len), 0);
+        dp_feed(&f, wire, len);
+        check_int("quota TCP: dial policy", ngx_stub_connect_count, mode == 1 || mode == 2 ? 1 : 0);
+        glue_init_client_cipher((uint64_t)fake_wall_sec, &cipher);
+        check_true("quota TCP: output exists", f.down->send_len >= MIERU_MUX_FIRST_METADATA_WIRE_LEN);
+        if (f.down->send_len >= MIERU_MUX_FIRST_METADATA_WIRE_LEN) {
+            check_int("quota TCP: decrypt", mieru_cipher_decrypt(&cipher, f.down->send_q,
+                MIERU_MUX_FIRST_METADATA_WIRE_LEN, plain, &got), 0);
+            check_int("quota TCP: decode", mieru_session_meta_unmarshal(plain, (uint32_t)(fake_wall_sec / 60), &meta), 0);
+            check_int("quota TCP: first protocol", meta.protocol, mode == 1 || mode == 2 ? 3 : 4);
+            check_int("quota TCP: status", meta.status_code, mode == 1 || mode == 2 ? 0 : 1);
+            check_int("quota TCP: no extra response", f.down->send_len,
+                MIERU_MUX_FIRST_METADATA_WIRE_LEN + meta.suffix_len);
+        }
+        if (mode == 2) check_log_contains("quota TCP: failure logged", "quota");
+        dp_fxt_destroy(&f);
+    }
+    /* Both directions must participate, SOCKS included, once per accepted byte. */
+    {
+        dp_fxt_t f;
+        mieru_cipher_t cipher;
+        uint8_t wire[512];
+        size_t len = 0;
+        dp_fxt_init_quota(&f, 0, 1);
+        ngx_stream_mieru_quota_account(&f.cf.log, goldvec_stream_vector.username, 2097152 - 21, 0);
+        glue_init_client_cipher((uint64_t)fake_wall_sec, &cipher);
+        glue_append_session_segment(&cipher, fake_wall_sec, 2, 902, 0, 0,
+                                     socks, sizeof(socks), wire, sizeof(wire), &len);
+        dp_feed(&f, wire, len);
+        dp_complete_connect(&f);
+        check_int("quota TCP meter: not double counted", ngx_stream_mieru_quota_check(goldvec_stream_vector.username, &f.cf.log), 0);
+        {
+            ngx_stub_conn_t *up = ngx_stub_last_upstream();
+            check_true("quota TCP meter: connected", up != NULL);
+            if (up) {
+                ngx_stub_conn_feed(up, (const uint8_t *)"x", 1);
+                up->c.read->handler(up->c.read);
+            }
+        }
+        check_int("quota TCP meter: both directions counted", ngx_stream_mieru_quota_check(goldvec_stream_vector.username, &f.cf.log), 1);
+        dp_fxt_destroy(&f);
+    }
+}
+
+static void test_quota_udp(void) {
+    int mode;
+    const uint8_t socks[] = {5,1,0,1,127,0,0,1,0,80};
+    for (mode = 0; mode < 3; ++mode) {
+        dp_fxt_t f;
+        uint8_t wire[1400];
+        size_t len;
+        mieru_useg_node_t seg = {0};
+        udp_fxt_init_quota(&f, "127.0.0.9", 1);
+        ngx_stream_mieru_quota_account(&f.cf.log, goldvec_stream_vector.username, 0, 2097152);
+        if (mode == 1) ngx_stream_mieru_quota_detach();
+        if (mode == 2) ((uint8_t *)quota_zone(&f.cf)->data)[0] ^= 1;
+        len = udp_wire(&f, 903, 2, 0, 0, 16, socks, sizeof(socks), wire);
+        ngx_stub_udp_first(f.down, wire, len);
+        check_int("quota UDP: takeover", f.content(&f.s), NGX_DONE);
+        check_int("quota UDP: dial policy", ngx_stub_connect_count, mode ? 1 : 0);
+        check_int("quota UDP: decode", udp_decode(f.down, 0, &seg), 0);
+        check_int("quota UDP: first protocol", seg.protocol, mode ? 3 : 4);
+        check_int("quota UDP: status", seg.status_code, mode ? 0 : 1);
+        free(seg.payload);
+        if (!mode) {
+            check_int("quota UDP: only close, no open response", f.down->datagram_count, 1);
+            check_true("quota UDP: no app", dp_conn(&f) == NULL || dp_conn(&f)->uapps == NULL);
+        }
+        dp_fxt_destroy(&f);
+    }
+    {
+        dp_fxt_t f;
+        uint8_t wire[1400];
+        size_t len;
+        udp_fxt_init_quota(&f, "127.0.0.9", 1);
+        ngx_stream_mieru_quota_account(&f.cf.log, goldvec_stream_vector.username, 2097152 - 21, 0);
+        len = udp_wire(&f, 904, 2, 0, 0, 16, socks, sizeof(socks), wire);
+        ngx_stub_udp_first(f.down, wire, len);
+        f.content(&f.s);
+        dp_complete_connect(&f);
+        check_int("quota UDP meter: not double counted", ngx_stream_mieru_quota_check(goldvec_stream_vector.username, &f.cf.log), 0);
+        check_int("quota UDP meter: final byte", ngx_stream_mieru_udp_write(dp_conn(&f), 904, (const uint8_t *)"x", 1), MIERU_MUX_OK);
+        check_int("quota UDP meter: both directions counted", ngx_stream_mieru_quota_check(goldvec_stream_vector.username, &f.cf.log), 1);
+        dp_fxt_destroy(&f);
+    }
+}
+
 int main(void) {
+    test_quota_config();
+    test_quota_lifecycle();
+    test_quota_tcp();
+    test_quota_udp();
     test_udp_worker_ownership();
     test_udp_gate_order();
     test_udp_gate();

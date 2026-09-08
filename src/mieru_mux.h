@@ -49,6 +49,12 @@ typedef struct {
                              uint8_t status, void *ctx);
     void (*on_protocol_error)(mieru_mux_t *m, void *ctx);
     void *ctx;
+    /* Authenticated open admission, before any open response or SOCKS read.
+     * Exactly 1 rejects with quota status; all other results allow (fail-open).
+     * Rejection is a normal protocol close, not an input error. */
+    int (*on_admit_session)(mieru_mux_t *m, uint32_t session_id, void *ctx);
+    /* Accepted plaintext only, including SOCKS, excluding wire framing. */
+    void (*on_account)(void *ctx, const char *user, uint64_t up, uint64_t down);
 } mieru_mux_handler_t;
 
 /* users is borrowed and must outlive the mux. Replay checks use the worker
@@ -94,7 +100,7 @@ size_t mieru_mux_pending_output_size(const mieru_mux_t *m);
 int mieru_mux_drain_output(mieru_mux_t *m, uint8_t *out,
                            size_t *outlen);
 
-/* The open response is queued immediately when the request is accepted, before
+/* The open response is queued after successful admission, before
  * on_open_session/dial. This compatibility helper drains connection output;
  * status_code != 0 instead performs a silent upstream failure and adds no new
  * wire. Already serialized response bytes remain queued because dropping them
@@ -119,6 +125,10 @@ int mieru_mux_session_write(mieru_mux_t *m, uint32_t session_id,
 /* Start graceful close. Wire output is serialized immediately and retrieved
  * with drain_output or a zero-length session_write. */
 int mieru_mux_close_session(mieru_mux_t *m, uint32_t session_id);
+int mieru_mux_close_session_with_status(mieru_mux_t *m, uint32_t session_id,
+                                       uint8_t status);
+/* Borrowed authenticated connection owner, NULL for unknown session. */
+const char *mieru_mux_session_user(mieru_mux_t *m, uint32_t session_id);
 
 /* Drive the session SOCKS and one-second graceful-close deadlines. now_ms is
  * in the same monotonic millisecond domain described above. */

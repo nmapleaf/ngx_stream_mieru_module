@@ -16,12 +16,16 @@
 #include "mieru_egress.h"
 #include "mieru_mux.h"
 #include "mieru_packet.h"
+#include "mieru_quota.h"
 
 typedef struct ngx_stream_mieru_udp_s ngx_stream_mieru_udp_t;
 typedef struct ngx_stream_mieru_uapp_s ngx_stream_mieru_uapp_t;
 
 typedef struct {
     size_t replay_shm_size;
+    size_t quota_shm_size;
+    mieru_quota_table_t *quota_config;
+    uint64_t quota_generation;
     void *udp_worker;
     ngx_uint_t udp_no_reuseport;
     unsigned udp_enabled : 1;
@@ -70,6 +74,10 @@ typedef struct {
 typedef struct {
     ngx_str_t name;
     ngx_str_t password;
+    mieru_quota_rule_t quotas[MIERU_QUOTA_MAX_RULES];
+    size_t n_quotas;
+    ngx_flag_t allow_private_ip;
+    ngx_flag_t allow_loopback_ip;
 } ngx_stream_mieru_user_pair_t;
 
 typedef struct {
@@ -182,5 +190,15 @@ void ngx_stream_mieru_udp_close(ngx_stream_mieru_conn_t *conn, uint32_t sid,
     int reason);
 int ngx_stream_mieru_udp_blocked(ngx_stream_mieru_conn_t *conn, uint32_t sid);
 void ngx_stream_mieru_udp_resume(ngx_stream_mieru_conn_t *conn);
+
+/* Quota glue: absent zones skip; internal errors log and fail open. */
+ngx_int_t ngx_stream_mieru_quota_register(ngx_conf_t *cf);
+ngx_int_t ngx_stream_mieru_quota_attach(ngx_cycle_t *cycle);
+void ngx_stream_mieru_quota_detach(void);
+int ngx_stream_mieru_quota_check(const char *user, ngx_log_t *log);
+void ngx_stream_mieru_quota_account(void *ctx, const char *user,
+    uint64_t up, uint64_t down);
+void ngx_stream_mieru_replay_lock(void *ctx);
+void ngx_stream_mieru_replay_unlock(void *ctx);
 
 #endif /* NGX_STREAM_MIERU_MODULE_H */

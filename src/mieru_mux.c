@@ -646,9 +646,18 @@ static int dispatch_session_segment(mieru_mux_t *m,
                        ? MIERU_MUX_ERR_LIMIT
                        : MIERU_MUX_ERR_NOMEM;
         }
-        (void)mieru_session_handle_open(&entry->session, meta,
-                                        payload, payload_len,
-                                        m->operation_now_ms);
+        if (m->handler.on_admit_session &&
+            m->handler.on_admit_session(m, meta->session_id, m->handler.ctx) == 1) {
+            (void)mieru_session_close(&entry->session,
+                MIERU_SESSION_STATUS_QUOTA_EXHAUSTED, m->operation_now_ms);
+            return notify_session(m, entry);
+        }
+        rc = mieru_session_handle_open(&entry->session, meta,
+                                       payload, payload_len,
+                                       m->operation_now_ms);
+        if (rc == MIERU_SESSION_OK && payload_len && m->handler.on_account)
+            m->handler.on_account(m->handler.ctx, m->authenticated_user->name,
+                                   payload_len, 0);
         return notify_session(m, entry);
 
     case MIERU_PROTOCOL_OPEN_SESSION_RESPONSE:
@@ -690,6 +699,9 @@ static int dispatch_data_segment(mieru_mux_t *m,
         rc = mieru_session_handle_data(&entry->session, meta,
                                        payload, payload_len,
                                        m->operation_now_ms);
+        if (rc == MIERU_SESSION_OK && payload_len && m->handler.on_account)
+            m->handler.on_account(m->handler.ctx, m->authenticated_user->name,
+                                   payload_len, 0);
         break;
     case MIERU_PROTOCOL_ACK_CLIENT_TO_SERVER:
     case MIERU_PROTOCOL_ACK_SERVER_TO_CLIENT:
@@ -1272,6 +1284,9 @@ int mieru_mux_session_write(mieru_mux_t *m, uint32_t session_id,
                 m->operation_now_ms);
         }
         if (session_rc == MIERU_SESSION_OK) {
+            if (len && m->handler.on_account)
+                m->handler.on_account(m->handler.ctx, m->authenticated_user->name,
+                                       0, len);
             rc = fail_on_output_error(m, notify_session(m, entry));
             if (rc == MIERU_MUX_OK) {
                 rc = mieru_mux_drain_output(m, out, outlen);
@@ -1299,7 +1314,18 @@ int mieru_mux_session_write(mieru_mux_t *m, uint32_t session_id,
     return rc;
 }
 
+const char *mieru_mux_session_user(mieru_mux_t *m, uint32_t session_id) {
+    return m && m->authenticated_user && find_session_entry(m, session_id)
+           ? m->authenticated_user->name : NULL;
+}
+
 int mieru_mux_close_session(mieru_mux_t *m, uint32_t session_id) {
+    return mieru_mux_close_session_with_status(m, session_id,
+                                               MIERU_SESSION_STATUS_OK);
+}
+
+int mieru_mux_close_session_with_status(mieru_mux_t *m, uint32_t session_id,
+                                       uint8_t status) {
     mieru_mux_session_entry_t *entry;
     int session_rc;
     int rc;
@@ -1317,7 +1343,7 @@ int mieru_mux_close_session(mieru_mux_t *m, uint32_t session_id) {
         rc = MIERU_MUX_ERR_NOT_FOUND;
     } else {
         session_rc = mieru_session_close(&entry->session,
-                                         MIERU_SESSION_STATUS_OK,
+                                         status,
                                          m->operation_now_ms);
         rc = fail_on_output_error(m, notify_session(m, entry));
         if (rc == MIERU_MUX_OK) {

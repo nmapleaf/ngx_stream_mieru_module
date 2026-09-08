@@ -32,8 +32,10 @@ typedef struct {
      * idle/free teardown (the session may still be live then), never after free. */
     mieru_usession_config_t session;
     /* send returns 0 on success, -1 on failure; datagram/address borrowed.
-     * ready is notification only. No callbacks may reenter/destroy packet.
-     * Session ownership remains with packet until sweep/free. */
+     * ready runs after attach, before open input/response. It may reject via
+     * usession_close_with_status; it must not otherwise drive/free the session.
+     * No callback may reenter/destroy packet. Session ownership remains with
+     * packet until sweep/free. user is borrowed for the callback only. */
     int (*send)(void *ctx, const mieru_packet_addr_t *,
                 const uint8_t *, size_t);
     void (*ready)(void *ctx, uint32_t id, mieru_usession_t *, const char *user);

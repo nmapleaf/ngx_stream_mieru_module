@@ -141,12 +141,19 @@ int mieru_usession_idle(const mieru_usession_t *s, int64_t now_us)
 
 void mieru_usession_close(mieru_usession_t *s, int reason, int64_t now_us)
 {
+    mieru_usession_close_with_status(s, reason, 0, now_us);
+}
+
+void mieru_usession_close_with_status(mieru_usession_t *s, int reason,
+    uint8_t status, int64_t now_us)
+{
     if (!s || s->state == MIERU_USESSION_CLOSED || (s->closing && !reason))
         return;
     if (s->state == MIERU_USESSION_INIT) { finish(s, reason); return; }
     if (s->closing) { finish(s, reason); return; }
     s->closing = 1;
     mieru_useg_node_t n = control(s, MIERU_PROTOCOL_CLOSE_SESSION_REQUEST);
+    n.status_code = status;
     if (!reason) {
         mieru_useg_node_t *owned = copy_node(&n);
         if (owned && mieru_useg_insert(s->send_queue, owned, NULL)) {

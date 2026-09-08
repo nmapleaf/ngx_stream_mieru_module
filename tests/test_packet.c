@@ -79,7 +79,7 @@ static void capture_ready(void *ctx, uint32_t id, mieru_usession_t *session,
                           const char *user)
 {
     capture_t *cap = ctx;
-    assert(session && mieru_usession_state(session) == MIERU_USESSION_ESTABLISHED);
+    assert(session && mieru_usession_state(session) == MIERU_USESSION_ATTACHED);
     cap->ready_count++;
     cap->ready_id = id;
     strcpy(cap->ready_user, user);

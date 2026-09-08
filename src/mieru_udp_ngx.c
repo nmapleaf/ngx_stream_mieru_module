@@ -22,6 +22,7 @@ struct ngx_stream_mieru_uapp_s {
     ngx_stream_mieru_uapp_t *next;
     mieru_usession_t *session;
     uint32_t sid;
+    char user[MIERU_QUOTA_MAX_USERNAME_LEN + 1];
     int64_t socks_deadline;
     uint8_t socks[263];
     size_t socks_len;
@@ -210,8 +211,12 @@ ngx_stream_mieru_udp_ready(void *ctx, uint32_t sid, mieru_usession_t *session,
     ngx_stream_mieru_udp_t *rt = ctx;
     ngx_stream_mieru_conn_t *conn = rt->input_conn;
     ngx_stream_mieru_uapp_t *app;
-    (void) user;
     if (conn == NULL) {
+        return;
+    }
+    if (ngx_stream_mieru_quota_check(user, conn->c->log) == 1) {
+        mieru_usession_close_with_status(session, 1,
+            MIERU_SESSION_STATUS_QUOTA_EXHAUSTED, rt->worker->now_us);
         return;
     }
     app = calloc(1, sizeof(*app));
@@ -222,6 +227,7 @@ ngx_stream_mieru_udp_ready(void *ctx, uint32_t sid, mieru_usession_t *session,
     }
     app->session = session;
     app->sid = sid;
+    memcpy(app->user, user, strlen(user) + 1);
     app->socks_deadline = rt->worker->now_us + 10000000;
     app->next = conn->uapps;
     conn->uapps = app;
@@ -297,6 +303,7 @@ ngx_stream_mieru_udp_pending(ngx_stream_mieru_conn_t *conn,
         if (n <= 0) {
             return -1;
         }
+        ngx_stream_mieru_quota_account(conn->c->log, app->user, 0, (uint64_t) n);
         app->pending_sent += (size_t) n;
     }
     if (app->closed) {
@@ -386,6 +393,7 @@ ngx_stream_mieru_udp_application(ngx_stream_mieru_conn_t *conn)
                 ngx_stream_mieru_udp_close(conn, app->sid, n < 0);
                 break;
             }
+            ngx_stream_mieru_quota_account(conn->c->log, app->user, (uint64_t) n, 0);
             if (!app->opened) {
                 mieru_socks_request_t req;
                 int rc;

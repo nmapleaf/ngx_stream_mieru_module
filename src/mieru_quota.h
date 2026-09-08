@@ -51,4 +51,19 @@ int mieru_quota_add(mieru_quota_table_t *table, const char *user,
 int mieru_quota_check(const mieru_quota_table_t *table, const char *user,
     uint64_t now_unix_sec);
 
+/* Native-ABI shared layout, versioned and pointer-free. All operations require
+ * the caller's zone lock; lock bytes are never changed on validation/reload. */
+#define MIERU_QUOTA_SHM_LOCK_OFFSET 16
+#define MIERU_QUOTA_SHM_LOCK_BYTES 16
+int mieru_quota_shm_format(void *block, size_t size, int init);
+void *mieru_quota_shm_lock(void *block);
+/* Reconcile a complete immutable cycle configuration. Unchanged rows survive;
+ * changed/removed rows reset. Returns changed row count, or -1. */
+int mieru_quota_shm_sync(void *block, size_t size,
+    const mieru_quota_table_t *config, uint64_t generation);
+int mieru_quota_shm_check(void *block, size_t size, const char *user,
+    uint64_t now_unix_sec);
+int mieru_quota_shm_add(void *block, size_t size, const char *user,
+    uint64_t up_bytes, uint64_t down_bytes, uint64_t now_unix_sec);
+
 #endif

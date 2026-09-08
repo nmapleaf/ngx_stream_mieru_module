@@ -44,6 +44,9 @@ void mieru_usession_advance(mieru_usession_t *s, int64_t now_us);
 int64_t mieru_usession_next_deadline_us(const mieru_usession_t *s);
 /* reason==0: enqueue close, flush <=1s; nonzero: direct close output. */
 void mieru_usession_close(mieru_usession_t *s, int reason, int64_t now_us);
+/* Same close mechanics with an explicit client-visible session status. */
+void mieru_usession_close_with_status(mieru_usession_t *s, int reason,
+    uint8_t status, int64_t now_us);
 uint32_t mieru_usession_send_window(const mieru_usession_t *s);
 uint32_t mieru_usession_receive_window(const mieru_usession_t *s);
 int mieru_usession_idle(const mieru_usession_t *s, int64_t now_us);

@@ -50,7 +50,7 @@ bin/test_glue: TEST_LDFLAGS := \
 	-Wl,--wrap=getsockopt -Wl,--wrap=mieru_packet_input \
 	-Wl,--wrap=mieru_usession_write
 bin/test_glue: GLUE_SRCS := \
-	../src/ngx_stream_mieru_module.c ../src/mieru_egress_ngx.c ../src/mieru_udp_ngx.c \
+	../src/ngx_stream_mieru_module.c ../src/mieru_egress_ngx.c ../src/mieru_udp_ngx.c ../src/mieru_quota_ngx.c \
 	nginx_stub/ngx_stub.c
 bin/test_glue: ../src/ngx_stream_mieru_module.h ../src/mieru_packet.h ../src/mieru_usession.h
 bin/test_glue: test_glue.c nginx_stub/ngx_stub.c nginx_stub/ngx_stub.h \
@@ -68,7 +68,7 @@ bin/test_%: test_%.c $(CORE_SRCS) | bin
 	    $(SODIUM_LIBS) $(TEST_LDFLAGS)
 
 # E2E wire adapter links only the nginx-independent protocol implementation.
-UDP_CODEC_SRCS := $(filter-out ../src/ngx_stream_mieru_module.c ../src/mieru_egress_ngx.c ../src/mieru_udp_ngx.c,$(wildcard ../src/*.c))
+UDP_CODEC_SRCS := $(filter-out ../src/ngx_stream_mieru_module.c ../src/mieru_egress_ngx.c ../src/mieru_udp_ngx.c ../src/mieru_quota_ngx.c,$(wildcard ../src/*.c))
 bin/udp_codec: e2e/udp_codec.c $(UDP_CODEC_SRCS) $(wildcard ../src/*.h) | bin
 	$(CC) $(CFLAGS) -I../src $(SODIUM_CFLAGS) -o $@ $< $(UDP_CODEC_SRCS) $(SODIUM_LIBS)
 
