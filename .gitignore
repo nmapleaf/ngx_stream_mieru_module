@@ -17,3 +17,4 @@ coverage.html
 __pycache__/
 README_LOCAL.md
 .superpowers/
+docs/
