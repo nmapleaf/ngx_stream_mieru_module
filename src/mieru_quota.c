@@ -203,6 +203,14 @@ typedef struct {
 _Static_assert(offsetof(quota_shm_header_t, lock) == MIERU_QUOTA_SHM_LOCK_OFFSET,
     "quota lock offset");
 
+size_t
+mieru_quota_shm_required_size(size_t n_users)
+{
+    if (n_users > (SIZE_MAX - sizeof(quota_shm_header_t)) / sizeof(mieru_quota_user_t))
+        return SIZE_MAX;
+    return sizeof(quota_shm_header_t) + n_users * sizeof(mieru_quota_user_t);
+}
+
 int
 mieru_quota_shm_format(void *block, size_t size, int init)
 {

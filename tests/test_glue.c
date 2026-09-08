@@ -3657,6 +3657,24 @@ static void test_quota_lifecycle(void) {
     check_log_contains("quota lifecycle: notice", "quota zone inherited");
     check_int("quota lifecycle: new worker", ngx_stream_mieru_module.init_process(&same.cycle), NGX_OK);
     check_int("quota lifecycle: counters preserved", ngx_stream_mieru_quota_check("a", &same.log), 1);
+    {
+        ngx_shm_zone_t candidate = *quota_zone(&same);
+        mieru_quota_table_t oversized = {0};
+        size_t size = candidate.shm.size -
+            ((uintptr_t)block - (uintptr_t)candidate.shm.addr);
+        void *snapshot = malloc(size);
+        oversized.n_users = size / sizeof(mieru_quota_user_t) + 1;
+        candidate.data = &oversized;
+        memcpy(snapshot, block, size);
+        check_int("quota inherited capacity: candidate rejected",
+                  candidate.init(&candidate, block), NGX_ERROR);
+        check_log_contains("quota inherited capacity: emerg", "capacity insufficient");
+        check_int("quota inherited capacity: log level", ngx_stub_last_log_level, NGX_LOG_EMERG);
+        check_true("quota inherited capacity: old block untouched", !memcmp(snapshot, block, size));
+        check_int("quota inherited capacity: old quota alive",
+                  ngx_stream_mieru_quota_check("a", &same.log), 1);
+        free(snapshot);
+    }
     check_int("quota lifecycle: unknown fail-open", ngx_stream_mieru_quota_check("missing", &same.log), -1);
     check_log_contains("quota lifecycle: error logged", "allowing session");
     ngx_stream_mieru_module.exit_process(&same.cycle);
@@ -3672,12 +3690,27 @@ static void test_quota_lifecycle(void) {
     ((uint8_t *)block)[0] ^= 1;
     check_int("quota lifecycle: corrupt attach fails", ngx_stream_mieru_module.init_process(&changed.cycle), NGX_ERROR);
     check_int("quota lifecycle: attach emerg", ngx_stub_last_log_level, NGX_LOG_EMERG);
+    ngx_stub_log_clear();
+    fake_clocks_enabled = 1;
+    fake_wall_sec = 1700000000;
+    check_int("quota missing attach: fail open", ngx_stream_mieru_quota_check("a", &changed.log), 0);
+    check_log_contains("quota missing attach: warning", "not attached; allowing session");
+    check_int("quota missing attach: WARN", ngx_stub_last_log_level, NGX_LOG_WARN);
+    ngx_stub_log_clear();
+    ngx_stream_mieru_quota_check("a", &changed.log);
+    check_true("quota missing attach: rate limited", !ngx_stub_last_log[0]);
+    fake_wall_sec += 60;
+    ngx_stream_mieru_quota_check("a", &changed.log);
+    check_log_contains("quota missing attach: next minute", "not attached; allowing session");
+    fake_clocks_enabled = 0;
     ngx_stream_mieru_module.exit_process(&changed.cycle);
     conf_fxt_init(&absent);
     check_true("quota lifecycle: absent merge", conf_merge(&absent) == NGX_CONF_OK);
     check_int("quota lifecycle: absent init", conf_postconfiguration(&absent, NULL), NGX_OK);
     check_int("quota lifecycle: absent cycle skipped", ngx_stream_mieru_module.init_process(&absent.cycle), NGX_OK);
+    ngx_stub_log_clear();
     check_int("quota lifecycle: detached fail-open", ngx_stream_mieru_quota_check("a", &absent.log), 0);
+    check_true("quota no zone: silent", !ngx_stub_last_log[0]);
     conf_fxt_destroy(&absent);
     conf_fxt_destroy(&changed);
     conf_fxt_destroy(&same);

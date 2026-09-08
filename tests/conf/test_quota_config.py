@@ -2,6 +2,10 @@
 """Real nginx -t quota parser matrix; run after make module and nginx build."""
 from pathlib import Path
 import subprocess
+import os
+import re
+import signal
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 NGINX = ROOT / "build/nginx-1.28.0/objs/nginx"
@@ -10,7 +14,7 @@ RUN = ROOT / "build/quota-conf"
 
 
 def main():
-    RUN.mkdir(parents=True, exist_ok=True)
+    (RUN / "logs").mkdir(parents=True, exist_ok=True)
     cases = [
         ("plain", "", "64k", True),
         ("multi", "quota_mb=7 allow_private_ip quota_days=2 quota_days=32 "
@@ -26,9 +30,13 @@ def main():
         ("overflow", "quota_days=1 quota_mb=2147483648", "64k", False),
         ("negative", "quota_days=-1 quota_mb=1", "64k", False),
         ("small-zone", "quota_days=1 quota_mb=1", "63k", False),
+        ("capacity-fit", "quota_days=1 quota_mb=1", "64k", True),
+        ("capacity", "quota_days=1 quota_mb=1", "64k", False),
     ]
     for name, quota, size, allowed in cases:
         conf = RUN / (name + ".conf")
+        count = {"capacity-fit": 42, "capacity": 43}.get(name, 0)
+        extra = "\n".join(f"mieru_user name=u{i} password=secret;" for i in range(count))
         conf.write_text(f"""load_module {MODULE};
 error_log stderr notice;
 pid {RUN}/nginx.pid;
@@ -40,6 +48,7 @@ stream {{
         listen 127.0.0.1:29879;
         mieru on;
         mieru_user name=alice {quota} password=secret;
+        {extra}
     }}
 }}
 """)
@@ -50,6 +59,35 @@ stream {{
             assert "[emerg]" in result.stderr, (name, result.stderr)
         print(f"quota nginx -t: {name}: {'accept' if allowed else 'reject'}")
     print(f"quota nginx -t: {len(cases)} cases passed")
+    # Real candidate-cycle rejection: master and its existing worker survive HUP.
+    conf = RUN / "reload.conf"
+    log = RUN / "reload.log"
+    conf.write_text((RUN / "multi.conf").read_text())
+    with log.open("w") as output:
+        proc = subprocess.Popen([str(NGINX), "-p", str(RUN), "-c", str(conf),
+                                 "-g", "daemon off;"], stdout=output, stderr=output)
+        try:
+            def wait_for(text):
+                for _ in range(100):
+                    if text in log.read_text():
+                        return
+                    assert proc.poll() is None, log.read_text()
+                    time.sleep(.05)
+                raise AssertionError(log.read_text())
+            wait_for("start worker process ")
+            worker_pid = int(re.search(r"start worker process (\d+)", log.read_text())[1])
+            conf.write_text((RUN / "capacity.conf").read_text())
+            proc.send_signal(signal.SIGHUP)
+            wait_for("quota shared memory capacity insufficient")
+            time.sleep(.2)
+            assert proc.poll() is None, log.read_text()
+            assert log.read_text().count("start worker process ") == 1, log.read_text()
+            os.kill(worker_pid, 0)
+            print("quota nginx reload: excess users rejected; old master/worker retained")
+        finally:
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGQUIT)
+            proc.wait(timeout=10)
 
 
 if __name__ == "__main__":

@@ -838,7 +838,7 @@ ngx_stream_mieru_init_process(ngx_cycle_t *cycle)
 
     zone = ngx_stream_mieru_replay_find_zone(cycle);
     if (zone == NULL) {
-        return NGX_OK;
+        return ngx_stream_mieru_quota_attach(cycle);
     }
     block = zone->data;
     block_size = ngx_stream_mieru_replay_block_size(zone);

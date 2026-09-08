@@ -342,6 +342,19 @@ struct ngx_shm_zone_s {
     ngx_uint_t noreuse;
 };
 
+/* Layout sizes used by the quota configuration-time slab estimate. */
+#define ngx_pagesize ((size_t)4096)
+#define ngx_pagesize_shift 12
+typedef struct ngx_slab_page_s ngx_slab_page_t;
+struct ngx_slab_page_s {
+    uintptr_t slab;
+    ngx_slab_page_t *next;
+    uintptr_t prev;
+};
+typedef struct {
+    ngx_uint_t total, used, reqs, fails;
+} ngx_slab_stat_t;
+
 /* 模块只读取 core 初始化后的 start；其余 slab 字段无需在 stub 建模。 */
 typedef struct {
     u_char *start;

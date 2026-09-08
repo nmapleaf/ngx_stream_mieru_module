@@ -286,6 +286,7 @@ static int consume_client_bytes(mieru_session_t *s,
 
     if (s->has_target) {
         rc = append_delivered(s, payload, payload_len, 1);
+        if (rc == MIERU_SESSION_OK) s->upload_consumed += payload_len;
         return rc == MIERU_SESSION_OK ? rc : session_fail(s, rc);
     }
     if (payload_len > SIZE_MAX - s->socks_buffer_len) {
@@ -310,6 +311,8 @@ static int consume_client_bytes(mieru_session_t *s,
         parse_input = s->socks_buffer;
     }
 
+    /* Only newly supplied bytes, not the buffered prefix, entered Read. */
+    s->upload_consumed += payload_len;
     consumed = mieru_socks_read_request(parse_input, total_len, &target);
     if (consumed == MIERU_SOCKS_ERR_NEED_MORE) {
         if (total_len > sizeof(s->socks_buffer)) {

@@ -114,6 +114,9 @@ struct mieru_session {
     uint64_t close_started_ms;
     uint8_t socks_buffer[MIERU_SESSION_SOCKS_REQUEST_MAX];
     size_t socks_buffer_len;
+    /* Application bytes consumed, including failed/partial SOCKS requests.
+     * Unsigned deltas let the mux account independently of parser results. */
+    uint64_t upload_consumed;
 
     mieru_socks_request_t target;
     int has_target;

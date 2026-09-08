@@ -55,6 +55,8 @@ int mieru_quota_check(const mieru_quota_table_t *table, const char *user,
  * the caller's zone lock; lock bytes are never changed on validation/reload. */
 #define MIERU_QUOTA_SHM_LOCK_OFFSET 16
 #define MIERU_QUOTA_SHM_LOCK_BYTES 16
+/* Header plus complete row table; SIZE_MAX on arithmetic overflow. */
+size_t mieru_quota_shm_required_size(size_t n_users);
 int mieru_quota_shm_format(void *block, size_t size, int init);
 void *mieru_quota_shm_lock(void *block);
 /* Reconcile a complete immutable cycle configuration. Unchanged rows survive;

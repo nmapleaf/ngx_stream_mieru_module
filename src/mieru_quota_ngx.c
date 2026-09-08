@@ -5,6 +5,26 @@ static ngx_str_t quota_name = ngx_string("mieru_quota");
 static void *quota_block;
 static size_t quota_size;
 static uint64_t next_generation;
+static int quota_expected;
+static int attach_warning_logged;
+static time_t attach_warning_time;
+
+/* Mirror ngx_slab_init: min_shift is 3 in ngx_init_zone_pool. Shared
+ * mappings are page aligned; round the descriptor prefix to sp->start. */
+static size_t
+configured_block_size(size_t size)
+{
+    size_t slots = ngx_pagesize_shift - 3;
+    size_t prefix = sizeof(ngx_slab_pool_t) +
+        slots * (sizeof(ngx_slab_page_t) + sizeof(ngx_slab_stat_t));
+    size_t pages;
+    if (size <= prefix) return 0;
+    pages = (size - prefix) / (ngx_pagesize + sizeof(ngx_slab_page_t));
+    prefix += pages * sizeof(ngx_slab_page_t);
+    if (prefix > SIZE_MAX - (ngx_pagesize - 1)) return 0;
+    prefix = (prefix + ngx_pagesize - 1) & ~(ngx_pagesize - 1);
+    return size > prefix ? size - prefix : 0;
+}
 
 _Static_assert(sizeof(ngx_atomic_t) <= MIERU_QUOTA_SHM_LOCK_BYTES,
                "ngx_atomic_t exceeds quota lock slot");
@@ -23,6 +43,8 @@ static ngx_int_t
 zone_init(ngx_shm_zone_t *zone, void *data)
 {
     size_t size;
+    mieru_quota_table_t *config = zone->data;
+    if (!config) goto failed;
     if (data) {
         int rc;
         zone->data = data;
@@ -33,6 +55,9 @@ zone_init(ngx_shm_zone_t *zone, void *data)
         rc = mieru_quota_shm_format(data, size, 0);
         ngx_stream_mieru_replay_unlock(mieru_quota_shm_lock(data));
         if (rc) goto failed;
+        /* Read-only candidate validation: never sync or modify inherited rows. */
+        if (mieru_quota_shm_required_size(config->n_users) > size)
+            goto capacity_failed;
         ngx_log_error(NGX_LOG_NOTICE, zone->shm.log, 0,
                       "mieru quota zone inherited across reload");
         return NGX_OK;
@@ -40,11 +65,18 @@ zone_init(ngx_shm_zone_t *zone, void *data)
     if (!zone->shm.addr) goto failed;
     zone->data = ((ngx_slab_pool_t *) zone->shm.addr)->start;
     size = block_size(zone);
+    if (mieru_quota_shm_required_size(config->n_users) > size)
+        goto capacity_failed;
     if (size && !mieru_quota_shm_format(zone->data, size, 1)) return NGX_OK;
 failed:
     zone->data = NULL;
     ngx_log_error(NGX_LOG_EMERG, zone->shm.log, 0,
                   "mieru quota shared memory initialization failed");
+    return NGX_ERROR;
+capacity_failed:
+    zone->data = NULL;
+    ngx_log_error(NGX_LOG_EMERG, zone->shm.log, 0,
+                  "mieru quota shared memory capacity insufficient");
     return NGX_ERROR;
 }
 
@@ -105,11 +137,20 @@ ngx_stream_mieru_quota_register(ngx_conf_t *cf)
                                            pairs[j].n_quotas)) return NGX_ERROR;
         }
     }
+    if (mieru_quota_shm_required_size(table->n_users) >
+        configured_block_size(main->quota_shm_size))
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                          "mieru quota shared memory capacity insufficient");
+        return NGX_ERROR;
+    }
     main->quota_config = table;
     main->quota_generation = ++next_generation;
     zone = ngx_shared_memory_add(cf, &quota_name, main->quota_shm_size,
                                  &ngx_stream_mieru_module);
     if (!zone) return NGX_ERROR;
+    /* init consumes the candidate table and publishes the raw shm block. */
+    zone->data = table;
     zone->init = zone_init;
     return NGX_OK;
 }
@@ -130,6 +171,8 @@ ngx_stream_mieru_quota_attach(ngx_cycle_t *cycle)
     ngx_uint_t i;
     int changed;
     ngx_stream_mieru_quota_detach();
+    quota_expected = 0;
+    attach_warning_logged = 0;
     for (part = &cycle->shared_memory.part; part; part = part->next) {
         zones = part->elts;
         for (i = 0; i < part->nelts; ++i) {
@@ -140,6 +183,7 @@ ngx_stream_mieru_quota_attach(ngx_cycle_t *cycle)
         }
     }
     if (!zone) return NGX_OK;
+    quota_expected = 1;
     main = ngx_stream_cycle_get_module_main_conf(cycle, ngx_stream_mieru_module);
     quota_size = block_size(zone);
     if (!main || quota_size < MIERU_QUOTA_SHM_LOCK_OFFSET + MIERU_QUOTA_SHM_LOCK_BYTES)
@@ -165,7 +209,20 @@ ngx_stream_mieru_quota_check(const char *user, ngx_log_t *log)
 {
     int rc;
     (void) log;
-    if (!quota_block || !user || !*user) return 0;
+    if (!user || !*user) return 0;
+    if (!quota_block) {
+        time_t now;
+        if (!quota_expected) return 0;
+        now = ngx_time();
+        if (!attach_warning_logged ||
+            (now >= attach_warning_time && now - attach_warning_time >= 60)) {
+            attach_warning_logged = 1;
+            attach_warning_time = now;
+            ngx_log_error(NGX_LOG_WARN, log, 0,
+                          "mieru quota worker not attached; allowing session");
+        }
+        return 0;
+    }
     ngx_stream_mieru_replay_lock(mieru_quota_shm_lock(quota_block));
     rc = mieru_quota_shm_check(quota_block, quota_size, user, (uint64_t) ngx_time());
     ngx_stream_mieru_replay_unlock(mieru_quota_shm_lock(quota_block));

@@ -629,6 +629,7 @@ static int dispatch_session_segment(mieru_mux_t *m,
                                     const uint8_t *payload,
                                     size_t payload_len) {
     mieru_mux_session_entry_t *entry;
+    uint64_t before, consumed;
     int rc;
 
     switch (meta->protocol) {
@@ -652,12 +653,15 @@ static int dispatch_session_segment(mieru_mux_t *m,
                 MIERU_SESSION_STATUS_QUOTA_EXHAUSTED, m->operation_now_ms);
             return notify_session(m, entry);
         }
+        before = entry->session.upload_consumed;
         rc = mieru_session_handle_open(&entry->session, meta,
                                        payload, payload_len,
                                        m->operation_now_ms);
-        if (rc == MIERU_SESSION_OK && payload_len && m->handler.on_account)
+        (void)rc;
+        consumed = entry->session.upload_consumed - before;
+        if (consumed && m->handler.on_account)
             m->handler.on_account(m->handler.ctx, m->authenticated_user->name,
-                                   payload_len, 0);
+                                   consumed, 0);
         return notify_session(m, entry);
 
     case MIERU_PROTOCOL_OPEN_SESSION_RESPONSE:
@@ -686,6 +690,7 @@ static int dispatch_data_segment(mieru_mux_t *m,
                                  size_t payload_len) {
     mieru_mux_session_entry_t *entry =
         find_session_entry(m, meta->session_id);
+    uint64_t before, consumed;
     int rc;
 
     if (entry == NULL) {
@@ -696,12 +701,14 @@ static int dispatch_data_segment(mieru_mux_t *m,
     case MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER_LOW_ENTROPY:
     case MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT:
     case MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT_LOW_ENTROPY:
+        before = entry->session.upload_consumed;
         rc = mieru_session_handle_data(&entry->session, meta,
                                        payload, payload_len,
                                        m->operation_now_ms);
-        if (rc == MIERU_SESSION_OK && payload_len && m->handler.on_account)
+        consumed = entry->session.upload_consumed - before;
+        if (consumed && m->handler.on_account)
             m->handler.on_account(m->handler.ctx, m->authenticated_user->name,
-                                   payload_len, 0);
+                                   consumed, 0);
         break;
     case MIERU_PROTOCOL_ACK_CLIENT_TO_SERVER:
     case MIERU_PROTOCOL_ACK_SERVER_TO_CLIENT:

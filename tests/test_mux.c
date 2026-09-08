@@ -120,6 +120,7 @@ static void check_bytes(const char *name, const uint8_t *got,
 }
 
 typedef struct {
+    uint64_t upload;
     int open_calls;
     int data_calls;
     int close_calls;
@@ -200,10 +201,18 @@ static void on_protocol_error(mieru_mux_t *m, void *ctx) {
     log_event(log, 'E', 0);
 }
 
+static void on_account(void *ctx, const char *user, uint64_t up, uint64_t down) {
+    callback_log_t *log = ctx;
+    (void)user;
+    (void)down;
+    log->upload += up;
+}
+
 static mieru_mux_handler_t make_handler(callback_log_t *log) {
     mieru_mux_handler_t handler;
 
     memset(&handler, 0, sizeof(handler));
+    handler.on_account = on_account;
     handler.on_open_session = on_open_session;
     handler.on_session_data = on_session_data;
     handler.on_close_session = on_close_session;
@@ -1385,7 +1394,43 @@ done:
     return rc;
 }
 
+static void test_invalid_socks_accounting(void) {
+    const uint8_t invalid[] = {5, 1, 0, 99, 127, 0, 0, 1, 0, 80};
+    int split;
+    for (split = 0; split <= 1; ++split) {
+        fixture_t f;
+        mieru_cipher_t cipher;
+        uint8_t wire[1024];
+        size_t len = 0;
+        check_long("invalid SOCKS fixture", fixture_init(&f, 97 + split), 0);
+        check_long("invalid SOCKS cipher", init_client_cipher(goldvec_stream_vector.unix_sec, &cipher), 0);
+        check_long("invalid SOCKS open", append_session_segment(&cipher,
+            goldvec_stream_vector.unix_sec, 2, 991, 0, 0, invalid,
+            split ? 3 : sizeof(invalid), wire, sizeof(wire), &len), 0);
+        /* Duplicate opens must not count, even while SOCKS is incomplete. */
+        if (split) {
+            check_long("duplicate open", append_session_segment(&cipher,
+                goldvec_stream_vector.unix_sec, 2, 991, 0, 0, invalid, 3,
+                wire, sizeof(wire), &len), 0);
+            check_long("invalid SOCKS final fragment", append_data_segment(&cipher,
+                goldvec_stream_vector.unix_sec, 6, 991, 1, 0, invalid + 3,
+                sizeof(invalid) - 3, wire, sizeof(wire), &len), 0);
+        }
+        /* Closed/unknown session data was not accepted by the application. */
+        check_long("invalid SOCKS late data", append_data_segment(&cipher,
+            goldvec_stream_vector.unix_sec, 6, 991, 2, 0, invalid,
+            sizeof(invalid), wire, sizeof(wire), &len), 0);
+        mieru_cipher_clean(&cipher);
+        (void)feed_random_slices(f.mux, wire, len);
+        check_size(split ? "split invalid SOCKS exact upload" : "invalid SOCKS exact upload",
+                   f.log.upload, sizeof(invalid));
+        check_long("invalid SOCKS never dials", f.log.open_calls, 0);
+        fixture_destroy(&f, 1);
+    }
+}
+
 int main(int argc, char **argv) {
+    test_invalid_socks_accounting();
     if (argc == 3 && strcmp(argv[1], "--emit-server-wire") == 0) {
         return emit_server_wire(argv[2]);
     }
