@@ -8,7 +8,9 @@ listen 必须带 `reuseport`（[门禁](src/mieru_udp_ngx.c#L75)、[矩阵回归
 
 ## 状态
 
-**v2b.2**：在 v2a TCP 多 worker、共享内存防重放与 v2b.1 UDP underlay
+**V2c**：per-user quotas 与私网/环回出口预检已实现（[TCP 配额准入](src/mieru_mux.c#L650)、
+[UDP 配额准入](src/mieru_udp_ngx.c#L217)、[预检入口](src/mieru_egress_ngx.c#L712)）。
+在 v2a TCP 多 worker、共享内存防重放与 v2b.1 UDP underlay
 基础上，已支持多 worker UDP（`listen ... udp reuseport;` + `mieru on;`），
 单 worker 仍可不带 `reuseport`（[门禁矩阵](tests/test_glue.c#L2973)）。官方 mieru
 客户端 `portBindings` 的 `"protocol": "UDP"` 互操作及多 worker reload 后重连
@@ -16,8 +18,8 @@ listen 必须带 `reuseport`（[门禁](src/mieru_udp_ngx.c#L75)、[矩阵回归
 [客户端重连](tests/e2e/run_e2e.sh#L1515)）。
 该客户端配置只保留 UDP binding，不以 TCP 回退充当成功（[UDP 接入](src/ngx_stream_mieru_module.c#L906)、
 [配置生成](tests/e2e/render_conf.py#L36)、[互操作断言](tests/e2e/run_e2e.sh#L1385)）。
-TCP 多 worker 能力保留；QUOTA/配额不在本阶段实现（[TCP 门禁回归](tests/test_glue.c#L3051)、
-[配额省略注释](src/mieru_usession.c#L1)）。
+TCP 多 worker 能力保留；配额计数跨 worker 共享
+（[共享计数](src/mieru_quota_ngx.c#L242)、[跨 worker 拒绝断言](tests/e2e/assert_quota_egress.py#L75)）。
 
 ## 许可证
 
@@ -91,6 +93,8 @@ stream {
         listen 9000;
         mieru on;
         mieru_user name=alice password=s3cret;
+        # 如需每日配额和私网放行，以上行替换为：
+        # mieru_user name=alice password=s3cret quota_days=1 quota_mb=1024 allow_private_ip;
         # mieru_mtu 1400;                  # 可选，默认 1400
         # mieru_user_hint_mandatory off;   # 可选，默认 off
         # mieru_egress_default allow;      # 可选，默认 allow
@@ -144,6 +148,8 @@ reload 后重新观测落点，不假设跨代亲和不变
 | 指令 | 上下文 | 默认 | 说明 |
 |------|--------|------|------|
 | `mieru_replay_shm_size <size>` | stream | `64m` | 防重放共享内存 zone 总大小，最小 `1m`；仅在至少一个 server 配置 `mieru on` 时分配 |
+| `mieru_quota_shm_size <size>` | stream | `16m` | 配额共享内存 zone 总大小，最小 `64k`（[上下文](src/ngx_stream_mieru_module.c#L91)、[默认/最小值](src/ngx_stream_mieru_module.c#L204)） |
+| `mieru_allow_loopback_destination on\|off` | stream server | `off` | 对齐 Go AllowLoopbackDestination，允许环回目标通过预检；仍须通过后续规则（[上下文](src/ngx_stream_mieru_module.c#L119)、[默认](src/ngx_stream_mieru_module.c#L530)、[旁路](src/mieru_egress_ngx.c#L653)、[规则入口](src/mieru_egress_ngx.c#L716)） |
 | `mieru on\|off` | stream server | `off` | 启用 mieru 代理接入；`off` 时该 server 退回普通 stream 代理 |
 | `mieru_user name=<u> password=<p>` | stream server | —（`on` 时必填） | 用户凭证，可重复声明多对，按声明顺序匹配 |
 | `mieru_mtu <size>` | stream server | `1400` | TCP 不用于段大小限制；UDP 普通分片为 `mtu-88`，低熵编码报文另校验总长不超过 MTU（[分片](src/mieru_usession.c#L262)、[编码上限](src/mieru_packet.c#L313)） |
@@ -158,6 +164,59 @@ reload 后重新观测落点，不假设跨代亲和不变
 `SHA256(password ‖ 0x00 ‖ username)` 并立即清除 `cf->args` 中的口令字节，
 配置结构中仅保存哈希。但 **nginx 配置文件本身仍包含明文口令**——请确保
 配置文件权限仅限管理员可读（`chmod 600 nginx.conf`）。
+
+### Per-user quotas
+
+`mieru_user` 支持成对的 `quota_days=<days> quota_mb=<MiB>`；上面的注释示例
+设置 `quota_days=1 quota_mb=1024`，同时以裸标志 `allow_private_ip` 放行私网。
+`allow_private_ip` / `allow_loopback_ip` 仅出现即生效，无值
+（[参数解析及范围](src/ngx_stream_mieru_module.c#L305)、[裸标志](src/ngx_stream_mieru_module.c#L323)、
+[配对校验](src/ngx_stream_mieru_module.c#L339)）。
+
+- **仅开启会话时检查**：TCP 在 `on_admit_session`、UDP 在 ready 回调中检查；
+  超限发送 `closeSessionRequest status=1`，不发 `openResponse`，会话立即关闭。
+  进行中的会话不会因传输中超额而被中断（[TCP](src/mieru_mux.c#L650)、
+  [UDP](src/mieru_udp_ngx.c#L217)、[先传完再拒新会话](tests/e2e/quota_egress.sh#L55)）。
+- **整数 MiB 与日桶（D2）**：上传和下行合计后，只有 `total/1048576 > mb`
+  才拒绝；除法截断，故 `quota_mb=1` 时 1.5 MiB 仍允许，2.5 MiB 才超限。
+  UTC 窗口包含当日已计流量及前 `days` 个完整日，即 `[days, days+1)` 天，
+  相比 Go 滚动窗口为保守多计方向（[日切](src/mieru_quota.c#L29)、
+  [窗口与判定](src/mieru_quota.c#L177)、[e2e 阈值](tests/e2e/quota_egress.sh#L51)）。
+- **计量口径**：累计应用层实际消费/写入的明文字节（上传 + 下行），含 SOCKS
+  CONNECT 请求及回复；UDP 分片、重传、framing 和 AEAD tag 不重复或额外计入
+  （[TCP 消费](src/mieru_session.c#L285)、[TCP 下行](src/mieru_mux.c#L1294)、
+  [UDP 上传](src/mieru_udp_ngx.c#L396)、[UDP 下行](src/mieru_udp_ngx.c#L306)）。
+- **多 worker 共享**：同一用户的 shm 计数跨 worker 共享；e2e 采样新连接/UDP
+  socket，并要求两个初始 worker 都拒绝同一超额用户
+  （[共享更新](src/mieru_quota_ngx.c#L242)、[采样](tests/e2e/quota_egress.sh#L60)、
+  [逐 worker 断言](tests/e2e/assert_quota_egress.py#L75)）。
+- **生命周期（D1）**：完整 stop/start 重启清零，不跨进程重启持久化，这是与
+  Go `metrics.pb` 的刻意偏差。相同 size 的 reload 继承计数；用户配额规则
+  不变的行保留，修改/移除的行重置，改变 zone size 则使用新 zone
+  （[继承/新建](src/mieru_quota_ngx.c#L48)、[行同步契约](src/mieru_quota.h#L62)、
+  [reload 拒绝断言](tests/e2e/quota_egress.sh#L72)）。
+
+### 私网/环回出口预检
+
+- **默认拒绝**私网与环回目标；每用户的 `allow_private_ip` / `allow_loopback_ip`
+  分别放行对应类别，server 级 `mieru_allow_loopback_destination on` 可旁路环回预检。
+  对私网/环回且未被该全局环回开关放行的目标，用户未知、空名或 NULL 均
+  REJECT（fail-closed）；这不是对公网或普通 FQDN 的用户检查
+  （[默认标志](src/ngx_stream_mieru_module.c#L289)、[判定顺序](src/mieru_egress_ngx.c#L651)）。
+- **分类边界**：私网只含 RFC1918（10/8、172.16/12、192.168/16）及 ULA
+  `fc00::/7`；环回为 `127/8` 和 `::1`，IPv4-mapped IPv6 按 IPv4 分类。
+  链路本地 `169.254/16`、`fe80::/10` 不在预检范围，对齐 Go `netip.IsPrivate`
+  （[分类器](src/mieru_egress.c#L15)、[边界矩阵](tests/test_egress.c#L782)）。
+- **FQDN 不做 DNS 解析**，避免预检泄露目的域名；仅将八个 well-known 本地域名
+  `localhost`、`localhost4`、`localhost.localdomain`、`localhost4.localdomain4`、
+  `localhost6`、`ip6-localhost`、`ip6-loopback`、`localhost6.localdomain6`
+  映射为环回后判定，匹配大小写敏感。此约束限预检阶段
+  （[域名表/精确匹配](src/mieru_egress.c#L35)、[预检](src/mieru_egress_ngx.c#L622)）。
+- **DOMAIN IP 文本偏差**：DOMAIN 内容若为 IP 文本，C 也解析并分类预检；
+  比 Go 严格，Go `addr.go:119` 对 DOMAIN 仅查本地域名表，不解析 IP 文本
+  （[C 文本分类](src/mieru_egress_ngx.c#L635)、[偏差回归](tests/test_glue.c#L3902)）。
+- **先预检，后既有 egress 规则引擎**；预检放行仍受原规则控制，规则引擎
+  语义不变（[调用顺序](src/mieru_egress_ngx.c#L712)）。
 
 ## 限制与运维语义
 
@@ -238,8 +297,8 @@ reload 后重新观测落点，不假设跨代亲和不变
   `close(reason=1)`，尝试发送 closeSessionRequest，**仍省略 SOCKS 失败 reply**，
   不能写成所有 UDP 错误都不发段（[报文拒绝](src/mieru_packet.c#L462)、
   [egress 分流](src/mieru_egress_ngx.c#L101)、[错误关闭](src/mieru_usession.c#L142)）。
-- **egress**：DNS hosts map 与规则决策支持，私网/环回预检
-  （`rejectPrivateAndLoopbackIPAction`）待引入 per-user 配置后启用。
+- **egress**：DNS hosts map、规则决策与 per-user 私网/环回预检均已实现；
+  预检先于规则引擎执行（[入口](src/mieru_egress_ngx.c#L712)）。
 
 ### 刻意偏差与规格勘误
 
@@ -262,20 +321,32 @@ reload 后重新观测落点，不假设跨代亲和不变
   代替 1ms goroutine 轮询，单线程、非重入；定时器由 worker 汇聚，不是每会话
   一个 nginx timer（[核心注释](src/mieru_usession.c#L1)、[驱动与定时](src/mieru_udp_ngx.c#L431)、
   [deadline 计算](src/mieru_usession.c#L411)）。
-- **quotas 缺失已批准**：与既有 C 实现一致，open 不检查配额，不表示已经
-  实现配额；per-user quotas 及私网/环回预检仍属 V2c，不搭车 v2b.1
-  （[省略注释](src/mieru_usession.c#L1)、[open 路径](src/mieru_usession.c#L241)）。
+- **quotas 已实现；D1/D2 偏差保留**：完整重启清零、同 size reload 继承未变更
+  用户的计数，不使用 Go `metrics.pb` 持久化；日桶窗口 `[days, days+1)` 天
+  比滚动窗口保守多计（[生命周期](src/mieru_quota_ngx.c#L48)、
+  [行继承](src/mieru_quota.h#L62)、[窗口](src/mieru_quota.c#L177)）。
+- **DOMAIN IP 文本预检**：C 分类 DOMAIN 中的 IP 文本，比 Go 仅查本地域名表
+  更严格，作为刻意偏差保留（[实现](src/mieru_egress_ngx.c#L635)、
+  [回归](tests/test_glue.c#L3902)）。
 
 **ER-1 勘误**：历史规格中的 `sendTimeout=15s/maxTry=3`、`init 64s/2`
 及 keepAliveRetries 不作为实施依据。实际是收数据置 `ackOnDataRecv` 触发 ACK，
 或距发送超过 `5s + ±1s` 抖动时发送心跳；重传受 deadline 门控，优雅 close 入队最多等 1s，
-错误 close 直接尝试输出。客户端专属超时/延迟发送不移植到服务端，quota
-省略如上（[心跳与重传](src/mieru_usession.c#L365)、[抖动](src/mieru_udp_ngx.c#L241)、
+错误 close 直接尝试输出。客户端专属超时/延迟发送不移植到服务端
+（[心跳与重传](src/mieru_usession.c#L365)、[抖动](src/mieru_udp_ngx.c#L241)、
 [close](src/mieru_usession.c#L142)、[省略项注释](src/mieru_usession.c#L1)）。
+quota 由 mux/nginx 胶水在会话开启时检查，不在 usession 核心内实现
+（[TCP](src/mieru_mux.c#L650)、[UDP](src/mieru_udp_ngx.c#L217)）。
 同时按 ER-2/3/4 执行：退避先截断 `1.5^txCount` 再乘 RTO、封顶 10s；
 maxAckDelay 为 1ms；普通分片为 `mtu-88`，队列压力返回 EAGAIN
 （[退避注释](src/mieru_usession.c#L331)、[RTT](src/mieru_rtt.c#L28)、
 [分片/背压](src/mieru_usession.c#L262)）。规格正文保留为历史工件，实际语义以此勘误为准。
+
+**ER-5 勘误（V2c 规格 §4.2）**：将链路本地列入私网分类是笔误。
+Go `netip.IsPrivate` 仅覆盖 RFC1918 + ULA，链路本地属于
+`IsLinkLocalUnicast`，不在本预检范围；C 实现按 Go 对齐
+（[分类器](src/mieru_egress.c#L15)、[分类断言矩阵](tests/test_egress.c#L782)、
+[胶水放行矩阵](tests/test_glue.c#L3896)）。规格正文保留为历史工件。
 
 ### 延后项与闭环
 
@@ -312,15 +383,17 @@ maxAckDelay 为 1ms；普通分片为 `mtu-88`，队列压力返回 EAGAIN
 ### 单元测试
 
 ```bash
-make test          # 编译并运行默认单测（16 个 C 二进制）
+make test          # 编译并运行默认单测（17 个 C 二进制）
 ```
 
 默认编译参数为 `-Wall -Wextra -Werror -std=c11 -g`，并启用 ASan/UBSan、
 frame pointer 与 non-PIE（[构建参数](tests/Makefile#L2)）。
-默认单测覆盖 16 个二进制：`test_sha256`、`test_key`、`test_cipher`、
+默认单测覆盖 17 个二进制：`test_sha256`、`test_key`、`test_cipher`、
 `test_segment`、`test_mux`、`test_session`、`test_replay_shm`、`test_socks`、
 `test_user`、`test_egress`、`test_glue`、`test_rtt`、`test_cubic`、`test_useg`、
-`test_usession`、`test_packet`；通过 `test_*.c` 自动注册。
+`test_usession`、`test_packet`、`test_quota`；前 16 项通过 `test_*.c` 自动注册，
+`test_quota` 从 `unit/test_quota.c` 单独注册（[注册](tests/Makefile#L11)、
+[quota 构建](tests/Makefile#L65)）。
 TSAN 并发测试 `test_replay_shm_concurrent` 独立运行
 （[注册与排除规则](tests/Makefile#L11)）：
 
