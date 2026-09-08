@@ -11,6 +11,7 @@ TESTS := $(patsubst test_%.c,bin/test_%,$(wildcard test_*.c))
 # TSAN 并发测试与 ASan 互斥、需 pthread，排除出默认 make test 套件，
 # 由 tsan target（独立 CFLAGS）构建/运行。
 TESTS := $(filter-out bin/test_replay_shm_concurrent,$(TESTS))
+TESTS += bin/test_quota
 
 .PHONY: run
 run: $(TESTS)
@@ -57,6 +58,10 @@ bin/test_glue: test_glue.c nginx_stub/ngx_stub.c nginx_stub/ngx_stub.h \
 	$(GLUE_SRCS) $(CORE_SRCS) vectors/stream_vectors.c vectors/vectors.h | bin
 	$(CC) $(CFLAGS) -Inginx_stub -I../src $(SODIUM_CFLAGS) -o $@ \
 		test_glue.c $(GLUE_SRCS) $(CORE_SRCS) $(SODIUM_LIBS) $(TEST_LDFLAGS)
+
+# Quota is libc-only; source inclusion provides allocation-failure injection.
+bin/test_quota: unit/test_quota.c ../src/mieru_quota.c ../src/mieru_quota.h | bin
+	$(CC) $(CFLAGS) -o $@ $<
 
 bin/test_%: test_%.c $(CORE_SRCS) | bin
 	$(CC) $(CFLAGS) $(SODIUM_CFLAGS) -o $@ $< $(CORE_SRCS) \
