@@ -115,6 +115,6 @@ Use the official Mieru client. For UDP underlay, add a UDP port binding:
 
 ## License
 
-BSD-2-Clause. See [LICENSE](LICENSE).
+GPL-3.0. See [LICENSE](LICENSE).
 
 Bundled dependencies: [libsodium](https://doc.libsodium.org/) (ISC).
