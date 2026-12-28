@@ -152,6 +152,7 @@ static int64_t udp_input_now;
 static uint64_t udp_input_wall;
 static mieru_packet_t *udp_input_packet;
 static mieru_packet_addr_t udp_input_addr;
+extern int ngx_stream_mieru_udp_uapp_alloc_fail;
 int __real_mieru_packet_input(mieru_packet_t *, const uint8_t *, size_t,
     const mieru_packet_addr_t *, int64_t, uint64_t);
 int __wrap_mieru_packet_input(mieru_packet_t *pk, const uint8_t *data, size_t len,
@@ -564,6 +565,102 @@ static void test_conf_mtu(void) {
     check_true("mtu: bogus rejected",
                conf_directive(&f, f.conf, "mieru_mtu", "abc", NULL) ==
                    NGX_CONF_ERROR);
+    conf_fxt_destroy(&f);
+}
+
+static void test_conf_tcp_idle_timeout(void) {
+    static const char *const below[] = {
+        "1s", "59s", "59999ms", "59"
+    };
+    static const char *const invalid[] = {
+        "off", "-1", "abc", "1x", "1m1h", "1s2m", "", "m", "ms"
+    };
+    static const struct {
+        const char *text;
+        ngx_msec_t expected;
+    } valid[] = {
+        {"0", 0},
+        {"60s", 60000},
+        {"5m", 300000},
+        {"60", 60000},
+        {"59999", 59999000},
+        {"60000ms", 60000},
+        {"1m30s", 90000},
+        {"1m 30s", 90000},
+        {"1h", 3600000},
+        {"1d", 86400000}
+    };
+    conf_fxt_t f;
+    size_t i;
+
+    conf_fxt_init(&f);
+    check_true("idle cfg: default merge", conf_merge(&f) == NGX_CONF_OK);
+    check_int("idle cfg: default 0", (long) f.conf->tcp_idle_timeout, 0);
+    conf_fxt_destroy(&f);
+
+    for (i = 0; i < sizeof(below) / sizeof(below[0]); ++i) {
+        conf_fxt_init(&f);
+        check_true("idle cfg: below parse",
+                   conf_directive(&f, f.conf, "mieru_tcp_idle_timeout",
+                                  below[i], NULL) == NGX_CONF_OK);
+        ngx_stub_log_clear();
+        check_true("idle cfg: below rejected",
+                   conf_merge(&f) == NGX_CONF_ERROR);
+        check_log_contains("idle cfg: below msg", "mieru_tcp_idle_timeout");
+        conf_fxt_destroy(&f);
+    }
+
+    for (i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        char *rc;
+        conf_fxt_init(&f);
+        rc = conf_directive(&f, f.conf, "mieru_tcp_idle_timeout",
+                            invalid[i], NULL);
+        check_true("idle cfg: invalid rejected",
+                   rc != NULL && rc != NGX_CONF_ERROR &&
+                   strcmp(rc, "invalid value") == 0);
+        conf_fxt_destroy(&f);
+    }
+
+    for (i = 0; i < sizeof(valid) / sizeof(valid[0]); ++i) {
+        conf_fxt_init(&f);
+        check_true("idle cfg: valid parse",
+                   conf_directive(&f, f.conf, "mieru_tcp_idle_timeout",
+                                  valid[i].text, NULL) == NGX_CONF_OK);
+        check_true("idle cfg: valid merge", conf_merge(&f) == NGX_CONF_OK);
+        check_int("idle cfg: valid value",
+                  (long) f.conf->tcp_idle_timeout,
+                  (long) valid[i].expected);
+        conf_fxt_destroy(&f);
+    }
+
+    conf_fxt_init(&f);
+    check_true("idle cfg: duplicate setup",
+               conf_directive(&f, f.conf, "mieru_tcp_idle_timeout",
+                              "60s", NULL) == NGX_CONF_OK);
+    check_true("idle cfg: duplicate rejected",
+               strcmp(conf_directive(&f, f.conf, "mieru_tcp_idle_timeout",
+                                     "5m", NULL), "is duplicate") == 0);
+    conf_fxt_destroy(&f);
+
+    conf_fxt_init(&f);
+    check_true("idle cfg: stream set",
+               conf_directive(&f, f.prev, "mieru_tcp_idle_timeout",
+                              "60s", NULL) == NGX_CONF_OK);
+    check_true("idle cfg: stream inherit merge", conf_merge(&f) == NGX_CONF_OK);
+    check_int("idle cfg: stream inherited",
+              (long) f.conf->tcp_idle_timeout, 60000);
+    conf_fxt_destroy(&f);
+
+    conf_fxt_init(&f);
+    check_true("idle cfg: override stream set",
+               conf_directive(&f, f.prev, "mieru_tcp_idle_timeout",
+                              "60s", NULL) == NGX_CONF_OK);
+    check_true("idle cfg: override server set",
+               conf_directive(&f, f.conf, "mieru_tcp_idle_timeout",
+                              "5m", NULL) == NGX_CONF_OK);
+    check_true("idle cfg: override merge", conf_merge(&f) == NGX_CONF_OK);
+    check_int("idle cfg: override value",
+              (long) f.conf->tcp_idle_timeout, 300000);
     conf_fxt_destroy(&f);
 }
 
@@ -2991,6 +3088,120 @@ static void test_dp_tick(void) {
     dp_fxt_destroy(&f);
 }
 
+static void tcp_idle_open_active(dp_fxt_t *f) {
+    ngx_resolver_ctx_t *rctx;
+    ngx_stub_conn_t *up;
+    const uint8_t *wire = goldvec_stream_vector.client_wire;
+    size_t s0 = seg_lens()[0];
+
+    dp_fxt_init(f, 1);
+    dp_conn(f)->conf->tcp_idle_timeout = 60000;
+    dp_feed(f, wire, s0);
+    rctx = ngx_stub_resolve_pending();
+    check_true("idle setup: resolve pending", rctx != NULL);
+    if (rctx != NULL) {
+        ngx_stub_resolve_ok(rctx, "127.0.0.1");
+    }
+    dp_complete_connect(f);
+    up = ngx_stub_last_upstream();
+    check_true("idle setup: upstream connected", up != NULL && !up->closed);
+    check_true("idle setup: active upstream session",
+               dp_conn(f)->usess_head != NULL);
+    /* Keep the fake clock aligned with the module's clamped monotonic clock. */
+    fake_mono_ms = dp_conn(f)->last_activity_ms;
+}
+
+static void test_tcp_idle_timeout_runtime(void) {
+    dp_fxt_t f;
+    ngx_stream_mieru_conn_t *conn;
+    ngx_stub_conn_t *up;
+    const uint8_t *wire = goldvec_stream_vector.client_wire;
+    size_t s0 = seg_lens()[0];
+    size_t send_before;
+
+    /* 0 disables idle timeout. */
+    dp_fxt_init(&f, 1);
+    conn = dp_conn(&f);
+    check_int("idle run: default disabled",
+              (long) conn->conf->tcp_idle_timeout, 0);
+    fake_mono_ms = conn->last_activity_ms + 3600000;
+    ngx_stub_fire_timers();
+    check_int("idle run: disabled stays alive",
+              ngx_stub_finalize_count, 0);
+    check_true("idle run: disabled timer rearmed",
+               ngx_stub_timer_active(&conn->tick));
+    dp_fxt_destroy(&f);
+
+    /* 60s of inactivity tears down even with an active upstream session. */
+    tcp_idle_open_active(&f);
+    conn = dp_conn(&f);
+    up = ngx_stub_last_upstream();
+    check_int("idle run: timeout enabled",
+              (long) conn->conf->tcp_idle_timeout, 60000);
+    fake_mono_ms += 59999;
+    ngx_stub_fire_timers();
+    check_int("idle run: alive before deadline",
+              ngx_stub_finalize_count, 0);
+    check_true("idle run: rearmed before deadline",
+               ngx_stub_timer_active(&conn->tick));
+    fake_mono_ms += 1;
+    ngx_stub_log_clear();
+    ngx_stub_fire_timers();
+    check_int("idle run: finalized at 60s",
+              ngx_stub_finalize_count, 1);
+    check_int("idle run: silent ok finalize",
+              (long) ngx_stub_finalize_rc, NGX_STREAM_OK);
+    check_true("idle run: downstream closed", f.down->closed);
+    check_true("idle run: active upstream closed", up->closed);
+    check_int("idle run: mux tick removed", ngx_stub_timer_count(), 0);
+    check_int("idle run: info log level",
+              ngx_stub_last_log_level, NGX_LOG_INFO);
+    check_log_contains("idle run: timeout logged", "idle timeout");
+    dp_fxt_destroy(&f);
+
+    /* Downstream read activity refreshes the deadline. */
+    tcp_idle_open_active(&f);
+    conn = dp_conn(&f);
+    fake_mono_ms += 40000;
+    ngx_stub_fire_timers();
+    dp_feed(&f, wire + s0, seg_lens()[1]);
+    check_int("idle read: alive after read",
+              ngx_stub_finalize_count, 0);
+    fake_mono_ms += 20000;
+    ngx_stub_fire_timers();
+    check_int("idle read: extended past original deadline",
+              ngx_stub_finalize_count, 0);
+    fake_mono_ms += 40000;
+    ngx_stub_fire_timers();
+    check_int("idle read: torn down 60s after read",
+              ngx_stub_finalize_count, 1);
+    dp_fxt_destroy(&f);
+
+    /* Upstream write activity refreshes the deadline through down_flush. */
+    tcp_idle_open_active(&f);
+    conn = dp_conn(&f);
+    up = ngx_stub_last_upstream();
+    fake_mono_ms += 40000;
+    ngx_stub_fire_timers();
+    send_before = f.down->send_len;
+    ngx_stub_conn_feed(up, (const uint8_t *) "x", 1);
+    up->c.read->handler(up->c.read);
+    ngx_stub_drain_posted();
+    check_true("idle write: downstream send progressed",
+               f.down->send_len > send_before);
+    check_int("idle write: alive after write",
+              ngx_stub_finalize_count, 0);
+    fake_mono_ms += 20000;
+    ngx_stub_fire_timers();
+    check_int("idle write: extended past original deadline",
+              ngx_stub_finalize_count, 0);
+    fake_mono_ms += 40000;
+    ngx_stub_fire_timers();
+    check_int("idle write: torn down 60s after write",
+              ngx_stub_finalize_count, 1);
+    dp_fxt_destroy(&f);
+}
+
 static void udp_config_listen(conf_fxt_t *f, int type)
 {
     ngx_stream_conf_port_t *port;
@@ -3499,6 +3710,661 @@ static void test_udp_binding_and_multiple_sessions(void)
     dp_fxt_destroy(&f);
 }
 
+static void test_udp_close_after_disorder(void)
+{
+    dp_fxt_t f;
+    uint8_t wire[1400];
+    const uint8_t socks[] = {5,1,0,1,127,0,0,1,0,80};
+    const uint8_t one[] = "ONE", two[] = "TWO";
+    size_t len, i;
+    ngx_stub_conn_t *up;
+    mieru_useg_node_t seg;
+    int saw_close_response = 0;
+
+    udp_fxt_init(&f, "127.0.0.6");
+    len = udp_wire(&f, 101, 2, 0, 0, 16, socks, sizeof(socks), wire);
+    ngx_stub_udp_first(f.down, wire, len);
+    check_int("udp disorder: takeover", f.content(&f.s), NGX_DONE);
+    dp_complete_connect(&f);
+    up = ngx_stub_last_upstream();
+    check_true("udp disorder: connected", up != NULL && !up->closed);
+    if (up == NULL) {
+        dp_fxt_destroy(&f);
+        return;
+    }
+    len = udp_wire(&f, 101, 4, 3, 1, 16, NULL, 0, wire);
+    ngx_stub_udp_deliver(f.down, wire, len);
+    check_int("udp disorder: close pending", ngx_stub_finalize_count, 0);
+    check_true("udp disorder: conn alive", dp_conn(&f) != NULL);
+    len = udp_wire(&f, 101, 6, 2, 1, 16, two, sizeof(two) - 1, wire);
+    ngx_stub_udp_deliver(f.down, wire, len);
+    check_int("udp disorder: no upstream before gap fill", (long) up->send_len, 0);
+    len = udp_wire(&f, 101, 6, 1, 1, 16, one, sizeof(one) - 1, wire);
+    ngx_stub_udp_deliver(f.down, wire, len);
+    check_int("udp disorder: upstream complete", (long) up->send_len, 6);
+    if (up->send_len == 6) {
+        check_mem("udp disorder: upstream ordered data", up->send_q,
+                  (const uint8_t *)"ONETWO", 6);
+    }
+    for (i = 0; i < f.down->datagram_count; i++) {
+        memset(&seg, 0, sizeof(seg));
+        if (udp_decode(f.down, i, &seg) == 0) {
+            if (seg.protocol == 5 && seg.session_id == 101 &&
+                seg.status_code == 0) {
+                saw_close_response = 1;
+            }
+            free(seg.payload);
+        }
+    }
+    check_true("udp disorder: close response sent", saw_close_response);
+    ngx_stub_drain_posted();
+    check_int("udp disorder: finalized", ngx_stub_finalize_count, 1);
+    check_true("udp disorder: conn recycled", dp_conn(&f) == NULL);
+    check_true("udp disorder: downstream closed", f.down->closed);
+    check_true("udp disorder: upstream closed", up->closed);
+    dp_fxt_destroy(&f);
+}
+
+static void test_udp_close_waits_upbuf_flush(void)
+{
+    dp_fxt_t f;
+    uint8_t wire[1400];
+    const uint8_t socks[] = {5,1,0,1,127,0,0,1,0,80};
+    const uint8_t one[] = "ONE", two[] = "TWO";
+    size_t len;
+    long inputs;
+    ngx_stub_conn_t *up;
+
+    udp_fxt_init(&f, "127.0.0.7");
+    len = udp_wire(&f, 102, 2, 0, 0, 16, socks, sizeof(socks), wire);
+    ngx_stub_udp_first(f.down, wire, len);
+    f.content(&f.s);
+    dp_complete_connect(&f);
+    up = ngx_stub_last_upstream();
+    check_true("udp flush: connected", up != NULL && !up->closed);
+    if (up == NULL) {
+        dp_fxt_destroy(&f);
+        return;
+    }
+    check_true("udp flush: upstream read starts active", up->rev.active);
+    up->send_stall = 1;
+    len = udp_wire(&f, 102, 4, 3, 1, 16, NULL, 0, wire);
+    ngx_stub_udp_deliver(f.down, wire, len);
+    len = udp_wire(&f, 102, 6, 2, 1, 16, two, sizeof(two) - 1, wire);
+    ngx_stub_udp_deliver(f.down, wire, len);
+    len = udp_wire(&f, 102, 6, 1, 1, 16, one, sizeof(one) - 1, wire);
+    ngx_stub_udp_deliver(f.down, wire, len);
+    check_int("udp flush: not finalized while stalled",
+              ngx_stub_finalize_count, 0);
+    check_true("udp flush: conn alive", dp_conn(&f) != NULL);
+    check_true("udp flush: app released",
+               dp_conn(&f) != NULL && dp_conn(&f)->uapps == NULL);
+    check_true("udp flush: usess retained",
+               dp_conn(&f) != NULL && dp_conn(&f)->usess_head != NULL);
+    check_true("udp flush: close_after_flush set",
+               dp_conn(&f) != NULL && dp_conn(&f)->usess_head != NULL &&
+               dp_conn(&f)->usess_head->close_after_flush);
+    check_true("udp flush: drain read event removed", !up->rev.active);
+    check_true("udp flush: drain deadline set",
+               dp_conn(&f) != NULL && dp_conn(&f)->usess_head != NULL &&
+               dp_conn(&f)->usess_head->drain_deadline_us > 0);
+    check_int("udp flush: nothing sent yet", (long) up->send_len, 0);
+    ngx_stub_drain_posted();
+    check_int("udp flush: still alive after drain",
+              ngx_stub_finalize_count, 0);
+    inputs = udp_input_calls;
+    ngx_stub_conn_unstall_send(up);
+    up->c.write->handler(up->c.write);
+    check_int("udp flush: buffered bytes flushed", (long) up->send_len, 6);
+    if (up->send_len == 6) {
+        check_mem("udp flush: buffered bytes order", up->send_q,
+                  (const uint8_t *)"ONETWO", 6);
+    }
+    check_true("udp flush: upstream closed after flush", up->closed);
+    check_true("udp flush: usess closed after flush",
+               dp_conn(&f) != NULL && dp_conn(&f)->usess_head == NULL);
+    ngx_stub_drain_posted();
+    check_int("udp flush: empty resume skips packet input",
+              (long) udp_input_calls, inputs);
+    check_int("udp flush: finalized after flush",
+              ngx_stub_finalize_count, 1);
+    check_true("udp flush: conn recycled", dp_conn(&f) == NULL);
+    check_true("udp flush: downstream closed", f.down->closed);
+    dp_fxt_destroy(&f);
+}
+
+static void test_udp_error_close_drops_upbuf(void)
+{
+    dp_fxt_t f;
+    uint8_t wire[1400];
+    const uint8_t socks[] = {5,1,0,1,127,0,0,1,0,80};
+    const uint8_t body[] = "ABC";
+    size_t len;
+    ngx_stub_conn_t *up;
+
+    udp_fxt_init(&f, "127.0.0.17");
+    len = udp_wire(&f, 132, 2, 0, 0, 16, socks, sizeof(socks), wire);
+    ngx_stub_udp_first(f.down, wire, len);
+    f.content(&f.s);
+    dp_complete_connect(&f);
+    up = ngx_stub_last_upstream();
+    check_true("error close: connected", up != NULL && !up->closed);
+    if (up == NULL) {
+        dp_fxt_destroy(&f);
+        return;
+    }
+    up->send_stall = 1;
+    len = udp_wire(&f, 132, 6, 1, 1, 16, body, sizeof(body) - 1, wire);
+    ngx_stub_udp_deliver(f.down, wire, len);
+    check_int("error close: nothing sent while stalled",
+              (long) up->send_len, 0);
+    check_true("error close: up_buf populated",
+               dp_conn(&f) != NULL && dp_conn(&f)->usess_head != NULL &&
+               dp_conn(&f)->usess_head->up_len == 3 &&
+               dp_conn(&f)->usess_head->up_sent == 0);
+    f.down->send_err = 1;
+    len = udp_wire(&f, 132, 6, 2, 1, 16, NULL, 0, wire);
+    ngx_stub_udp_deliver(f.down, wire, len);
+    check_true("error close: usess closed immediately",
+               dp_conn(&f) == NULL || dp_conn(&f)->usess_head == NULL);
+    check_true("error close: upstream closed", up->closed);
+    check_true("error close: app released",
+               dp_conn(&f) == NULL || dp_conn(&f)->uapps == NULL);
+    f.down->send_err = 0;
+    ngx_stub_conn_unstall_send(up);
+    if (up->c.write->handler != NULL) {
+        up->c.write->handler(up->c.write);
+    }
+    check_int("error close: residual up_buf not flushed",
+              (long) up->send_len, 0);
+    ngx_stub_drain_posted();
+    check_int("error close: conn finalized", ngx_stub_finalize_count, 1);
+    check_true("error close: conn recycled", dp_conn(&f) == NULL);
+    dp_fxt_destroy(&f);
+}
+
+static void test_udp_async_connect_error_drops_upbuf(void)
+{
+    dp_fxt_t f;
+    uint8_t wire[1400], payload[14];
+    const uint8_t socks[] = {5,1,0,1,127,0,0,1,0,80};
+    const uint8_t tail[] = "TAIL";
+    size_t len;
+    ngx_stub_conn_t *up;
+
+    udp_fxt_init(&f, "127.0.0.18");
+    memcpy(payload, socks, sizeof(socks));
+    memcpy(payload + sizeof(socks), tail, sizeof(tail) - 1);
+    len = udp_wire(&f, 133, 2, 0, 0, 16, payload, sizeof(payload), wire);
+    ngx_stub_udp_first(f.down, wire, len);
+    check_int("async close: takeover", f.content(&f.s), NGX_DONE);
+    up = ngx_stub_last_upstream();
+    check_true("async close: connecting", up != NULL && !up->closed);
+    if (up == NULL) {
+        dp_fxt_destroy(&f);
+        return;
+    }
+    check_true("async close: tail queued in up_buf",
+               dp_conn(&f) != NULL && dp_conn(&f)->usess_head != NULL &&
+               !dp_conn(&f)->usess_head->connected &&
+               dp_conn(&f)->usess_head->up_len == sizeof(tail) - 1 &&
+               dp_conn(&f)->usess_head->up_sent == 0);
+    check_int("async close: upstream empty before connect",
+              (long) up->send_len, 0);
+    f.down->send_err = 1;
+    up->c.write->ready = 1;
+    up->c.write->handler(up->c.write);
+    check_true("async close: usess closed immediately",
+               dp_conn(&f) != NULL && dp_conn(&f)->usess_head == NULL);
+    check_true("async close: upstream closed", up->closed);
+    check_int("async close: tail not flushed", (long) up->send_len, 0);
+    check_true("async close: posted read queued",
+               ngx_stub_posted_has(&f.down->rev));
+    check_true("async close: app awaiting posted read",
+               dp_conn(&f) != NULL && dp_conn(&f)->uapps != NULL);
+    f.down->send_err = 0;
+    ngx_stub_conn_unstall_send(up);
+    if (up->c.write->handler != NULL) {
+        up->c.write->handler(up->c.write);
+    }
+    check_int("async close: writable upstream still empty",
+              (long) up->send_len, 0);
+    ngx_stub_drain_posted();
+    check_int("async close: finalized", ngx_stub_finalize_count, 1);
+    check_true("async close: conn recycled", dp_conn(&f) == NULL);
+    check_true("async close: downstream closed", f.down->closed);
+    dp_fxt_destroy(&f);
+}
+
+static void test_udp_backpressure_close_zero_payload_drain(void)
+{
+    dp_fxt_t f;
+    uint8_t wire[1400];
+    const uint8_t socks[] = {5,1,0,1,127,0,0,1,0,80};
+    size_t len;
+    ngx_stub_conn_t *up;
+    ngx_event_t *sweep, *deadline_timer = NULL;
+    ngx_uint_t i, timers;
+    int64_t now_us;
+    mieru_usession_t *sess;
+
+    udp_fxt_init(&f, "127.0.0.16");
+    sweep = ngx_stub_timer_at(0);
+    len = udp_wire(&f, 131, 2, 0, 0, 16, socks, sizeof(socks), wire);
+    ngx_stub_udp_first(f.down, wire, len);
+    f.content(&f.s);
+    dp_complete_connect(&f);
+    up = ngx_stub_last_upstream();
+    check_true("bp zero close: connected", up != NULL && !up->closed);
+    if (up == NULL) {
+        dp_fxt_destroy(&f);
+        return;
+    }
+    check_true("bp zero close: usess present",
+               dp_conn(&f) != NULL && dp_conn(&f)->usess_head != NULL);
+    if (dp_conn(&f) == NULL || dp_conn(&f)->usess_head == NULL) {
+        dp_fxt_destroy(&f);
+        return;
+    }
+    dp_conn(&f)->usess_head->up_len =
+        NGX_STREAM_MIERU_UP_BACKLOG_GATE + 1;
+    dp_conn(&f)->usess_head->up_sent = 0;
+    len = udp_wire(&f, 131, 6, 1, 1, 16, NULL, 0, wire);
+    ngx_stub_udp_deliver(f.down, wire, len);
+    len = udp_wire(&f, 131, 6, 2, 1, 16, NULL, 0, wire);
+    ngx_stub_udp_deliver(f.down, wire, len);
+    sess = mieru_packet_session(udp_input_packet, 131);
+    check_true("bp zero close: session active and no payload unread",
+               sess != NULL &&
+               mieru_usession_state(sess) != MIERU_USESSION_CLOSED &&
+               !mieru_usession_has_unread(sess));
+    len = udp_wire(&f, 131, 4, 3, 1, 16, NULL, 0, wire);
+    ngx_stub_udp_deliver(f.down, wire, len);
+    sess = mieru_packet_session(udp_input_packet, 131);
+    check_true("bp zero close: normal close accepted",
+               sess != NULL &&
+               mieru_usession_state(sess) == MIERU_USESSION_CLOSED &&
+               !mieru_usession_has_unread(sess));
+    now_us = (int64_t) fake_mono_ms * 1000;
+    check_true("bp zero close: usess draining",
+               dp_conn(&f) != NULL && dp_conn(&f)->uapps == NULL &&
+               dp_conn(&f)->usess_head != NULL &&
+               dp_conn(&f)->usess_head->close_after_flush);
+    check_int("bp zero close: 15s drain deadline",
+              (long) (dp_conn(&f)->usess_head->drain_deadline_us - now_us),
+              (long) INT64_C(15000000));
+    timers = ngx_stub_timer_count();
+    for (i = 0; i < timers; ++i) {
+        ngx_event_t *ev = ngx_stub_timer_at(i);
+        if (ev != sweep && ev->timer_active) {
+            deadline_timer = ev;
+            break;
+        }
+    }
+    check_true("bp zero close: deadline timer present",
+               deadline_timer != NULL && deadline_timer->timer_set);
+    check_int("bp zero close: deadline timer is 15s",
+              (long) (deadline_timer == NULL ? 0 : deadline_timer->timer_key),
+              15000);
+    dp_fxt_destroy(&f);
+}
+
+static void test_udp_same_sid_drain_isolation(void)
+{
+    int mode;
+    for (mode = 0; mode < 2; ++mode) {
+        dp_fxt_t f;
+        uint8_t wire[1400];
+        const uint8_t socks[] = {5,1,0,1,127,0,0,1,0,80};
+        const uint8_t one[] = "ONE", two[] = "TWO";
+        const uint8_t fresh[] = "NEW", fresh2[] = "MORE";
+        size_t len;
+        ngx_stream_mieru_usess_t *old_usess;
+        ngx_stub_conn_t *old_up, *new_up;
+
+        udp_fxt_init(&f, "127.0.0.10");
+        len = udp_wire(&f, 103, 2, 0, 0, 16, socks, sizeof(socks), wire);
+        ngx_stub_udp_first(f.down, wire, len);
+        check_int("same sid: takeover", f.content(&f.s), NGX_DONE);
+        dp_complete_connect(&f);
+        old_up = ngx_stub_last_upstream();
+        check_true("same sid: old connected", old_up != NULL && !old_up->closed);
+        if (old_up == NULL) {
+            dp_fxt_destroy(&f);
+            continue;
+        }
+        old_up->send_stall = 1;
+        len = udp_wire(&f, 103, 4, 3, 1, 16, NULL, 0, wire);
+        ngx_stub_udp_deliver(f.down, wire, len);
+        len = udp_wire(&f, 103, 6, 2, 1, 16, two, sizeof(two) - 1, wire);
+        ngx_stub_udp_deliver(f.down, wire, len);
+        len = udp_wire(&f, 103, 6, 1, 1, 16, one, sizeof(one) - 1, wire);
+        ngx_stub_udp_deliver(f.down, wire, len);
+        check_true("same sid: old usess draining",
+                   dp_conn(&f) != NULL && dp_conn(&f)->uapps == NULL &&
+                   dp_conn(&f)->usess_head != NULL &&
+                   dp_conn(&f)->usess_head->close_after_flush);
+        old_usess = dp_conn(&f) == NULL ? NULL : dp_conn(&f)->usess_head;
+        mieru_packet_sweep(udp_input_packet, (int64_t) fake_mono_ms * 1000);
+        check_true("same sid: old packet session swept",
+                   mieru_packet_session(udp_input_packet, 103) == NULL);
+
+        len = udp_wire(&f, 103, 2, 0, 0, 16, socks, sizeof(socks), wire);
+        ngx_stub_udp_deliver(f.down, wire, len);
+        check_int("same sid: new session dials", ngx_stub_connect_count, 2);
+        dp_complete_connect(&f);
+        new_up = ngx_stub_last_upstream();
+        check_true("same sid: new connected",
+                   new_up != NULL && new_up != old_up && !new_up->closed);
+        if (new_up == NULL) {
+            dp_fxt_destroy(&f);
+            continue;
+        }
+        check_true("same sid: old usess still draining",
+                   dp_conn(&f) != NULL && old_usess != NULL &&
+                   old_usess->close_after_flush &&
+                   dp_conn(&f)->usess_head != old_usess);
+        len = udp_wire(&f, 103, 6, 1, 2, 16, fresh, sizeof(fresh) - 1, wire);
+        ngx_stub_udp_deliver(f.down, wire, len);
+        check_int("same sid: new data reaches new upstream",
+                  (long) new_up->send_len, 3);
+        if (new_up->send_len == 3) {
+            check_mem("same sid: new data bytes", new_up->send_q,
+                      fresh, 3);
+        }
+
+        if (mode == 0) {
+            ngx_stub_conn_unstall_send(old_up);
+            old_up->c.write->handler(old_up->c.write);
+            check_int("same sid: old drain flushed",
+                      (long) old_up->send_len, 6);
+        } else {
+            old_up->send_err = 1;
+            old_up->c.write->handler(old_up->c.write);
+        }
+        check_true("same sid: old upstream closed", old_up->closed);
+        check_true("same sid: new upstream alive", !new_up->closed);
+        ngx_stub_drain_posted();
+        check_true("same sid: new survives old drain completion",
+                   dp_conn(&f) != NULL && new_up != NULL && !new_up->closed &&
+                   dp_conn(&f)->uapps != NULL &&
+                   dp_conn(&f)->usess_head != NULL &&
+                   dp_conn(&f)->usess_head->sid == 103 &&
+                   !dp_conn(&f)->usess_head->close_after_flush);
+        len = udp_wire(&f, 103, 6, 2, 2, 16, fresh2,
+                       sizeof(fresh2) - 1, wire);
+        ngx_stub_udp_deliver(f.down, wire, len);
+        check_int("same sid: new data continues",
+                  (long) new_up->send_len, 7);
+        if (new_up->send_len == 7) {
+            check_mem("same sid: combined new data", new_up->send_q,
+                      (const uint8_t *)"NEWMORE", 7);
+        }
+        len = udp_wire(&f, 103, 4, 3, 2, 16, NULL, 0, wire);
+        ngx_stub_udp_deliver(f.down, wire, len);
+        ngx_stub_drain_posted();
+        check_int("same sid: new session finalizes once",
+                  ngx_stub_finalize_count, 1);
+        check_true("same sid: new conn recycled", dp_conn(&f) == NULL);
+        check_true("same sid: new upstream closed", new_up->closed);
+        dp_fxt_destroy(&f);
+    }
+}
+
+static void test_udp_drain_timeout(void)
+{
+    dp_fxt_t f;
+    uint8_t wire[1400];
+    const uint8_t socks[] = {5,1,0,1,127,0,0,1,0,80};
+    const uint8_t one[] = "ONE", two[] = "TWO";
+    size_t len;
+    int64_t now_us;
+    ngx_stub_conn_t *up;
+    ngx_event_t *sweep, *deadline_timer = NULL;
+    ngx_uint_t i, timers;
+
+    udp_fxt_init(&f, "127.0.0.11");
+    sweep = ngx_stub_timer_at(0);
+    len = udp_wire(&f, 104, 2, 0, 0, 16, socks, sizeof(socks), wire);
+    ngx_stub_udp_first(f.down, wire, len);
+    f.content(&f.s);
+    dp_complete_connect(&f);
+    up = ngx_stub_last_upstream();
+    check_true("udp drain timeout: connected", up != NULL && !up->closed);
+    if (up == NULL) {
+        dp_fxt_destroy(&f);
+        return;
+    }
+    up->send_stall = 1;
+    len = udp_wire(&f, 104, 4, 3, 1, 16, NULL, 0, wire);
+    ngx_stub_udp_deliver(f.down, wire, len);
+    len = udp_wire(&f, 104, 6, 2, 1, 16, two, sizeof(two) - 1, wire);
+    ngx_stub_udp_deliver(f.down, wire, len);
+    len = udp_wire(&f, 104, 6, 1, 1, 16, one, sizeof(one) - 1, wire);
+    ngx_stub_udp_deliver(f.down, wire, len);
+    now_us = (int64_t) fake_mono_ms * 1000;
+    check_true("udp drain timeout: draining",
+               dp_conn(&f) != NULL && dp_conn(&f)->usess_head != NULL &&
+               dp_conn(&f)->usess_head->close_after_flush);
+    check_int("udp drain timeout: 15s deadline",
+              (long) (dp_conn(&f)->usess_head->drain_deadline_us - now_us),
+              (long) INT64_C(15000000));
+    timers = ngx_stub_timer_count();
+    for (i = 0; i < timers; ++i) {
+        ngx_event_t *ev = ngx_stub_timer_at(i);
+        if (ev != sweep && ev->timer_active) {
+            deadline_timer = ev;
+            break;
+        }
+    }
+    check_true("udp drain timeout: deadline timer present",
+               deadline_timer != NULL);
+    check_true("udp drain timeout: deadline timer_set",
+               deadline_timer != NULL && deadline_timer->timer_set);
+    check_int("udp drain timeout: exact 15s timer",
+              (long) (deadline_timer == NULL ? 0 : deadline_timer->timer_key),
+              15000);
+    fake_mono_ms += 15000;
+    if (deadline_timer != NULL) {
+        deadline_timer->handler(deadline_timer);
+    }
+    ngx_stub_drain_posted();
+    check_int("udp drain timeout: finalized at deadline",
+              ngx_stub_finalize_count, 1);
+    check_true("udp drain timeout: conn recycled", dp_conn(&f) == NULL);
+    check_true("udp drain timeout: upstream closed", up->closed);
+    check_true("udp drain timeout: downstream closed", f.down->closed);
+    dp_fxt_destroy(&f);
+}
+
+static void test_udp_open_emit_error_discards_tail(void)
+{
+    dp_fxt_t f;
+    uint8_t wire[1400];
+    const uint8_t request[] = {
+        5,1,0,1,127,0,0,1,0,80,'a','b','c','d','e','f'
+    };
+    size_t len;
+    mieru_usession_t *sess;
+
+    udp_fxt_init_quota(&f, "127.0.0.14", 1);
+    ngx_stream_mieru_quota_account(&f.cf.log,
+        goldvec_stream_vector.username, 2097152 - 1, 0);
+    check_int("emit error: baseline quota available",
+              ngx_stream_mieru_quota_check(goldvec_stream_vector.username,
+                                           &f.cf.log), 0);
+    f.down->send_err = 1;
+    len = udp_wire(&f, 106, 2, 0, 0, 16, request, sizeof(request), wire);
+    ngx_stub_udp_first(f.down, wire, len);
+    check_int("emit error: takeover", f.content(&f.s), NGX_DONE);
+    check_int("emit error: no egress dial", ngx_stub_connect_count, 0);
+    check_true("emit error: no upstream session",
+               dp_conn(&f) == NULL || dp_conn(&f)->usess_head == NULL);
+    check_int("emit error: quota not accounted",
+              ngx_stream_mieru_quota_check(goldvec_stream_vector.username,
+                                           &f.cf.log), 0);
+    sess = mieru_packet_session(udp_input_packet, 106);
+    check_true("emit error: session closed",
+               sess != NULL &&
+               mieru_usession_state(sess) == MIERU_USESSION_CLOSED);
+    check_true("emit error: unread tail discarded",
+               sess != NULL && !mieru_usession_has_unread(sess));
+    mieru_packet_sweep(udp_input_packet, (int64_t) fake_mono_ms * 1000);
+    check_true("emit error: sweep reclaims immediately",
+               mieru_packet_session(udp_input_packet, 106) == NULL);
+    ngx_stub_drain_posted();
+    check_int("emit error: conn finalized", ngx_stub_finalize_count, 1);
+    dp_fxt_destroy(&f);
+}
+
+static void test_udp_uapp_alloc_failure_cleanup(void)
+{
+    dp_fxt_t f;
+    uint8_t wire[1400];
+    const uint8_t partial[] = {5,1,0};
+    size_t len;
+    ngx_event_t *sweep, *deadline_timer = NULL;
+    ngx_uint_t i, timers;
+    mieru_usession_t *failed;
+
+    udp_fxt_init(&f, "127.0.0.15");
+    sweep = ngx_stub_timer_at(0);
+    len = udp_wire(&f, 120, 2, 0, 0, 16, partial, sizeof(partial), wire);
+    ngx_stub_udp_first(f.down, wire, len);
+    check_int("uapp fail: takeover", f.content(&f.s), NGX_DONE);
+    check_true("uapp fail: existing session alive",
+               dp_conn(&f) != NULL && dp_conn(&f)->uapps != NULL);
+    fake_mono_ms += 11000;
+    ngx_stream_mieru_udp_uapp_alloc_fail = 1;
+    len = udp_wire(&f, 121, 2, 0, 0, 16, partial, sizeof(partial), wire);
+    ngx_stub_udp_deliver(f.down, wire, len);
+    ngx_stream_mieru_udp_uapp_alloc_fail = 0;
+    check_true("uapp fail: conn closing",
+               dp_conn(&f) != NULL && dp_conn(&f)->closing);
+    check_true("uapp fail: defer teardown posted",
+               ngx_stub_posted_has(&f.down->rev));
+    failed = mieru_packet_session(udp_input_packet, 121);
+    check_true("uapp fail: failed session closed",
+               failed != NULL &&
+               mieru_usession_state(failed) == MIERU_USESSION_CLOSED);
+    check_true("uapp fail: failed session unread cleared",
+               failed != NULL && !mieru_usession_has_unread(failed));
+    mieru_packet_sweep(udp_input_packet, (int64_t) fake_mono_ms * 1000);
+    check_true("uapp fail: failed session swept immediately",
+               mieru_packet_session(udp_input_packet, 121) == NULL);
+    timers = ngx_stub_timer_count();
+    for (i = 0; i < timers; ++i) {
+        ngx_event_t *ev = ngx_stub_timer_at(i);
+        if (ev != sweep && ev->timer_active) {
+            deadline_timer = ev;
+            break;
+        }
+    }
+    check_true("uapp fail: closing conn deadline skipped",
+               deadline_timer != NULL && deadline_timer->timer_key > 1);
+    ngx_stub_drain_posted();
+    check_int("uapp fail: conn finalized", ngx_stub_finalize_count, 1);
+    check_true("uapp fail: conn recycled", dp_conn(&f) == NULL);
+    dp_fxt_destroy(&f);
+}
+
+static void test_udp_discard_unread_sweep(void)
+{
+    static const uint8_t bad_socks[] = {
+        5,2,0,1,127,0,0,1,0,80,'a','b','c','d','e','f'
+    };
+    static const uint8_t good_tail[] = {
+        5,1,0,1,127,0,0,1,0,80,'a','b','c','d','e','f'
+    };
+    int kind;
+    for (kind = 0; kind < 2; ++kind) {
+        dp_fxt_t f;
+        uint8_t wire[1400];
+        size_t len;
+        mieru_usession_t *sess;
+
+        udp_fxt_init(&f, "127.0.0.12");
+        if (kind == 1) {
+            ((ngx_stream_mieru_user_pair_t *) f.cf.conf->users->elts)
+                ->allow_loopback_ip = 0;
+        }
+        len = udp_wire(&f, 105, 2, 0, 0, 16,
+                       kind == 0 ? bad_socks : good_tail, 16, wire);
+        ngx_stub_udp_first(f.down, wire, len);
+        check_int("discard unread: takeover", f.content(&f.s), NGX_DONE);
+        sess = mieru_packet_session(udp_input_packet, 105);
+        check_true("discard unread: session closed",
+                   sess != NULL &&
+                   mieru_usession_state(sess) == MIERU_USESSION_CLOSED);
+        check_true("discard unread: no unread retained",
+                   sess != NULL && !mieru_usession_has_unread(sess));
+        mieru_packet_sweep(udp_input_packet,
+                           (int64_t) fake_mono_ms * 1000);
+        check_true("discard unread: sweep immediate",
+                   mieru_packet_session(udp_input_packet, 105) == NULL);
+        ngx_stub_drain_posted();
+        check_int("discard unread: conn finalized",
+                  ngx_stub_finalize_count, 1);
+        dp_fxt_destroy(&f);
+    }
+}
+
+static void test_udp_arm_skips_proto_closed_socks_deadline(void)
+{
+    dp_fxt_t f;
+    uint8_t wire[1400];
+    const uint8_t socks[] = {5,1,0,1,127,0,0,1,0,80};
+    const uint8_t partial[] = {5,1,0};
+    size_t len;
+    ngx_event_t *sweep, *deadline_timer = NULL;
+    ngx_uint_t i, timers;
+    ngx_stub_conn_t *up;
+
+    udp_fxt_init(&f, "127.0.0.13");
+    sweep = ngx_stub_timer_at(0);
+    len = udp_wire(&f, 110, 2, 0, 0, 16, socks, sizeof(socks), wire);
+    ngx_stub_udp_first(f.down, wire, len);
+    f.content(&f.s);
+    dp_complete_connect(&f);
+    up = ngx_stub_last_upstream();
+    check_true("udp arm: active upstream", up != NULL && !up->closed);
+    if (up == NULL) {
+        dp_fxt_destroy(&f);
+        return;
+    }
+    len = udp_wire(&f, 110, 8, 0, 100, 16, NULL, 0, wire);
+    ngx_stub_udp_deliver(f.down, wire, len);
+    check_true("udp arm: upstream usess present",
+               dp_conn(&f) != NULL && dp_conn(&f)->usess_head != NULL);
+    if (dp_conn(&f) != NULL && dp_conn(&f)->usess_head != NULL) {
+        dp_conn(&f)->usess_head->up_len =
+            NGX_STREAM_MIERU_UP_BACKLOG_GATE + 1;
+        dp_conn(&f)->usess_head->up_sent = 0;
+    }
+    len = udp_wire(&f, 111, 2, 0, 0, 16, partial, sizeof(partial), wire);
+    ngx_stub_udp_deliver(f.down, wire, len);
+    len = udp_wire(&f, 111, 4, 1, 1, 16, NULL, 0, wire);
+    ngx_stub_udp_deliver(f.down, wire, len);
+    check_true("udp arm: second app proto_closed under backpressure",
+               dp_conn(&f) != NULL &&
+               ngx_stream_mieru_egress_backpressured(dp_conn(&f)));
+    fake_mono_ms += 11000;
+    len = udp_wire(&f, 110, 8, 0, 100, 16, NULL, 0, wire);
+    ngx_stub_udp_deliver(f.down, wire, len);
+    timers = ngx_stub_timer_count();
+    for (i = 0; i < timers; ++i) {
+        ngx_event_t *ev = ngx_stub_timer_at(i);
+        if (ev != sweep && ev->timer_active) {
+            deadline_timer = ev;
+            break;
+        }
+    }
+    check_true("udp arm: deadline timer present", deadline_timer != NULL);
+    check_true("udp arm: expired proto_closed socks deadline ignored",
+               deadline_timer != NULL && deadline_timer->timer_key > 1);
+    dp_fxt_destroy(&f);
+}
+
 static void test_udp_worker_ownership(void)
 {
     conf_fxt_t f, candidate;
@@ -3953,7 +4819,7 @@ static void test_egress_precheck(void) {
         {"fe80::1", MIERU_ADDR_IPV6, 0, 0, 0, 0, 1},
         {"localhost", MIERU_ADDR_DOMAIN, 0, 1, 0, 0, 0},
         {"localhost6", MIERU_ADDR_DOMAIN, 0, 1, 0, 0, 0},
-        {"LocalHost", MIERU_ADDR_DOMAIN, 0, 0, 0, 0, 1},
+        {"LocalHost", MIERU_ADDR_DOMAIN, 0, 0, 0, 0, 0},
         {"example.com", MIERU_ADDR_DOMAIN, 0, 0, 0, 0, 1},
         {"10.0.0.1", MIERU_ADDR_DOMAIN, 0, 1, 0, 0, 0},
         {"127.0.0.1", MIERU_ADDR_DOMAIN, 0, 1, 0, 1, 1},
@@ -3962,7 +4828,44 @@ static void test_egress_precheck(void) {
         {"127.0.0.1\0evil", MIERU_ADDR_DOMAIN, 0, 0, 0, 0, 1},
         {"127.0.0.1", MIERU_ADDR_IPV4, 0, 2, 0, 1, 0},
         {"10.0.0.1", MIERU_ADDR_IPV4, 0, 3, 1, 0, 0},
-        {"127.0.0.1", MIERU_ADDR_IPV4, 1, 2, 0, 0, 1}
+        {"127.0.0.1", MIERU_ADDR_IPV4, 1, 2, 0, 0, 1},
+        {"LOCALHOST", MIERU_ADDR_DOMAIN, 0, 1, 0, 0, 0},
+        {"LOCALHOST", MIERU_ADDR_DOMAIN, 0, 1, 0, 1, 1},
+        {"LOCALHOST", MIERU_ADDR_DOMAIN, 0, 1, 1, 0, 0},
+        {"LOCALHOST", MIERU_ADDR_DOMAIN, 1, 0, 0, 0, 1},
+        {"localhost.", MIERU_ADDR_DOMAIN, 0, 1, 0, 0, 0},
+        {"localhost.", MIERU_ADDR_DOMAIN, 0, 1, 0, 1, 1},
+        {"localhost.", MIERU_ADDR_DOMAIN, 0, 1, 1, 0, 0},
+        {"localhost.", MIERU_ADDR_DOMAIN, 1, 0, 0, 0, 1},
+        {"127.0.0.1.", MIERU_ADDR_DOMAIN, 0, 1, 0, 0, 0},
+        {"127.0.0.1.", MIERU_ADDR_DOMAIN, 0, 1, 0, 1, 1},
+        {"127.0.0.1.", MIERU_ADDR_DOMAIN, 0, 1, 1, 0, 0},
+        {"127.0.0.1.", MIERU_ADDR_DOMAIN, 1, 0, 0, 0, 1},
+        {"::1%lo", MIERU_ADDR_DOMAIN, 0, 1, 0, 0, 0},
+        {"::1%lo", MIERU_ADDR_DOMAIN, 0, 1, 0, 1, 1},
+        {"::1%lo", MIERU_ADDR_DOMAIN, 0, 1, 1, 0, 0},
+        {"::1%lo", MIERU_ADDR_DOMAIN, 1, 0, 0, 0, 1},
+        {"::ffff:127.0.0.1%eth0", MIERU_ADDR_DOMAIN, 0, 1, 0, 0, 0},
+        {"::ffff:127.0.0.1%eth0", MIERU_ADDR_DOMAIN, 0, 1, 0, 1, 1},
+        {"fd00::1%eth0", MIERU_ADDR_DOMAIN, 0, 1, 1, 0, 1},
+        {"fd00::1%eth0", MIERU_ADDR_DOMAIN, 0, 1, 0, 1, 0},
+        {"fd00::1%eth0", MIERU_ADDR_DOMAIN, 0, 1, 0, 0, 0},
+        {"fd00::1%eth0", MIERU_ADDR_DOMAIN, 1, 1, 0, 0, 0},
+        {"fd00::1%eth0", MIERU_ADDR_DOMAIN, 1, 1, 1, 0, 1},
+        {"0127.0.0.1", MIERU_ADDR_DOMAIN, 0, 1, 0, 0, 0},
+        {"0127.0.0.1", MIERU_ADDR_DOMAIN, 0, 1, 0, 1, 1},
+        {"0127.0.0.1", MIERU_ADDR_DOMAIN, 0, 1, 1, 0, 0},
+        {"0127.0.0.1", MIERU_ADDR_DOMAIN, 1, 0, 0, 0, 1},
+        {"127.00.0.1", MIERU_ADDR_DOMAIN, 0, 1, 0, 0, 0},
+        {"127.00.0.1", MIERU_ADDR_DOMAIN, 0, 1, 0, 1, 1},
+        {"127..0.1", MIERU_ADDR_DOMAIN, 0, 1, 0, 0, 0},
+        {"127..0.1", MIERU_ADDR_DOMAIN, 0, 1, 0, 1, 1},
+        {"127..0.1", MIERU_ADDR_DOMAIN, 0, 1, 1, 0, 0},
+        {"010.0.0.1", MIERU_ADDR_DOMAIN, 0, 1, 0, 0, 0},
+        {"010.0.0.1", MIERU_ADDR_DOMAIN, 0, 1, 1, 0, 1},
+        {"010.0.0.1", MIERU_ADDR_DOMAIN, 0, 1, 0, 1, 0},
+        {"::1%", MIERU_ADDR_DOMAIN, 0, 1, 0, 0, 1},
+        {"::1%a%b", MIERU_ADDR_DOMAIN, 0, 1, 0, 0, 1}
     };
     size_t i;
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
@@ -4082,6 +4985,17 @@ int main(void) {
     test_udp_off_and_errors();
     test_udp_backpressure_and_cleanup();
     test_udp_binding_and_multiple_sessions();
+    test_udp_close_after_disorder();
+    test_udp_close_waits_upbuf_flush();
+    test_udp_error_close_drops_upbuf();
+    test_udp_async_connect_error_drops_upbuf();
+    test_udp_backpressure_close_zero_payload_drain();
+    test_udp_same_sid_drain_isolation();
+    test_udp_drain_timeout();
+    test_udp_open_emit_error_discards_tail();
+    test_udp_uapp_alloc_failure_cleanup();
+    test_udp_discard_unread_sweep();
+    test_udp_arm_skips_proto_closed_socks_deadline();
     /* 行缓冲：崩溃时保留到崩溃点为止的全部断言输出，便于定位。 */
     setvbuf(stdout, NULL, _IOLBF, 0);
 
@@ -4090,6 +5004,7 @@ int main(void) {
     test_conf_users();
     test_conf_user_errors();
     test_conf_mtu();
+    test_conf_tcp_idle_timeout();
     test_conf_egress();
     test_conf_disabled_wipes_password();
     test_conf_password_plaintext_wiped();
@@ -4127,6 +5042,7 @@ int main(void) {
     test_dp_downstream_read_reg_fail();
     test_dp_downstream_write_reg_fail();
     test_dp_tick();
+    test_tcp_idle_timeout_runtime();
 
     if (failures != 0) {
         printf("FAILED: %d check(s)\n", failures);

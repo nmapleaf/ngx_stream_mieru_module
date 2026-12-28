@@ -791,11 +791,29 @@ static void test_ip_precheck_helpers(void) {
         {"::ffff:10.0.0.1", MIERU_IP_PRIVATE}, {"::ffff:169.254.1.1", MIERU_IP_PUBLIC},
         {"::", MIERU_IP_PUBLIC}, {"0.0.0.0", MIERU_IP_PUBLIC}
     };
-    static const char *const names[] = {
-        "localhost", "localhost4", "localhost.localdomain", "localhost4.localdomain4",
-        "localhost6", "ip6-localhost", "ip6-loopback", "localhost6.localdomain6",
-        "LocalHost", "localhost.", "mylocalhost", "localhost\0evil"
+    static const struct {
+        const char *name;
+        size_t len;
+        int hit;
+        int v4;
+    } names[] = {
+        {"localhost", 0, 1, 1},
+        {"localhost4", 0, 1, 1},
+        {"localhost.localdomain", 0, 1, 1},
+        {"localhost4.localdomain4", 0, 1, 1},
+        {"localhost6", 0, 1, 0},
+        {"ip6-localhost", 0, 1, 0},
+        {"ip6-loopback", 0, 1, 0},
+        {"localhost6.localdomain6", 0, 1, 0},
+        {"LocalHost", 0, 1, 1},
+        {"localhost.", 0, 1, 1},
+        {"LOCALHOST.", 0, 1, 1},
+        {"IP6-LOCALHOST.", 0, 1, 0},
+        {"localhost..", 0, 0, 0},
+        {"mylocalhost", 0, 0, 0},
+        {"localhost\0evil", 14, 0, 0}
     };
+    static char long_host[MIERU_DNS_NAME_MAX + 1];
     uint8_t ip[16], want[16];
     size_t i, len;
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
@@ -809,12 +827,14 @@ static void test_ip_precheck_helpers(void) {
     for (i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
         len = 99;
         memset(ip, 0xab, sizeof(ip));
-        check_int(names[i], mieru_egress_wellknown_local((const uint8_t *) names[i],
-                    i == 11 ? 14 : strlen(names[i]), ip, &len), i < 8);
-        if (i < 8) {
-            check_size("local mapped length", len, i < 4 ? 4 : 16);
+        check_int(names[i].name, mieru_egress_wellknown_local(
+                    (const uint8_t *) names[i].name,
+                    names[i].len != 0 ? names[i].len : strlen(names[i].name),
+                    ip, &len), names[i].hit);
+        if (names[i].hit) {
+            check_size("local mapped length", len, names[i].v4 ? 4 : 16);
             memset(want, 0, sizeof(want));
-            if (i < 4) want[0] = 127;
+            if (names[i].v4) want[0] = 127;
             want[len - 1] = 1;
             check_bytes("local mapped bytes", ip, want, len);
         } else {
@@ -822,6 +842,14 @@ static void test_ip_precheck_helpers(void) {
             check_int("local miss leaves buffer", ip[0], 0xab);
         }
     }
+    memset(long_host, 'a', sizeof(long_host));
+    len = 99;
+    check_int("local NULL host", mieru_egress_wellknown_local(
+                NULL, 9, ip, &len), 0);
+    check_int("local empty host", mieru_egress_wellknown_local(
+                (const uint8_t *) "localhost", 0, ip, &len), 0);
+    check_int("local overlong host", mieru_egress_wellknown_local(
+                (const uint8_t *) long_host, sizeof(long_host), ip, &len), 0);
 }
 
 int main(void) {

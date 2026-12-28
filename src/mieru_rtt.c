@@ -25,7 +25,7 @@
 void
 mieru_rtt_init(mieru_rtt_t *r)
 {
-    *r = (mieru_rtt_t) { .rto_multiplier = 1.5,
+    *r = (mieru_rtt_t) { .rto_multiplier = 1.0,
                          .max_ack_delay_us = 1000 }; /* session.go:182-183 */
 }
 

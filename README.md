@@ -83,6 +83,7 @@ stream {
 | `mieru_egress_deny cidr\|domain <value>` | server | — | Egress deny rule (repeatable) |
 | `mieru_egress_default allow\|deny` | server | `allow` | Default egress action |
 | `mieru_allow_loopback_destination on\|off` | server | `off` | Allow loopback targets through precheck |
+| `mieru_tcp_idle_timeout <time>` | stream, server | `0` | Close idle TCP downstream connections; `0` disables, nonzero minimum `60s` |
 
 ## Client Configuration
 

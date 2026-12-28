@@ -473,8 +473,14 @@ static void test_dispatch_and_migration(void)
     assert(cache_lookup(f.pk, key, 4, ids) == 1 && ids[0] == 3);
     sent = f.cap.sends;
     n.protocol = 4;
-    assert(inject(&f, &n, moved, 5000000) == 0);
-    assert(f.cap.sends == sent);
+    assert(inject(&f, &n, moved, 5000000) == 1);
+    assert(f.cap.sends > sent);
+    assert(!mieru_packet_decode_seg(&f.blocks[3], f.cap.wire, f.cap.len,
+                                    MINUTE, &decoded));
+    assert(decoded.protocol == 5 && decoded.session_id == 900);
+    assert(decoded.seq == 0 && !decoded.status_code && !decoded.payload_len);
+    free(decoded.payload);
+    sent = f.cap.sends;
     /* Wrong direction is rejected for discovery, before new-session cache record. */
     const uint8_t wrong[] = {3, 7, 9, 11};
     for (size_t i = 0; i < sizeof(wrong); i++) {
@@ -778,13 +784,20 @@ static void test_addresses_and_sweep(void)
     mieru_useg_node_t ack = node(8, 3, &f.blocks[0]);
     assert(inject(&f, &ack, a, 30000000) == 1);
     mieru_usession_t *closed_session = mieru_packet_session(f.pk, 1);
-    mieru_useg_node_t close = node(5, 1, &f.blocks[0]);
+    mieru_useg_node_t close = node(4, 1, &f.blocks[0]);
     assert(inject(&f, &close, a, 30000000) == 1);
     assert(mieru_usession_state(closed_session) == MIERU_USESSION_CLOSED);
     assert(f.cap.closed_count == 1);
+    assert(mieru_usession_has_unread(closed_session));
     size_t sent = f.cap.sends;
     mieru_packet_sweep(f.pk, 60000000);
     assert(f.cap.closed_count == 1 && f.cap.sends == sent);
+    assert(mieru_packet_session(f.pk, 1));
+    assert(mieru_packet_session_count(f.pk) == 3);
+    uint8_t unread_byte = 0;
+    assert(mieru_usession_read(closed_session, &unread_byte, 1) == 0);
+    assert(!mieru_usession_has_unread(closed_session));
+    mieru_packet_sweep(f.pk, 60000000);
     assert(!mieru_packet_session(f.pk, 1));
     assert(mieru_packet_session_count(f.pk) == 2); /* strict > not >= */
     mieru_packet_sweep(f.pk, 60000001);
@@ -977,6 +990,9 @@ static void test_output_failure(void)
     assert(inject(&f, &n, address(1, 80), 0) == 1);
     mieru_packet_advance(f.pk, 0, WALL);
     assert(mieru_usession_state(mieru_packet_session(f.pk, 1)) == MIERU_USESSION_CLOSED);
+    uint8_t unread = 0;
+    assert(mieru_usession_read(mieru_packet_session(f.pk, 1), &unread, 1) == 0);
+    assert(!mieru_usession_has_unread(mieru_packet_session(f.pk, 1)));
     mieru_packet_sweep(f.pk, 0);
     assert(!mieru_packet_session_count(f.pk));
     fixture_free(&f);
@@ -994,6 +1010,8 @@ static void test_output_failure(void)
     assert(inject(&f, &n, address(1, 80), 1) == 0);
     assert(f.cap.sends > sent && f.cap.closed_count == 1);
     assert(mieru_usession_state(mieru_packet_session(f.pk, 1)) == MIERU_USESSION_CLOSED);
+    assert(mieru_usession_read(mieru_packet_session(f.pk, 1), &unread, 1) == 0);
+    assert(!mieru_usession_has_unread(mieru_packet_session(f.pk, 1)));
     mieru_packet_sweep(f.pk, 1);
     assert(!mieru_packet_session_count(f.pk) && f.cap.closed_count == 1);
     fixture_free(&f);
@@ -1312,6 +1330,76 @@ static int emit_server_packets(const char *path)
     return 0;
 }
 
+static void test_close_response_replay(void)
+{
+    fixture_t f;
+    fixture_init(&f);
+    mieru_packet_addr_t a = address(1, 4000);
+    mieru_useg_node_t open = node(2, 7, &f.blocks[0]);
+    assert(inject(&f, &open, a, 0) == 1);
+    mieru_usession_t *s = mieru_packet_session(f.pk, 7);
+    assert(s != NULL && mieru_usession_state(s) == MIERU_USESSION_ESTABLISHED);
+    uint32_t next_before_close = mieru_usession_next_send(s);
+    mieru_useg_node_t close = node(4, 7, &f.blocks[0]);
+    close.seq = 0;
+    assert(inject(&f, &close, a, 1000000) == 1);
+    assert(mieru_usession_state(s) == MIERU_USESSION_CLOSED);
+    assert(f.cap.closed_count == 1);
+    uint32_t closed_next = mieru_usession_next_send(s);
+    assert(closed_next == next_before_close + 1);
+    assert(f.cap.sends >= 1);
+    mieru_useg_node_t decoded;
+    assert(!mieru_packet_decode_seg(&f.blocks[0], f.cap.wire, f.cap.len,
+                                    MINUTE, &decoded));
+    assert(decoded.protocol == 5 && decoded.session_id == 7);
+    assert(decoded.seq == next_before_close && !decoded.status_code);
+    free(decoded.payload);
+    size_t sent = f.cap.sends;
+    assert(inject(&f, &close, a, 2000000) == 1);
+    assert(f.cap.sends == sent + 1 && f.cap.closed_count == 1);
+    assert(mieru_usession_next_send(s) == closed_next);
+    assert(!mieru_packet_decode_seg(&f.blocks[0], f.cap.wire, f.cap.len,
+                                    MINUTE, &decoded));
+    assert(decoded.protocol == 5 && decoded.session_id == 7);
+    assert(decoded.seq == closed_next && !decoded.status_code);
+    free(decoded.payload);
+    uint8_t salts[3][32], cred[32], alt_key[32];
+    mieru_cipher_t alt = {0};
+    mieru_time_salts(WALL, salts);
+    memset(cred, 1, sizeof(cred));
+    mieru_derive_key(cred, salts[0], alt_key);
+    assert(!mieru_cipher_init(&alt, alt_key, "user0"));
+    mieru_useg_node_t alt_close = node(4, 7, &alt);
+    alt_close.seq = 0;
+    sent = f.cap.sends;
+    assert(inject(&f, &alt_close, a, 2500000) == 1);
+    assert(f.cap.sends == sent + 1 && f.cap.closed_count == 1);
+    assert(!mieru_packet_decode_seg(&alt, f.cap.wire, f.cap.len,
+                                    MINUTE, &decoded));
+    assert(decoded.protocol == 5 && decoded.session_id == 7);
+    assert(decoded.seq == closed_next && !decoded.status_code);
+    free(decoded.payload);
+    mieru_cipher_clean(&alt);
+    uint8_t unread = 0;
+    assert(mieru_usession_read(s, &unread, 1) == 0);
+    assert(!mieru_usession_has_unread(s));
+    mieru_packet_sweep(f.pk, 3000000);
+    assert(mieru_packet_session_count(f.pk) == 0);
+    sent = f.cap.sends;
+    assert(inject(&f, &close, a, 4000000) == 1);
+    assert(f.cap.sends == sent + 1 && f.cap.closed_count == 1);
+    assert(!mieru_packet_decode_seg(&f.blocks[0], f.cap.wire, f.cap.len,
+                                    MINUTE, &decoded));
+    assert(decoded.protocol == 5 && decoded.session_id == 7);
+    assert(decoded.seq == 0 && !decoded.status_code);
+    free(decoded.payload);
+    sent = f.cap.sends;
+    mieru_useg_node_t resp = node(5, 7, &f.blocks[0]);
+    assert(inject(&f, &resp, a, 5000000) == 0);
+    assert(f.cap.sends == sent && f.cap.closed_count == 1);
+    fixture_free(&f);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 4 && !strcmp(argv[1], "--identity-case")) {
@@ -1336,6 +1424,7 @@ int main(int argc, char **argv)
     test_low_entropy_output_and_helpers();
     test_allocation_failures();
     test_output_failure();
+    test_close_response_replay();
     puts("packet: 13 suites passed (codec, padding, LE, dispatch, identity, replay, cache, migration, sweep, output)");
     return 0;
 }

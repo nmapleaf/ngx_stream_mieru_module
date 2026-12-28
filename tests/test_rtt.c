@@ -9,7 +9,7 @@ int main(void)
     mieru_rtt_init(&r);
     assert(!r.has_measurement && r.min_rtt_us == 0);
     assert(r.latest_rtt_us == 0 && r.smoothed_rtt_us == 0 && r.mean_dev_us == 0);
-    assert(r.rto_multiplier == 1.5 && r.max_ack_delay_us == 1000);
+    assert(r.rto_multiplier == 1.0 && r.max_ack_delay_us == 1000);
     assert(mieru_rtt_rto_us(&r) == 2000000);
     mieru_rtt_update(&r, 0);
     mieru_rtt_update(&r, -1);
@@ -20,11 +20,11 @@ int main(void)
     assert(r.has_measurement);
     assert(r.min_rtt_us == 300000 && r.latest_rtt_us == 300000);
     assert(r.smoothed_rtt_us == 300000 && r.mean_dev_us == 150000);
-    assert(mieru_rtt_rto_us(&r) == 1351500);
+    assert(mieru_rtt_rto_us(&r) == 901000);
     mieru_rtt_update(&r, 200000);
     assert(r.min_rtt_us == 200000 && r.latest_rtt_us == 200000);
     assert(r.smoothed_rtt_us == 287500 && r.mean_dev_us == 137500);
-    assert(mieru_rtt_rto_us(&r) == 1257750);
+    assert(mieru_rtt_rto_us(&r) == 838500);
     mieru_rtt_update(&r, 0);
     mieru_rtt_update(&r, -100);
     mieru_rtt_update(&r, INT64_MAX);
@@ -40,7 +40,7 @@ int main(void)
     assert(r.mean_dev_us == 50);
     mieru_rtt_update(&r, 202);
     assert(r.smoothed_rtt_us == 113 && r.mean_dev_us == 62);
-    assert(mieru_rtt_rto_us(&r) == 16669);
+    assert(mieru_rtt_rto_us(&r) == 11113);
     /* Above float32's exact integer range: a double EWMA gives 16777217. */
     mieru_rtt_init(&r);
     mieru_rtt_update(&r, 16777217);

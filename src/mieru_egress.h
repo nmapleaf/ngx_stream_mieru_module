@@ -94,8 +94,9 @@ typedef enum { MIERU_IP_PUBLIC, MIERU_IP_PRIVATE, MIERU_IP_LOOPBACK } mieru_ip_c
 /* len 4/16; other lengths (or NULL) classify as PUBLIC. IPv4-mapped IPv6
  * is classified as IPv4, matching Go net.IP. */
 mieru_ip_class_t mieru_egress_ip_classify(const uint8_t *ip, size_t len);
-/* Exact case-sensitive bytes; returns 1 on match, fills 4/16 mapped bytes.
- * Returns 0 on miss without changing outputs. No DNS lookup. */
+/* ASCII case-insensitive after stripping exactly one trailing '.'; returns
+ * 1 on match, fills 4/16 mapped bytes. Returns 0 on miss without changing
+ * outputs. No DNS lookup. */
 int mieru_egress_wellknown_local(const uint8_t *host, size_t host_len,
                                  uint8_t *mapped, size_t *mapped_len);
 

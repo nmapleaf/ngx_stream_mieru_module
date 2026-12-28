@@ -450,6 +450,7 @@ static inline ngx_int_t ngx_atoi(u_char *line, size_t n) {
 #define NGX_CONF_UNSET_UINT  (ngx_uint_t) -1
 #define NGX_CONF_UNSET_SIZE  (size_t) -1
 #define NGX_CONF_UNSET_MSEC  (ngx_msec_t) -1
+#define NGX_MAX_INT_T_VALUE  INTPTR_MAX
 
 #define NGX_CONF_OK   NULL
 #define NGX_CONF_ERROR (void *) -1
@@ -469,6 +470,8 @@ struct ngx_conf_s {
 
 char *ngx_conf_set_flag_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 char *ngx_conf_set_size_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+char *ngx_conf_set_msec_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+in_addr_t ngx_inet_addr(u_char *text, size_t len);
 
 #define ngx_conf_merge_value(conf, prev, default)                           \
     if (conf == NGX_CONF_UNSET) {                                           \
@@ -478,6 +481,11 @@ char *ngx_conf_set_size_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 #define ngx_conf_merge_size_value(conf, prev, default)                      \
     if (conf == NGX_CONF_UNSET_SIZE) {                                      \
         conf = (prev == NGX_CONF_UNSET_SIZE) ? default : prev;              \
+    }
+
+#define ngx_conf_merge_msec_value(conf, prev, default)                      \
+    if (conf == NGX_CONF_UNSET_MSEC) {                                      \
+        conf = (prev == NGX_CONF_UNSET_MSEC) ? default : prev;              \
     }
 
 /* ---- misc ---- */

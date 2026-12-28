@@ -130,6 +130,13 @@ static ngx_command_t ngx_stream_mieru_commands[] = {
       offsetof(ngx_stream_mieru_srv_conf_t, user_hint_mandatory),
       NULL },
 
+    { ngx_string("mieru_tcp_idle_timeout"),
+      NGX_STREAM_MAIN_CONF|NGX_STREAM_SRV_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_msec_slot,
+      NGX_STREAM_SRV_CONF_OFFSET,
+      offsetof(ngx_stream_mieru_srv_conf_t, tcp_idle_timeout),
+      NULL },
+
     { ngx_string("mieru_egress_deny"),
       NGX_STREAM_SRV_CONF|NGX_CONF_TAKE2,
       ngx_stream_mieru_egress_deny,
@@ -233,6 +240,7 @@ ngx_stream_mieru_create_srv_conf(ngx_conf_t *cf)
     conf->mtu = NGX_CONF_UNSET_SIZE;
     conf->allow_loopback_destination = NGX_CONF_UNSET;
     conf->user_hint_mandatory = NGX_CONF_UNSET;
+    conf->tcp_idle_timeout = NGX_CONF_UNSET_MSEC;
     conf->egress_default = NGX_CONF_UNSET;
     conf->users = NULL;
     conf->egress_deny = NULL;
@@ -533,6 +541,8 @@ ngx_stream_mieru_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_size_value(conf->mtu, prev->mtu, 1400);
     ngx_conf_merge_value(conf->user_hint_mandatory,
                          prev->user_hint_mandatory, 0);
+    ngx_conf_merge_msec_value(conf->tcp_idle_timeout,
+                              prev->tcp_idle_timeout, 0);
     if (conf->egress_default == NGX_CONF_UNSET) {
         conf->egress_default = prev->egress_default == NGX_CONF_UNSET
                                    ? 0
@@ -548,6 +558,12 @@ ngx_stream_mieru_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
     if (conf->mtu == 0 || conf->mtu > 65535) {
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                            "mieru_mtu must be between 1 and 65535");
+        return NGX_CONF_ERROR;
+    }
+
+    if (conf->tcp_idle_timeout > 0 && conf->tcp_idle_timeout < 60000) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "mieru_tcp_idle_timeout must be 0 or at least 60s");
         return NGX_CONF_ERROR;
     }
 
@@ -1006,6 +1022,7 @@ ngx_stream_mieru_content_handler(ngx_stream_session_t *s)
     conn->s = s;
     conn->c = c;
     conn->conf = mscf;
+    conn->last_activity_ms = ngx_stream_mieru_monotonic_ms();
 
     ngx_memzero(&handler, sizeof(handler));
     handler.on_admit_session = ngx_stream_mieru_on_admit_session;
@@ -1035,6 +1052,7 @@ ngx_stream_mieru_content_handler(ngx_stream_session_t *s)
         } else {
             int rc;
 
+            conn->last_activity_ms = ngx_stream_mieru_monotonic_ms();
             rc = mieru_mux_input(conn->mux, c->buffer->pos,
                                  c->buffer->last - c->buffer->pos);
             c->buffer->last = c->buffer->pos;
@@ -1167,6 +1185,7 @@ ngx_stream_mieru_down_flush(ngx_stream_mieru_conn_t *conn)
         n = c->send(c, conn->down_buf + conn->down_sent,
                     conn->down_len - conn->down_sent);
         if (n > 0) {
+            conn->last_activity_ms = ngx_stream_mieru_monotonic_ms();
             conn->down_sent += (size_t) n;
             continue;
         }
@@ -1223,6 +1242,7 @@ ngx_stream_mieru_downstream_read(ngx_event_t *rev)
             conn->closing = 1;
             break;
         }
+        conn->last_activity_ms = ngx_stream_mieru_monotonic_ms();
 
         rc = mieru_mux_input(conn->mux, buf, (size_t) n);
         if (rc != MIERU_MUX_OK || mieru_mux_failed(conn->mux) ||
@@ -1284,12 +1304,22 @@ static void
 ngx_stream_mieru_tick_handler(ngx_event_t *ev)
 {
     ngx_stream_mieru_conn_t *conn = ev->data;
+    uint64_t now_ms;
 
     if (conn->finalized) {
         return;
     }
+    now_ms = ngx_stream_mieru_monotonic_ms();
+    if (!conn->closing && conn->conf->tcp_idle_timeout > 0 &&
+        now_ms - conn->last_activity_ms >=
+            (uint64_t) conn->conf->tcp_idle_timeout)
+    {
+        ngx_log_error(NGX_LOG_INFO, conn->c->log, 0,
+                      "mieru: TCP downstream idle timeout, closing connection");
+        conn->closing = 1;
+    }
     if (!conn->closing) {
-        (void) mieru_mux_tick(conn->mux, ngx_stream_mieru_monotonic_ms());
+        (void) mieru_mux_tick(conn->mux, now_ms);
         if (mieru_mux_failed(conn->mux)) {
             conn->closing = 1;
         }

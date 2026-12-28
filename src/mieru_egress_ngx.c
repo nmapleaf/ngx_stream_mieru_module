@@ -21,6 +21,8 @@
  */
 #include "ngx_stream_mieru_module.h"
 
+#define NGX_STREAM_MIERU_UDP_DRAIN_TIMEOUT_US INT64_C(15000000)
+
 static ngx_stream_mieru_usess_t *ngx_stream_mieru_find_usess(
     ngx_stream_mieru_conn_t *conn, uint32_t sid);
 static void ngx_stream_mieru_close_usess(ngx_stream_mieru_usess_t *usess);
@@ -42,7 +44,7 @@ ngx_stream_mieru_find_usess(ngx_stream_mieru_conn_t *conn, uint32_t sid)
     ngx_stream_mieru_usess_t *usess;
 
     for (usess = conn->usess_head; usess != NULL; usess = usess->next) {
-        if (usess->sid == sid) {
+        if (!usess->close_after_flush && usess->sid == sid) {
             return usess;
         }
     }
@@ -98,6 +100,12 @@ ngx_stream_mieru_usess_fail(ngx_stream_mieru_usess_t *usess)
     ngx_stream_mieru_conn_t *conn = usess->conn;
     uint32_t sid = usess->sid;
 
+    if (usess->close_after_flush) {
+        ngx_stream_mieru_close_usess(usess);
+        ngx_stream_mieru_egress_resume_downstream(conn);
+        return;
+    }
+
     if (conn->c->type == SOCK_DGRAM) {
         ngx_stream_mieru_udp_close(conn, sid, 1);
     } else {
@@ -127,6 +135,67 @@ ngx_stream_mieru_egress_close_all(ngx_stream_mieru_conn_t *conn)
     while (conn->usess_head != NULL) {
         ngx_stream_mieru_close_usess(conn->usess_head);
     }
+}
+
+void
+ngx_stream_mieru_egress_finish_udp(ngx_stream_mieru_conn_t *conn,
+                                   uint32_t sid, int64_t now_us)
+{
+    ngx_stream_mieru_usess_t *usess;
+
+    usess = ngx_stream_mieru_find_usess(conn, sid);
+    if (usess == NULL) {
+        return;
+    }
+    if (usess->up_sent < usess->up_len) {
+        usess->close_after_flush = 1;
+        usess->drain_deadline_us =
+            now_us > INT64_MAX - NGX_STREAM_MIERU_UDP_DRAIN_TIMEOUT_US
+                ? INT64_MAX
+                : now_us + NGX_STREAM_MIERU_UDP_DRAIN_TIMEOUT_US;
+        if (usess->pc.connection != NULL &&
+            usess->pc.connection->read->active) {
+            (void) ngx_del_event(usess->pc.connection->read,
+                                 NGX_READ_EVENT, 0);
+        }
+        return;
+    }
+    ngx_stream_mieru_close_usess(usess);
+}
+
+void
+ngx_stream_mieru_egress_sweep_udp(ngx_stream_mieru_conn_t *conn,
+                                  int64_t now_us)
+{
+    ngx_stream_mieru_usess_t *usess, *next;
+    int closed_any = 0;
+
+    for (usess = conn->usess_head; usess != NULL; usess = next) {
+        next = usess->next;
+        if (usess->close_after_flush &&
+            now_us >= usess->drain_deadline_us) {
+            ngx_stream_mieru_close_usess(usess);
+            closed_any = 1;
+        }
+    }
+    if (closed_any) {
+        ngx_stream_mieru_egress_resume_downstream(conn);
+    }
+}
+
+int64_t
+ngx_stream_mieru_egress_next_deadline_us(const ngx_stream_mieru_conn_t *conn)
+{
+    const ngx_stream_mieru_usess_t *usess;
+    int64_t next = INT64_MAX;
+
+    for (usess = conn->usess_head; usess != NULL; usess = usess->next) {
+        if (usess->close_after_flush &&
+            usess->drain_deadline_us < next) {
+            next = usess->drain_deadline_us;
+        }
+    }
+    return next;
 }
 
 /* 客户端 → upstream 待发队列追加。返回 0 / -1 (NOMEM) / -2 (超硬上限)。 */
@@ -267,6 +336,9 @@ ngx_stream_mieru_egress_pump(ngx_stream_mieru_conn_t *conn)
     for (usess = conn->usess_head; usess != NULL; usess = usess->next) {
         ngx_connection_t *pc = usess->pc.connection;
 
+        if (usess->close_after_flush) {
+            continue;
+        }
         if (usess->connected && pc != NULL && usess->udp_paused &&
             !ngx_stream_mieru_udp_blocked(conn, usess->sid)) {
             if (ngx_handle_read_event(pc->read, 0) != NGX_OK) {
@@ -482,6 +554,24 @@ ngx_stream_mieru_connect_complete(ngx_stream_mieru_usess_t *usess)
     c->read->handler = ngx_stream_mieru_upstream_read;
     c->write->handler = ngx_stream_mieru_upstream_write;
 
+    if (usess->close_after_flush) {
+        if (c->read->active &&
+            ngx_del_event(c->read, NGX_READ_EVENT, 0) != NGX_OK)
+        {
+            ngx_stream_mieru_usess_fail(usess);
+            return;
+        }
+        if (ngx_stream_mieru_up_flush(usess) == NGX_ERROR) {
+            ngx_stream_mieru_usess_fail(usess);
+            return;
+        }
+        if (usess->up_sent == usess->up_len) {
+            ngx_stream_mieru_close_usess(usess);
+            ngx_stream_mieru_udp_resume(conn);
+        }
+        return;
+    }
+
     /* mieru_mux_session_upstream_result 会同步重入 notify_session：若 open
      * payload 在 SOCKS 请求后还有剩余数据（mieru_session.c append_delivered），
      * notify 会在此调用栈内回调 on_session_data → egress_session_data →
@@ -522,8 +612,20 @@ ngx_stream_mieru_connect_complete(ngx_stream_mieru_usess_t *usess)
     if (usess == NULL) {
         return;
     }
+    if (conn->c->type == SOCK_DGRAM && !usess->close_after_flush &&
+        ngx_stream_mieru_udp_errored(conn, sid))
+    {
+        ngx_stream_mieru_close_usess(usess);
+        ngx_stream_mieru_udp_resume(conn);
+        return;
+    }
     if (ngx_stream_mieru_up_flush(usess) == NGX_ERROR) {
         ngx_stream_mieru_usess_fail(usess);
+        return;
+    }
+    if (usess->close_after_flush && usess->up_sent == usess->up_len) {
+        ngx_stream_mieru_close_usess(usess);
+        ngx_stream_mieru_udp_resume(conn);
         return;
     }
     ngx_stream_mieru_egress_resume_downstream(conn);
@@ -628,6 +730,7 @@ ngx_stream_mieru_egress_precheck(ngx_stream_mieru_conn_t *conn,
     uint8_t ip[16];
     size_t ip_len = 0, name_len;
     char host_z[256];
+    int parsed;
     mieru_ip_class_t cls;
     ngx_stream_mieru_user_pair_t *pairs;
     ngx_uint_t i;
@@ -642,11 +745,40 @@ ngx_stream_mieru_egress_precheck(ngx_stream_mieru_conn_t *conn,
             memchr(req->host, '\0', req->host_len) != NULL) return 0;
         memcpy(host_z, req->host, req->host_len);
         host_z[req->host_len] = '\0';
+        if (req->atyp == MIERU_ADDR_DOMAIN && req->host_len > 1 &&
+            host_z[req->host_len - 1] == '.') {
+            host_z[req->host_len - 1] = '\0';
+        }
+        parsed = 0;
         if ((req->atyp == MIERU_ADDR_IPV4 || req->atyp == MIERU_ADDR_DOMAIN) &&
-            inet_pton(AF_INET, host_z, ip) == 1) ip_len = 4;
-        else if ((req->atyp == MIERU_ADDR_IPV6 || req->atyp == MIERU_ADDR_DOMAIN) &&
-                 inet_pton(AF_INET6, host_z, ip) == 1) ip_len = 16;
-        else return 0;
+            inet_pton(AF_INET, host_z, ip) == 1) {
+            ip_len = 4;
+            parsed = 1;
+        }
+        else if (req->atyp == MIERU_ADDR_IPV6 || req->atyp == MIERU_ADDR_DOMAIN) {
+            char *parse = host_z;
+            if (req->atyp == MIERU_ADDR_DOMAIN) {
+                char *pct = strchr(host_z, '%');
+                if (pct != NULL && pct != host_z && pct[1] != '\0' &&
+                    strchr(pct + 1, '%') == NULL) {
+                    *pct = '\0';
+                }
+            }
+            if (inet_pton(AF_INET6, parse, ip) == 1) {
+                ip_len = 16;
+                parsed = 1;
+            }
+        }
+        if (!parsed && req->atyp == MIERU_ADDR_DOMAIN) {
+            in_addr_t addr = ngx_inet_addr((u_char *) req->host,
+                                           req->host_len);
+            if (addr != INADDR_NONE) {
+                memcpy(ip, &addr, 4);
+                ip_len = 4;
+                parsed = 1;
+            }
+        }
+        if (!parsed) return 0;
     }
     cls = mieru_egress_ip_classify(ip, ip_len);
     if (cls == MIERU_IP_PUBLIC) return 0;
@@ -840,6 +972,12 @@ ngx_stream_mieru_upstream_read(ngx_event_t *rev)
     if (conn->closing || rev->timedout) {
         return;
     }
+    if (usess->close_after_flush) {
+        if (rev->active) {
+            (void) ngx_del_event(rev, NGX_READ_EVENT, 0);
+        }
+        return;
+    }
 
     for (;;) {
         ssize_t n;
@@ -900,6 +1038,13 @@ ngx_stream_mieru_upstream_read(ngx_event_t *rev)
              : mieru_mux_session_write(conn->mux, usess->sid, buf,
                                          (size_t) n, NULL, &zero);
         if (rc == MIERU_MUX_DROPPED) {
+            if (conn->c->type == SOCK_DGRAM && !usess->close_after_flush &&
+                ngx_stream_mieru_udp_errored(conn, usess->sid))
+            {
+                ngx_stream_mieru_close_usess(usess);
+                ngx_stream_mieru_udp_resume(conn);
+                return;
+            }
             continue;   /* 会话关闭中：丢弃 */
         }
         if (rc != MIERU_MUX_OK) {
@@ -932,6 +1077,7 @@ ngx_stream_mieru_upstream_write(ngx_event_t *wev)
 {
     ngx_connection_t *pc;
     ngx_stream_mieru_usess_t *usess;
+    ngx_stream_mieru_conn_t *conn;
 
     pc = wev->data;
     usess = pc->data;
@@ -939,11 +1085,24 @@ ngx_stream_mieru_upstream_write(ngx_event_t *wev)
         return;
     }
 
-    if (usess->conn->closing || wev->timedout) {
+    conn = usess->conn;
+    if (conn->closing || wev->timedout) {
+        return;
+    }
+    if (conn->c->type == SOCK_DGRAM && !usess->close_after_flush &&
+        ngx_stream_mieru_udp_errored(conn, usess->sid))
+    {
+        ngx_stream_mieru_close_usess(usess);
+        ngx_stream_mieru_udp_resume(conn);
         return;
     }
     if (ngx_stream_mieru_up_flush(usess) == NGX_ERROR) {
         ngx_stream_mieru_usess_fail(usess);
+        return;
+    }
+    if (usess->close_after_flush && usess->up_sent == usess->up_len) {
+        ngx_stream_mieru_close_usess(usess);
+        ngx_stream_mieru_udp_resume(conn);
         return;
     }
     ngx_stream_mieru_egress_resume_downstream(usess->conn);

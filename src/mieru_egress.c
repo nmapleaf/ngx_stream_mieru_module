@@ -32,16 +32,23 @@ mieru_ip_class_t mieru_egress_ip_classify(const uint8_t *ip, size_t len) {
     return MIERU_IP_PUBLIC;
 }
 
+static size_t normalize_name(const char *in, size_t len, char *out);
+
 int mieru_egress_wellknown_local(const uint8_t *host, size_t host_len,
                                  uint8_t *mapped, size_t *mapped_len) {
     static const char *const names[] = {
         "localhost", "localhost4", "localhost.localdomain", "localhost4.localdomain4",
         "localhost6", "ip6-localhost", "ip6-loopback", "localhost6.localdomain6"
     };
+    char norm[MIERU_DNS_NAME_MAX + 1];
+    size_t nlen;
     size_t i;
     if (!host || !mapped || !mapped_len) return 0;
+    if (host_len == 0 || host_len > MIERU_DNS_NAME_MAX ||
+        memchr(host, '\0', host_len) != NULL) return 0;
+    nlen = normalize_name((const char *) host, host_len, norm);
     for (i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-        if (host_len != strlen(names[i]) || memcmp(host, names[i], host_len)) continue;
+        if (nlen != strlen(names[i]) || memcmp(norm, names[i], nlen)) continue;
         *mapped_len = i < 4 ? 4 : 16;
         memset(mapped, 0, *mapped_len);
         if (i < 4) mapped[0] = 127;

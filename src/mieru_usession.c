@@ -4,11 +4,20 @@
 #include "mieru_rtt.h"
 #include "mieru_cubic.h"
 #include "mieru_segment.h"
+#include "mieru_session.h"
 #include <stdlib.h>
 #include <string.h>
 
 #define CAPACITY 4096U
-#define MAX_BACKOFF_US INT64_C(10000000)
+#define MAX_BACKOFF_US INT64_C(5000000)
+#define CLOSE_REQUEST_TX_LIMIT 3
+#define CLOSE_DATA_TX_LIMIT 3
+#define CLOSE_DRAIN_STALL_US INT64_C(3000000)
+#define REMOTE_CLOSE_GRACE_MIN_US INT64_C(100000)
+#define REMOTE_CLOSE_GRACE_DEFAULT_US INT64_C(500000)
+#define REMOTE_CLOSE_GRACE_MAX_US INT64_C(1000000)
+enum { REMOTE_CLOSE_NONE = 0, REMOTE_CLOSE_PENDING = 1,
+       REMOTE_CLOSE_DONE = 2 };
 struct mieru_usession {
     mieru_useg_tree_t *send_queue, *send_buf, *recv_buf, *recv_queue;
     mieru_useg_node_t *unread;
@@ -18,7 +27,16 @@ struct mieru_usession {
     mieru_cubic_t cubic;
     uint32_t id, next_send, next_recv, last_send, remote_window;
     int state, mtu, ack_on_data, jitter_ms, closing, client_use_low_entropy;
-    int64_t last_rx_us, last_tx_us, next_retransmission_us, close_flush_deadline;
+    int64_t last_rx_us, last_tx_us, next_retransmission_us;
+    int has_close_req_seq, close_req_sent;
+    uint8_t close_status;
+    uint32_t close_req_seq;
+    int64_t last_close_progress_us;
+    int remote_close_state;
+    uint8_t remote_close_status;
+    uint8_t remote_close_paused;
+    uint32_t remote_close_seq;
+    int64_t remote_close_deadline_us;
 };
 
 /* Saturation only outside Go's ordinary clock domain. No signed overflow
@@ -58,6 +76,20 @@ static mieru_useg_node_t control(mieru_usession_t *s, uint8_t p)
 {
     mieru_useg_node_t n = { .session_id = s->id, .protocol = p,
                             .seq = s->next_send++ };
+    return n;
+}
+static mieru_useg_node_t close_request(mieru_usession_t *s, uint8_t status)
+{
+    if (!s->has_close_req_seq) {
+        s->close_req_seq = s->next_send++;
+        s->has_close_req_seq = 1;
+    }
+    mieru_useg_node_t n = {
+        .session_id = s->id,
+        .protocol = MIERU_PROTOCOL_CLOSE_SESSION_REQUEST,
+        .seq = s->close_req_seq,
+        .status_code = status
+    };
     return n;
 }
 static int emit(mieru_usession_t *s, const mieru_useg_node_t *n, int64_t now)
@@ -103,7 +135,7 @@ mieru_usession_t *mieru_usession_new(uint32_t id, int mtu,
     (void) mieru_cubic_init(&s->cubic, 16, CAPACITY);
     s->remote_window = 16;
     s->last_rx_us = s->last_tx_us = s->next_retransmission_us = now_us;
-    s->close_flush_deadline = INT64_MAX;
+    s->remote_close_deadline_us = INT64_MAX;
     s->jitter_ms = jitter(s);
     return s;
 }
@@ -125,6 +157,37 @@ int mieru_usession_attach(mieru_usession_t *s)
 }
 int mieru_usession_state(const mieru_usession_t *s)
 { return s ? s->state : MIERU_USESSION_CLOSED; }
+uint32_t mieru_usession_next_send(const mieru_usession_t *s)
+{ return s ? s->next_send : 0; }
+static int unread_payload(mieru_useg_node_t *n, void *ctx)
+{
+    int *found = ctx;
+    if (n->payload_len > 0 ||
+        (n->protocol != MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER &&
+         n->protocol != MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER_LOW_ENTROPY)) {
+        *found = 1;
+        return 0;
+    }
+    return 1;
+}
+int mieru_usession_has_unread(const mieru_usession_t *s)
+{
+    int found = 0;
+    if (!s) return 0;
+    if (s->unread != NULL && s->unread_offset < s->unread->payload_len) {
+        return 1;
+    }
+    mieru_useg_ascend(s->recv_queue, unread_payload, &found);
+    return found;
+}
+void mieru_usession_discard_unread(mieru_usession_t *s)
+{
+    if (!s) return;
+    mieru_useg_node_free(s->unread);
+    s->unread = NULL;
+    s->unread_offset = 0;
+    mieru_useg_clear(s->recv_queue);
+}
 uint32_t mieru_usession_send_window(const mieru_usession_t *s)
 {
     uint32_t used = mieru_useg_len(s->send_buf);
@@ -135,6 +198,11 @@ uint32_t mieru_usession_receive_window(const mieru_usession_t *s)
 {
     uint32_t used = mieru_useg_len(s->recv_buf) + mieru_useg_len(s->recv_queue);
     return used < CAPACITY ? CAPACITY - used : 0;
+}
+static int remote_close_wait_app(const mieru_usession_t *s)
+{
+    return mieru_usession_receive_window(s) == 0 &&
+           mieru_useg_len(s->recv_queue) > 0;
 }
 int mieru_usession_idle(const mieru_usession_t *s, int64_t now_us)
 { return elapsed(now_us, s->last_rx_us) > INT64_C(60000000); }
@@ -147,47 +215,75 @@ void mieru_usession_close(mieru_usession_t *s, int reason, int64_t now_us)
 void mieru_usession_close_with_status(mieru_usession_t *s, int reason,
     uint8_t status, int64_t now_us)
 {
-    if (!s || s->state == MIERU_USESSION_CLOSED || (s->closing && !reason))
-        return;
-    if (s->state == MIERU_USESSION_INIT) { finish(s, reason); return; }
-    if (s->closing) { finish(s, reason); return; }
-    s->closing = 1;
-    mieru_useg_node_t n = control(s, MIERU_PROTOCOL_CLOSE_SESSION_REQUEST);
-    n.status_code = status;
+    if (!s || s->state == MIERU_USESSION_CLOSED) return;
     if (!reason) {
+        if (s->closing) return;
+        if (s->state == MIERU_USESSION_INIT) { finish(s, 0); return; }
+        s->closing = 1;
+        s->close_status = status;
+        s->last_close_progress_us = now_us;
+        mieru_useg_node_t n = close_request(s, status);
         mieru_useg_node_t *owned = copy_node(&n);
         if (owned && mieru_useg_insert(s->send_queue, owned, NULL)) {
-            s->close_flush_deadline = add_time(now_us, 1000000);
             return;
         }
         mieru_useg_node_free(owned);
-        reason = MIERU_USESSION_ERROR;
+        if (!s->close_req_sent) {
+            s->close_req_sent = 1;
+            (void) emit(s, &n, now_us);
+        }
+        finish(s, MIERU_USESSION_ERROR);
+        return;
     }
-    (void) emit(s, &n, now_us); /* error close is direct, never recursive */
+    if (s->state == MIERU_USESSION_INIT) { finish(s, reason); return; }
+    s->closing = 1;
+    s->close_status = status;
+    if (!s->close_req_sent) {
+        s->close_req_sent = 1;
+        mieru_useg_clear(s->send_queue);
+        mieru_useg_node_t n = close_request(s, status);
+        (void) emit(s, &n, now_us);
+    }
     finish(s, reason);
 }
 static int before(const mieru_useg_node_t *n, void *ctx)
-{ return n->seq < *(uint32_t *)ctx; }
+{
+    if (n->protocol == MIERU_PROTOCOL_CLOSE_SESSION_REQUEST) return 0;
+    return n->seq < *(uint32_t *)ctx;
+}
 static int ready(const mieru_useg_node_t *n, void *ctx)
 { return n->seq <= *(uint32_t *)ctx; }
+struct ack_scan { mieru_usession_t *s; uint32_t seq; int early_ready; };
 static int count_ack(mieru_useg_node_t *n, void *ctx)
 {
-    uint32_t seq = *(uint32_t *)ctx;
-    if (n->seq > seq) return 0;
-    if (n->seq == seq) n->ack_count = (uint8_t)(n->ack_count + 1);
+    struct ack_scan *a = ctx;
+    if (n->seq > a->seq) return 0;
+    if (n->seq == a->seq) {
+        n->ack_count = (uint8_t)(n->ack_count + 1);
+        if (n->ack_count >= 3 && n->tx_count <= 1)
+            a->early_ready = 1;
+    }
     return 1;
 }
 static void acknowledge(mieru_usession_t *s, const mieru_useg_node_t *n,
                         int64_t now)
 {
     uint32_t seq = n->unack_seq;
+    uint32_t old_window = s->remote_window;
+    int progressed = 0;
     mieru_useg_node_t *old;
     while ((old = mieru_useg_delete_min_if(s->send_buf, before, &seq))) {
-        mieru_rtt_update(&s->rtt, elapsed(now, old->tx_time_us));
+        progressed = 1;
+        if (old->tx_count == 1)
+            mieru_rtt_update(&s->rtt, elapsed(now, old->tx_time_us));
         (void) mieru_cubic_on_ack(&s->cubic, (double)now / 1000000);
         mieru_useg_node_free(old);
     }
     s->remote_window = n->window_size;
+    if (s->closing && (progressed ||
+        (old_window == 0 && s->remote_window != 0))) {
+        s->last_close_progress_us = now;
+    }
 }
 static void move_received(mieru_usession_t *s)
 {
@@ -206,34 +302,88 @@ static void move_received(mieru_usession_t *s)
         if (data_ack(n->protocol)) s->remote_window = n->window_size;
     }
 }
+static int64_t remote_close_grace_us(const mieru_usession_t *s)
+{
+    if (s->rtt.smoothed_rtt_us == 0) return REMOTE_CLOSE_GRACE_DEFAULT_US;
+    int64_t rto = mieru_rtt_rto_us(&s->rtt);
+    if (rto <= 0) return REMOTE_CLOSE_GRACE_MIN_US;
+    if (rto > INT64_MAX / 2) return REMOTE_CLOSE_GRACE_MAX_US;
+    int64_t grace = rto * 2;
+    if (grace < REMOTE_CLOSE_GRACE_MIN_US) grace = REMOTE_CLOSE_GRACE_MIN_US;
+    if (grace > REMOTE_CLOSE_GRACE_MAX_US) grace = REMOTE_CLOSE_GRACE_MAX_US;
+    return grace;
+}
+static uint32_t remote_close_target_seq(const mieru_usession_t *s,
+                                        uint32_t candidate)
+{
+    uint32_t target = candidate;
+    uint32_t max_seq;
+    if (s->remote_close_state != REMOTE_CLOSE_NONE &&
+        s->remote_close_seq > target) {
+        target = s->remote_close_seq;
+    }
+    if (mieru_useg_max_seq(s->recv_buf, &max_seq) == 0 &&
+        max_seq < UINT32_MAX && max_seq + 1 > target) {
+        target = max_seq + 1;
+    }
+    return target;
+}
+static int finish_remote_close(mieru_usession_t *s, int reason, int64_t now_us)
+{
+    s->remote_close_state = REMOTE_CLOSE_DONE;
+    mieru_useg_node_t reply = control(s, MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE);
+    if (emit(s, &reply, now_us)) {
+        mieru_usession_close(s, MIERU_USESSION_ERROR, now_us);
+        return -1;
+    }
+    finish(s, reason);
+    return 0;
+}
 int mieru_usession_input(mieru_usession_t *s, const mieru_useg_node_t *n,
                          int64_t now_us)
 {
     if (!s || !n || n->session_id != s->id ||
-        s->state < MIERU_USESSION_ATTACHED || s->state == MIERU_USESSION_CLOSED ||
         (n->payload_len && !n->payload) || n->payload_len > MIERU_MAX_PAYLOAD)
         return -1;
     uint8_t p = n->protocol;
     if (!(p == 2 || p == 4 || p == 5 || p == 6 || p == 8 || p == 10)) return -1;
+    if (p == MIERU_PROTOCOL_CLOSE_SESSION_REQUEST &&
+        s->remote_close_state == REMOTE_CLOSE_DONE) return 0;
+    if (s->state < MIERU_USESSION_ATTACHED ||
+        s->state == MIERU_USESSION_CLOSED) return -1;
     s->last_rx_us = now_us;
     if (p == MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER_LOW_ENTROPY)
         s->client_use_low_entropy = 1;
-    if (p == MIERU_PROTOCOL_CLOSE_SESSION_REQUEST ||
-        p == MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE) {
-        if (p == MIERU_PROTOCOL_CLOSE_SESSION_REQUEST) {
-            mieru_useg_node_t reply = control(s, MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE);
-            if (emit(s, &reply, now_us)) {
-                mieru_usession_close(s, -1, now_us);
-                return -1;
-            }
+    if (p == MIERU_PROTOCOL_CLOSE_SESSION_REQUEST) {
+        if (s->remote_close_state == REMOTE_CLOSE_DONE) return 0;
+        move_received(s);
+        uint32_t target = remote_close_target_seq(s, n->seq);
+        if (target <= s->next_recv ||
+            n->status_code == MIERU_SESSION_STATUS_QUOTA_EXHAUSTED) {
+            return finish_remote_close(s, 0, now_us);
         }
-        finish(s, 0); /* R6: peer close is immediate, no extra close request. */
+        if (s->remote_close_state != REMOTE_CLOSE_PENDING) {
+            s->remote_close_state = REMOTE_CLOSE_PENDING;
+            s->remote_close_seq = target;
+            s->remote_close_status = n->status_code;
+            s->remote_close_deadline_us = add_time(now_us,
+                                                   remote_close_grace_us(s));
+        } else if (target > s->remote_close_seq) {
+            s->remote_close_seq = target;
+        }
+        if (target > s->next_recv) s->ack_on_data = 1;
         return 0;
     }
+    if (p == MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE) {
+        if (s->close_req_sent) finish(s, 0);
+        return 0;
+    }
+    uint32_t prev = s->next_recv;
     if (data_ack(p)) acknowledge(s, n, now_us);
     if (p == MIERU_PROTOCOL_ACK_CLIENT_TO_SERVER) {
-        uint32_t seq = n->unack_seq;
-        mieru_useg_ascend(s->send_buf, count_ack, &seq);
+        struct ack_scan a = { .s = s, .seq = n->unack_seq, .early_ready = 0 };
+        mieru_useg_ascend(s->send_buf, count_ack, &a);
+        if (a.early_ready) s->next_retransmission_us = now_us;
         return 0;
     }
     s->ack_on_data = 1;
@@ -255,6 +405,21 @@ int mieru_usession_input(mieru_usession_t *s, const mieru_useg_node_t *n,
             return -1;
         }
         s->state = MIERU_USESSION_ESTABLISHED;
+    }
+    if ((p == MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER ||
+         p == MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER_LOW_ENTROPY) &&
+        s->remote_close_state == REMOTE_CLOSE_PENDING) {
+        uint32_t target = remote_close_target_seq(s, s->remote_close_seq);
+        uint32_t after = n->seq < UINT32_MAX ? n->seq + 1 : n->seq;
+        if (after > target) target = after;
+        s->remote_close_seq = target;
+        if (s->next_recv >= s->remote_close_seq) {
+            return finish_remote_close(s, 0, now_us);
+        }
+        if (s->next_recv > prev) {
+            s->remote_close_deadline_us = add_time(now_us,
+                                                   remote_close_grace_us(s));
+        }
     }
     return 0;
 }
@@ -312,6 +477,7 @@ ptrdiff_t mieru_usession_write(mieru_usession_t *s, const uint8_t *data,
 ptrdiff_t mieru_usession_read(mieru_usession_t *s, uint8_t *buf, size_t len)
 {
     if (!s || (len && !buf) || len > PTRDIFF_MAX) return -1;
+    uint32_t win_before = mieru_usession_receive_window(s);
     size_t done = 0;
     while (done < len) {
         if (!s->unread) {
@@ -329,21 +495,27 @@ ptrdiff_t mieru_usession_read(mieru_usession_t *s, uint8_t *buf, size_t len)
             s->unread = NULL;
         }
     }
+    move_received(s);
+    if (s->remote_close_state == REMOTE_CLOSE_PENDING &&
+        (win_before == 0 || s->remote_close_paused) &&
+        mieru_usession_receive_window(s) > 0) {
+        s->ack_on_data = 1;
+        s->remote_close_paused = 1;
+    }
     if (done || !len || s->state == MIERU_USESSION_CLOSED) return (ptrdiff_t)done;
     return MIERU_USESSION_EAGAIN;
 }
 
 static int64_t timeout_us(mieru_usession_t *s, uint32_t count)
 {
-    /* Go casts pow(1.5,count) to Duration BEFORE multiplying RTO (ER-2).
-     * 3^count/2^count is exact for count<=20; integer division truncates
-     * identically, without introducing a libm dependency in this core. */
-    uint64_t power = 1;
-    for (uint32_t i = 0; i < count; ++i) power *= 3;
-    int64_t factor = (int64_t)(power >> count);
-    int64_t rto = mieru_rtt_rto_us(&s->rtt);
-    if (rto > MAX_BACKOFF_US / factor) return MAX_BACKOFF_US;
-    return rto * factor;
+    uint32_t exponent = count > 0 ? count - 1 : 0;
+    double timeout = (double) mieru_rtt_rto_us(&s->rtt);
+    if (timeout >= (double) MAX_BACKOFF_US) return MAX_BACKOFF_US;
+    for (uint32_t i = 0; i < exponent; ++i) {
+        timeout *= 1.5;
+        if (timeout >= (double) MAX_BACKOFF_US) return MAX_BACKOFF_US;
+    }
+    return (int64_t) timeout;
 }
 static void prepare_tx(mieru_usession_t *s, mieru_useg_node_t *n, int64_t now)
 {
@@ -353,30 +525,92 @@ static void prepare_tx(mieru_usession_t *s, mieru_useg_node_t *n, int64_t now)
     if (data_ack(n->protocol)) n->unack_seq = s->next_recv;
 }
 struct scan { mieru_usession_t *s; int64_t now, next; int loss, timeout, error;
-              uint32_t total; };
+              int finalize_close_retry, stall_timeout; uint32_t total; };
 static int retransmit(mieru_useg_node_t *n, void *ctx)
 {
     struct scan *a = ctx;
     int64_t deadline = add_time(n->tx_time_us, n->tx_timeout_us);
-    if (deadline < a->next) a->next = deadline;
-    if (n->tx_count >= 20) { a->error = 1; return 0; }
-    int early = n->ack_count >= 3 && n->tx_count <= 1;
-    if (!early && elapsed(a->now, n->tx_time_us) <= n->tx_timeout_us) return 1;
-    if (early) a->loss = 1; else a->timeout = 1;
+    int is_close = n->protocol == MIERU_PROTOCOL_CLOSE_SESSION_REQUEST;
+    int early = 0;
+
+    if (is_close) {
+        if (elapsed(a->now, n->tx_time_us) <= n->tx_timeout_us) {
+            if (deadline < a->next) a->next = deadline;
+            return 1;
+        }
+        if (n->tx_count >= CLOSE_REQUEST_TX_LIMIT) {
+            a->finalize_close_retry = 1;
+            return 0;
+        }
+    } else {
+        if (n->tx_count >= 20) { a->error = 1; return 0; }
+        early = n->ack_count >= 3 && n->tx_count <= 1;
+        if (!early && elapsed(a->now, n->tx_time_us) <= n->tx_timeout_us) {
+            if (deadline < a->next) a->next = deadline;
+            return 1;
+        }
+        if (n->tx_count >= CLOSE_DATA_TX_LIMIT && a->s->closing &&
+            elapsed(a->now, a->s->last_close_progress_us) >=
+                CLOSE_DRAIN_STALL_US)
+        {
+            a->stall_timeout = 1;
+            return 0;
+        }
+        if (early) a->loss = 1; else a->timeout = 1;
+    }
     n->ack_count = 0;
     prepare_tx(a->s, n, a->now);
     if (emit(a->s, n, a->now)) { a->error = 1; return 0; }
     a->total++;
+    deadline = add_time(n->tx_time_us, n->tx_timeout_us);
+    if (deadline < a->next) a->next = deadline;
     return 1;
+}
+struct send_gate { mieru_usession_t *s; uint32_t total; };
+static int can_send_node(const mieru_useg_node_t *n, void *ctx)
+{
+    struct send_gate *g = ctx;
+    if (n->protocol == MIERU_PROTOCOL_CLOSE_SESSION_REQUEST) {
+        return mieru_useg_len(g->s->send_buf) == 0;
+    }
+    return mieru_useg_remaining(g->s->send_buf) > 1 &&
+           g->total < mieru_usession_send_window(g->s);
+}
+static int can_send_next(const mieru_usession_t *s, uint32_t total)
+{
+    uint32_t min_seq;
+    if (!s || mieru_useg_min_seq(s->send_queue, &min_seq) != 0) return 0;
+    if (s->has_close_req_seq && !s->close_req_sent &&
+        s->close_req_seq == min_seq) {
+        return mieru_useg_len(s->send_buf) == 0;
+    }
+    return mieru_useg_remaining(s->send_buf) > 1 &&
+           total < mieru_usession_send_window(s);
 }
 void mieru_usession_advance(mieru_usession_t *s, int64_t now_us)
 {
     if (!s || s->state < MIERU_USESSION_ATTACHED ||
         s->state == MIERU_USESSION_CLOSED) return;
-    if (s->closing && (now_us >= s->close_flush_deadline ||
-        (!mieru_useg_len(s->send_queue) && !mieru_useg_len(s->send_buf)))) {
-        finish(s, 0);
-        return;
+    if (s->remote_close_state == REMOTE_CLOSE_PENDING) {
+        move_received(s);
+        if (s->remote_close_paused &&
+            !remote_close_wait_app(s)) {
+            s->remote_close_paused = 0;
+            s->remote_close_deadline_us = add_time(now_us,
+                                                   remote_close_grace_us(s));
+        }
+        if (s->next_recv >= remote_close_target_seq(s, s->remote_close_seq)) {
+            (void) finish_remote_close(s, 0, now_us);
+            return;
+        }
+        if (remote_close_wait_app(s)) {
+            s->remote_close_paused = 1;
+        }
+        if (!remote_close_wait_app(s) &&
+            now_us >= s->remote_close_deadline_us) {
+            (void) finish_remote_close(s, MIERU_USESSION_ERROR, now_us);
+            return;
+        }
     }
     struct scan a = { .s = s, .now = now_us, .next = INT64_MAX };
     if (now_us >= s->next_retransmission_us) {
@@ -385,22 +619,45 @@ void mieru_usession_advance(mieru_usession_t *s, int64_t now_us)
                                   ? add_time(now_us, 10000) : a.next;
         /* Never destroy tree nodes from its Ascend callback. */
         if (a.error) { mieru_usession_close(s, -1, now_us); return; }
+        if (a.finalize_close_retry) { finish(s, 0); return; }
+        if (a.stall_timeout) {
+            mieru_usession_close(s, MIERU_USESSION_ERROR, now_us);
+            return;
+        }
         if (a.timeout) (void)mieru_cubic_on_timeout(&s->cubic);
         else if (a.loss) (void)mieru_cubic_on_loss(&s->cubic, (double)now_us / 1000000);
     }
     /* Client-only shouldDeferNextPacketData is always false on the server. */
-    while (mieru_useg_remaining(s->send_buf) > 1 &&
-           a.total < mieru_usession_send_window(s)) {
-        mieru_useg_node_t *n = mieru_useg_delete_min(s->send_queue);
+    struct send_gate gate = { .s = s, .total = a.total };
+    for (;;) {
+        mieru_useg_node_t *n = mieru_useg_delete_min_if(s->send_queue,
+                                                        can_send_node, &gate);
         if (!n) break;
+        int is_close = n->protocol == MIERU_PROTOCOL_CLOSE_SESSION_REQUEST;
         prepare_tx(s, n, now_us);
+        int was_empty = mieru_useg_len(s->send_buf) == 0;
+        int64_t deadline = add_time(n->tx_time_us, n->tx_timeout_us);
         if (!mieru_useg_insert(s->send_buf, n, NULL)) {
             mieru_useg_node_free(n);
             mieru_usession_close(s, -1, now_us);
             return;
         }
+        if (was_empty || s->next_retransmission_us > deadline) {
+            s->next_retransmission_us = deadline;
+        }
+        if (is_close) s->close_req_sent = 1;
         if (emit(s, n, now_us)) { mieru_usession_close(s, -1, now_us); return; }
         a.total++;
+        gate.total = a.total;
+    }
+    if (s->closing && !s->close_req_sent &&
+        mieru_useg_len(s->send_buf) == 0 &&
+        mieru_useg_len(s->send_queue) > 0 &&
+        !can_send_next(s, 0) &&
+        elapsed(now_us, s->last_close_progress_us) >= CLOSE_DRAIN_STALL_US)
+    {
+        mieru_usession_close(s, MIERU_USESSION_ERROR, now_us);
+        return;
     }
     int64_t interval = INT64_C(5000000) + (int64_t)s->jitter_ms * 1000;
     if (s->ack_on_data || elapsed(now_us, s->last_tx_us) > interval) {
@@ -425,7 +682,22 @@ int64_t mieru_usession_next_deadline_us(const mieru_usession_t *s)
         (mieru_useg_len(s->send_queue) && mieru_usession_send_window(s))) &&
         s->next_retransmission_us < deadline) deadline = s->next_retransmission_us;
     if (s->ack_on_data && s->last_rx_us < deadline) deadline = s->last_rx_us;
-    if (s->closing && s->close_flush_deadline < deadline)
-        deadline = s->close_flush_deadline;
+    if (s->closing && !s->close_req_sent &&
+        mieru_useg_len(s->send_buf) == 0 &&
+        mieru_useg_len(s->send_queue) > 0 &&
+        !can_send_next(s, 0)) {
+        int64_t stall = add_time(s->last_close_progress_us,
+                                 CLOSE_DRAIN_STALL_US);
+        if (stall < deadline) deadline = stall;
+    }
+    if (s->remote_close_state == REMOTE_CLOSE_PENDING) {
+        uint32_t target = remote_close_target_seq(s, s->remote_close_seq);
+        if (s->next_recv >= target) {
+            if (s->last_rx_us < deadline) deadline = s->last_rx_us;
+        } else if (!remote_close_wait_app(s) &&
+                   s->remote_close_deadline_us < deadline) {
+            deadline = s->remote_close_deadline_us;
+        }
+    }
     return deadline;
 }

@@ -499,16 +499,35 @@ int mieru_packet_input(mieru_packet_t *pk, const uint8_t *wire, size_t len,
         }
         if (auth_id) cache_record(pk, key, auth_id, (uint32_t)(now_us / 1000000));
         result = 1;
-    } else if (seg.protocol == 4 || seg.protocol == 5 || data_protocol(seg.protocol)) {
+    } else if (seg.protocol == MIERU_PROTOCOL_CLOSE_SESSION_REQUEST ||
+               seg.protocol == MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE ||
+               data_protocol(seg.protocol)) {
         if (e) {
             /* Authentication may use another session's key (even at the same
              * address). Bind delivery to the target's user before any state
              * change; unlike Go's invariant panic, silently reject mismatch. */
             if (strcmp(block.username, e->block.username)) goto done;
-            if (!mieru_usession_input(e->session, &seg, now_us)) {
+            if (seg.protocol == MIERU_PROTOCOL_CLOSE_SESSION_REQUEST &&
+                mieru_usession_state(e->session) == MIERU_USESSION_CLOSED) {
+                mieru_useg_node_t resp = {0};
+                resp.protocol = MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE;
+                resp.session_id = seg.session_id;
+                resp.seq = mieru_usession_next_send(e->session);
+                resp.status_code = 0;
+                resp.block = &block;
+                result = send_node(pk, &resp, &addr) ? -1 : 1;
+            } else if (!mieru_usession_input(e->session, &seg, now_us)) {
                 e->last_rx_us = now_us;
                 result = 1;
             }
+        } else if (seg.protocol == MIERU_PROTOCOL_CLOSE_SESSION_REQUEST) {
+            mieru_useg_node_t resp = {0};
+            resp.protocol = MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE;
+            resp.session_id = seg.session_id;
+            resp.seq = 0;
+            resp.status_code = 0;
+            resp.block = &block;
+            result = send_node(pk, &resp, &addr) ? -1 : 1;
         } else if (data_protocol(seg.protocol)) {
             mieru_useg_node_t close_req = {0};
             close_req.protocol = MIERU_PROTOCOL_CLOSE_SESSION_REQUEST;
@@ -532,8 +551,14 @@ void mieru_packet_sweep(mieru_packet_t *pk, int64_t now_us)
         packet_session_t **link = &pk->sessions[i];
         while (*link) {
             packet_session_t *e = *link;
-            if (mieru_usession_state(e->session) == MIERU_USESSION_CLOSED ||
-                now_us - e->last_rx_us > INT64_C(60000000)) {
+            int remove;
+            if (mieru_usession_state(e->session) == MIERU_USESSION_CLOSED) {
+                remove = !mieru_usession_has_unread(e->session) ||
+                         now_us - e->last_rx_us > INT64_C(60000000);
+            } else {
+                remove = now_us - e->last_rx_us > INT64_C(60000000);
+            }
+            if (remove) {
                 *link = e->next;
                 pk->count--;
                 retire_entry(e);

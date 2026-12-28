@@ -1,6 +1,11 @@
 /* nginx UDP transport adapter. Packet callbacks never drive protocol APIs. */
 #include "ngx_stream_mieru_module.h"
 
+#ifdef NGX_STUB_CORE_H
+/* Test-only fault injection hook; production build does not include it. */
+int ngx_stream_mieru_udp_uapp_alloc_fail;
+#endif
+
 typedef struct {
     ngx_stream_mieru_udp_t *head;
     ngx_connection_t dummy;
@@ -29,6 +34,9 @@ struct ngx_stream_mieru_uapp_s {
     uint8_t pending[16384 + MIERU_SOCKS5_REPLY_MAX_LEN];
     size_t pending_len, pending_sent;
     unsigned opened : 1;
+    unsigned proto_closed : 1;
+    unsigned read_eof : 1;
+    unsigned proto_error : 1;
     unsigned closed : 1;
 };
 
@@ -219,7 +227,12 @@ ngx_stream_mieru_udp_ready(void *ctx, uint32_t sid, mieru_usession_t *session,
             MIERU_SESSION_STATUS_QUOTA_EXHAUSTED, rt->worker->now_us);
         return;
     }
+#ifdef NGX_STUB_CORE_H
+    app = ngx_stream_mieru_udp_uapp_alloc_fail
+          ? NULL : calloc(1, sizeof(*app));
+#else
     app = calloc(1, sizeof(*app));
+#endif
     if (app == NULL) {
         rt->failed_ready_sid = sid;
         conn->closing = 1;
@@ -239,13 +252,16 @@ ngx_stream_mieru_udp_closed(void *ctx, mieru_usession_t *session, int reason)
     ngx_stream_mieru_udp_t *rt = ctx;
     ngx_stream_mieru_conn_t *conn;
     ngx_stream_mieru_uapp_t *app;
-    (void) reason;
     for (conn = rt->conns; conn != NULL; conn = conn->udp_next) {
         for (app = conn->uapps; app != NULL; app = app->next) {
             if (app->session == session) {
-                app->closed = 1;
-                /* sweep can free session as soon as this callback returns. */
-                app->session = NULL;
+                app->proto_closed = 1;
+                app->pending_len = app->pending_sent = 0;
+                if (reason != 0) {
+                    app->read_eof = 1;
+                    app->proto_error = 1;
+                    mieru_usession_discard_unread(session);
+                }
                 return;
             }
         }
@@ -264,11 +280,26 @@ ngx_stream_mieru_udp_app(ngx_stream_mieru_conn_t *conn, uint32_t sid)
 {
     ngx_stream_mieru_uapp_t *app;
     for (app = conn->uapps; app != NULL; app = app->next) {
-        if (app->sid == sid && !app->closed) {
+        if (app->sid == sid && !app->closed && !app->proto_closed) {
             return app;
         }
     }
     return NULL;
+}
+
+int
+ngx_stream_mieru_udp_errored(ngx_stream_mieru_conn_t *conn, uint32_t sid)
+{
+    ngx_stream_mieru_uapp_t *app;
+    if (conn == NULL) {
+        return 0;
+    }
+    for (app = conn->uapps; app != NULL; app = app->next) {
+        if (!app->closed && app->sid == sid) {
+            return app->proto_error;
+        }
+    }
+    return 0;
 }
 
 void
@@ -280,7 +311,10 @@ ngx_stream_mieru_udp_close(ngx_stream_mieru_conn_t *conn, uint32_t sid,
     int64_t now = ngx_stream_mieru_udp_clock(rt->worker);
     mieru_packet_set_time(rt->packet, now, (uint64_t) ngx_time());
     if (app != NULL) {
-        mieru_usession_close(app->session, reason, now);
+        mieru_usession_t *session = mieru_packet_session(rt->packet, sid);
+        if (session != NULL) {
+            mieru_usession_close(session, reason, now);
+        }
     }
     ngx_stream_mieru_udp_arm(rt->worker);
     ngx_post_event(conn->c->read, &ngx_posted_events);
@@ -292,9 +326,14 @@ ngx_stream_mieru_udp_pending(ngx_stream_mieru_conn_t *conn,
     ngx_stream_mieru_uapp_t *app)
 {
     ngx_stream_mieru_udp_t *rt = conn->conf->udp;
+    mieru_usession_t *session = mieru_packet_session(rt->packet, app->sid);
     ptrdiff_t n;
-    while (!app->closed && app->pending_sent < app->pending_len) {
-        n = mieru_usession_write(app->session,
+    if (session == NULL) {
+        return -1;
+    }
+    while (!app->closed && !app->proto_closed &&
+           app->pending_sent < app->pending_len) {
+        n = mieru_usession_write(session,
                 app->pending + app->pending_sent,
                 app->pending_len - app->pending_sent, rt->worker->now_us);
         if (n == MIERU_USESSION_EAGAIN) {
@@ -306,7 +345,7 @@ ngx_stream_mieru_udp_pending(ngx_stream_mieru_conn_t *conn,
         ngx_stream_mieru_quota_account(conn->c->log, app->user, 0, (uint64_t) n);
         app->pending_sent += (size_t) n;
     }
-    if (app->closed) {
+    if (app->closed || app->proto_closed) {
         return -1;
     }
     app->pending_sent = app->pending_len = 0;
@@ -319,6 +358,7 @@ ngx_stream_mieru_udp_write(ngx_stream_mieru_conn_t *conn, uint32_t sid,
 {
     ngx_stream_mieru_uapp_t *app = ngx_stream_mieru_udp_app(conn, sid);
     ngx_stream_mieru_udp_t *rt = conn->conf->udp;
+    mieru_usession_t *session;
     size_t pending;
     if (app == NULL) {
         return MIERU_MUX_DROPPED;
@@ -326,6 +366,10 @@ ngx_stream_mieru_udp_write(ngx_stream_mieru_conn_t *conn, uint32_t sid,
     pending = app->pending_len - app->pending_sent;
     if (len > sizeof(app->pending) - pending) {
         ngx_stream_mieru_udp_close(conn, sid, 1);
+        session = mieru_packet_session(rt->packet, sid);
+        if (session != NULL) {
+            mieru_usession_discard_unread(session);
+        }
         return MIERU_MUX_DROPPED;
     }
     memmove(app->pending, app->pending + app->pending_sent, pending);
@@ -336,6 +380,10 @@ ngx_stream_mieru_udp_write(ngx_stream_mieru_conn_t *conn, uint32_t sid,
                           (uint64_t) ngx_time());
     if (ngx_stream_mieru_udp_pending(conn, app) != 0) {
         ngx_stream_mieru_udp_close(conn, sid, 1);
+        session = mieru_packet_session(rt->packet, sid);
+        if (session != NULL) {
+            mieru_usession_discard_unread(session);
+        }
         return MIERU_MUX_DROPPED;
     }
     /* Application work is outside packet callbacks; nested egress writes are
@@ -345,52 +393,78 @@ ngx_stream_mieru_udp_write(ngx_stream_mieru_conn_t *conn, uint32_t sid,
                               (uint64_t) ngx_time());
     }
     ngx_stream_mieru_udp_arm(rt->worker);
+    if (app->proto_closed) {
+        ngx_post_event(conn->c->read, &ngx_posted_events);
+        return MIERU_MUX_DROPPED;
+    }
     return MIERU_MUX_OK;
 }
 
 int
 ngx_stream_mieru_udp_blocked(ngx_stream_mieru_conn_t *conn, uint32_t sid)
 {
+    ngx_stream_mieru_udp_t *rt = conn->conf->udp;
     ngx_stream_mieru_uapp_t *app = ngx_stream_mieru_udp_app(conn, sid);
-    return app == NULL || app->pending_len != 0
-           || mieru_usession_send_window(app->session) == 0;
+    mieru_usession_t *session;
+    if (app == NULL) {
+        return 1;
+    }
+    session = mieru_packet_session(rt->packet, sid);
+    return app->pending_len != 0 || session == NULL
+           || mieru_usession_send_window(session) == 0;
 }
 
 static void
 ngx_stream_mieru_udp_application(ngx_stream_mieru_conn_t *conn)
 {
     ngx_stream_mieru_uapp_t *app;
+    ngx_stream_mieru_udp_t *rt = conn->conf->udp;
     uint8_t buf[16384];
     ptrdiff_t n;
     for (app = conn->uapps; app != NULL; app = app->next) {
+        mieru_usession_t *sess;
         if (app->closed) {
             continue;
         }
-        /* Initial output can fail before packet publishes ready; that closed
-         * notification predates this application record. Reconcile outside
-         * the packet callback stack before borrowing the session again. */
-        if (mieru_usession_state(app->session) == MIERU_USESSION_CLOSED) {
-            app->closed = 1;
-            app->session = NULL;
-            continue;
+        sess = mieru_packet_session(rt->packet, app->sid);
+        if (sess == NULL) {
+            app->proto_closed = 1;
+            app->read_eof = 1;
+        } else if (!app->proto_closed &&
+                   mieru_usession_state(sess) == MIERU_USESSION_CLOSED) {
+            app->proto_closed = 1;
+            app->pending_len = app->pending_sent = 0;
         }
-        if (ngx_stream_mieru_udp_pending(conn, app) != 0) {
-            ngx_stream_mieru_udp_close(conn, app->sid, 1);
-            continue;
+        if (!app->proto_closed) {
+            if (ngx_stream_mieru_udp_pending(conn, app) != 0) {
+                ngx_stream_mieru_udp_close(conn, app->sid, 1);
+                app->read_eof = 1;
+                if (sess != NULL) {
+                    mieru_usession_discard_unread(sess);
+                }
+            }
+            else if (!app->opened &&
+                rt->worker->now_us >= app->socks_deadline) {
+                ngx_stream_mieru_udp_close(conn, app->sid, 1);
+                app->read_eof = 1;
+                if (sess != NULL) {
+                    mieru_usession_discard_unread(sess);
+                }
+            }
         }
-        if (!app->opened && conn->conf->udp->worker->now_us >= app->socks_deadline) {
-            ngx_stream_mieru_udp_close(conn, app->sid, 1);
-            continue;
-        }
-        while (!app->closed && !ngx_stream_mieru_egress_backpressured(conn)) {
+        while (!app->closed && !app->read_eof && sess != NULL &&
+               !ngx_stream_mieru_egress_backpressured(conn)) {
             /* Read SOCKS one byte at a time so no trailing application byte
              * can be lost when the request completes in a split datagram. */
-            n = mieru_usession_read(app->session, buf, app->opened ? sizeof(buf) : 1);
+            n = mieru_usession_read(sess, buf, app->opened ? sizeof(buf) : 1);
             if (n == MIERU_USESSION_EAGAIN) {
                 break;
             }
             if (n <= 0) {
-                ngx_stream_mieru_udp_close(conn, app->sid, n < 0);
+                app->read_eof = 1;
+                if (!app->proto_closed) {
+                    ngx_stream_mieru_udp_close(conn, app->sid, n < 0);
+                }
                 break;
             }
             ngx_stream_mieru_quota_account(conn->c->log, app->user, (uint64_t) n, 0);
@@ -404,13 +478,34 @@ ngx_stream_mieru_udp_application(ngx_stream_mieru_conn_t *conn)
                 }
                 if (rc < 0 || req.cmd != MIERU_SOCKS_CMD_CONNECT) {
                     ngx_stream_mieru_udp_close(conn, app->sid, 1);
+                    app->read_eof = 1;
+                    mieru_usession_discard_unread(sess);
                     break;
                 }
                 app->opened = 1;
+                int was_proto_closed = app->proto_closed;
                 ngx_stream_mieru_egress_open(conn, app->sid, &req, app->user);
+                if (!was_proto_closed && app->proto_closed) {
+                    mieru_usession_discard_unread(sess);
+                    app->read_eof = 1;
+                    break;
+                }
             } else {
                 ngx_stream_mieru_egress_session_data(conn, app->sid, buf, (size_t) n);
             }
+        }
+        if (app->proto_closed && !app->read_eof &&
+            (sess == NULL || !mieru_usession_has_unread(sess))) {
+            app->read_eof = 1;
+        }
+        if (app->proto_closed && app->read_eof) {
+            if (app->proto_error) {
+                ngx_stream_mieru_egress_close_session(conn, app->sid);
+            } else {
+                ngx_stream_mieru_egress_finish_udp(conn, app->sid,
+                                                   rt->worker->now_us);
+            }
+            app->closed = 1;
         }
     }
 }
@@ -428,7 +523,7 @@ ngx_stream_mieru_udp_collect(ngx_stream_mieru_conn_t *conn)
         *link = app->next;
         free(app);
     }
-    if (conn->uapps == NULL) {
+    if (conn->uapps == NULL && conn->usess_head == NULL) {
         /* Even an unauthenticated/short first datagram must not pin a pseudo
          * connection forever. The phase caller is still using c: post cleanup. */
         ngx_stream_mieru_defer_teardown(conn);
@@ -455,6 +550,7 @@ ngx_stream_mieru_udp_drive(ngx_stream_mieru_udp_worker_t *w)
         }
         mieru_packet_advance(rt->packet, w->now_us, (uint64_t) ngx_time());
         for (conn = rt->conns; conn != NULL; conn = conn->udp_next) {
+            ngx_stream_mieru_egress_sweep_udp(conn, w->now_us);
             ngx_stream_mieru_udp_collect(conn);
             if (!conn->closing) {
                 ngx_stream_mieru_egress_pump(conn);
@@ -478,8 +574,16 @@ ngx_stream_mieru_udp_arm(ngx_stream_mieru_udp_worker_t *w)
             next = d;
         }
         for (conn = rt->conns; conn != NULL; conn = conn->udp_next) {
+            if (conn->closing) {
+                continue;
+            }
+            d = ngx_stream_mieru_egress_next_deadline_us(conn);
+            if (d < next) {
+                next = d;
+            }
             for (app = conn->uapps; app != NULL; app = app->next) {
-                if (!app->closed && !app->opened && app->socks_deadline < next) {
+                if (!app->closed && !app->proto_closed && !app->opened &&
+                    app->socks_deadline < next) {
                     next = app->socks_deadline;
                 }
             }
@@ -615,8 +719,13 @@ ngx_stream_mieru_udp_detach(ngx_stream_mieru_conn_t *conn)
                           (uint64_t) ngx_time());
     for (app = conn->uapps; app != NULL; app = next) {
         next = app->next;
-        if (!app->closed && app->session != NULL) {
-            mieru_usession_close(app->session, 1, rt->worker->now_us);
+        mieru_usession_t *session = mieru_packet_session(rt->packet,
+                                                         app->sid);
+        if (session != NULL) {
+            if (!app->closed && !app->proto_closed) {
+                mieru_usession_close(session, 1, rt->worker->now_us);
+            }
+            mieru_usession_discard_unread(session);
         }
         free(app);
     }
@@ -658,7 +767,7 @@ static void
 ngx_stream_mieru_udp_input(ngx_stream_mieru_conn_t *conn, ngx_buf_t *buf)
 {
     ngx_stream_mieru_udp_t *rt = conn->conf->udp;
-    if (buf != NULL && buf->last >= buf->pos) {
+    if (buf != NULL && buf->last > buf->pos) {
         rt->input_conn = conn;
         (void) mieru_packet_input(rt->packet, buf->pos,
                     (size_t) (buf->last - buf->pos), &conn->remote,
@@ -669,8 +778,12 @@ ngx_stream_mieru_udp_input(ngx_stream_mieru_conn_t *conn, ngx_buf_t *buf)
                                                             rt->failed_ready_sid);
             if (session != NULL) {
                 mieru_usession_close(session, 1, rt->worker->now_us);
+                mieru_usession_discard_unread(session);
             }
             rt->failed_ready_sid = 0;
+            if (conn->closing) {
+                ngx_stream_mieru_defer_teardown(conn);
+            }
         }
         buf->pos = buf->last;
     }

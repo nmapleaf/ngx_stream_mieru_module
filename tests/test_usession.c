@@ -121,10 +121,10 @@ static void test_send(void)
         assert(r->n.wire_payload_len == 128 && r->bytes[1] == (uint8_t)(i*128+1));
     }
     assert(s->last_send == 7 && s->next_send == 20);
-    assert(mieru_usession_next_deadline_us(s) == 10000);
+    assert(mieru_usession_next_deadline_us(s) == 2000000);
     mieru_usession_free(s);
 }
-/* 2/3/5: strict timeout boundary, integer-cast Go backoff, cap, death at 20. */
+/* 2/3/5: strict timeout boundary, packetTxTimeout curve, cap, death at 20. */
 static void test_retransmission(void)
 {
     mieru_usession_t *s = session(1400, 0);
@@ -137,9 +137,9 @@ static void test_retransmission(void)
         mieru_usession_advance(s, now);
         assert(sim.count == 1 && sim.records[0].n.protocol == 7);
         mieru_useg_node_t *n = peek(s->send_buf);
-        int64_t factor = (int64_t)pow(1.5, (double)count); /* independent Go formula */
-        int64_t expect = 2000000 * factor;
-        if (expect > 10000000) expect = 10000000;
+        double backoff = 2000000.0;
+        for (unsigned i = 1; i < count; ++i) backoff *= 1.5;
+        int64_t expect = backoff >= 5000000.0 ? 5000000 : (int64_t) backoff;
         assert(n->tx_count == count && n->tx_timeout_us == expect);
         assert(n->tx_time_us == now && n->ack_count == 0);
         assert(s->cubic.cwnd == 16 && s->cubic.mode == MIERU_CUBIC_SLOW_START);
@@ -158,16 +158,44 @@ static void test_early(void)
 {
     mieru_usession_t *s = session(1400, 0);
     write_bytes(s, 4, 0); mieru_usession_advance(s, 0);
-    for (unsigned i = 0; i < 3; ++i) input(s, incoming(8,0,0,0,NULL), 100+i);
+    for (unsigned i = 0; i < 2; ++i) input(s, incoming(8,0,0,0,NULL), 100+i);
+    assert(peek(s->send_buf)->ack_count == 2);
+    assert(s->next_retransmission_us == 2000000);
+    input(s, incoming(8,0,0,0,NULL), 102);
     assert(peek(s->send_buf)->ack_count == 3);
-    mieru_usession_advance(s, 9999); assert(sim.count == 1);
-    mieru_usession_advance(s, 10000);
+    assert(s->next_retransmission_us == 102);
+    assert(mieru_usession_next_deadline_us(s) == 102);
+    mieru_usession_advance(s, 103);
     assert(sim.count == 2 && peek(s->send_buf)->tx_count == 2);
+    assert(peek(s->send_buf)->tx_time_us == 103);
+    assert(peek(s->send_buf)->tx_timeout_us == 3000000);
     assert(s->cubic.mode == MIERU_CUBIC_NORMAL && s->cubic.w_max == 16);
-    assert(s->next_retransmission_us == 2000000); /* old deadline */
-    for (unsigned i = 0; i < 3; ++i) input(s, incoming(8,0,0,0,NULL), 10001+i);
+    assert(s->next_retransmission_us == 3000103); /* new tx_time + timeout */
+    for (unsigned i = 0; i < 3; ++i) input(s, incoming(8,0,0,0,NULL), 104+i);
+    assert(peek(s->send_buf)->ack_count == 3);
+    assert(s->next_retransmission_us == 3000103);
     mieru_usession_advance(s, 2000000);
     assert(sim.count == 2 && peek(s->send_buf)->ack_count == 3);
+    mieru_usession_free(s);
+}
+/* 4b: negative monotonic clock still triggers early retransmit immediately. */
+static void test_negative_clock_early(void)
+{
+    int64_t t0 = -1000000;
+    mieru_usession_t *s = session(1400, t0);
+    write_bytes(s, 4, t0); mieru_usession_advance(s, t0);
+    for (unsigned i = 0; i < 2; ++i)
+        input(s, incoming(8,0,0,0,NULL), t0 + 100 + (int64_t)i);
+    assert(s->next_retransmission_us == t0 + 2000000);
+    input(s, incoming(8,0,0,0,NULL), t0 + 102);
+    assert(peek(s->send_buf)->ack_count == 3);
+    assert(s->next_retransmission_us == t0 + 102);
+    assert(mieru_usession_next_deadline_us(s) <= t0 + 102);
+    mieru_usession_advance(s, t0 + 103);
+    assert(sim.count == 2 && peek(s->send_buf)->tx_count == 2);
+    assert(peek(s->send_buf)->tx_time_us == t0 + 103);
+    assert(peek(s->send_buf)->tx_timeout_us == 3000000);
+    assert(s->cubic.mode == MIERU_CUBIC_NORMAL && s->cubic.w_max == 16);
     mieru_usession_free(s);
 }
 /* 6: each deleted segment samples RTT and grows CUBIC; data isn't dup-ACK. */
@@ -261,14 +289,23 @@ static void test_lifecycle(void)
     input(s,incoming(6,2,0,16,"gap"),3);
     uint8_t b[8]; assert(mieru_usession_read(s,b,1) == 1 && b[0] == 'o');
     input(s,incoming(4,0,0,0,NULL),4);
+    assert(s->remote_close_state == REMOTE_CLOSE_PENDING);
+    assert(s->remote_close_seq == 3 && s->remote_close_status == 0);
+    assert(s->remote_close_deadline_us == 500004);
+    assert(sim.count == 2 && sim.closes == 0
+           && s->state != MIERU_USESSION_CLOSED);
+    input(s,incoming(6,1,0,16,NULL),5);
+    assert(s->state == MIERU_USESSION_CLOSED);
+    assert(s->remote_close_state == REMOTE_CLOSE_DONE);
     assert(sim.records[sim.count-1].n.protocol == 5 && sim.closes == 1);
-    assert(mieru_useg_len(s->recv_buf) == 1 && s->unread);
-    assert(mieru_usession_read(s,b,8) == 3 && !memcmp(b,"pen",3));
+    assert(sim.records[sim.count-1].n.seq == 1 && sim.reason == 0);
+    assert(mieru_usession_read(s,b,8) == 6 && !memcmp(b,"pengap",6));
     assert(mieru_usession_read(s,b,8) == 0);
     assert(mieru_usession_write(s,b,1,4) == -1);
     mieru_usession_free(s);
     s = session(1400,0); input(s,incoming(5,0,0,0,NULL),1);
-    assert(sim.count == 0 && sim.closes == 1); mieru_usession_free(s);
+    assert(sim.count == 0 && sim.closes == 0
+           && s->state != MIERU_USESSION_CLOSED); mieru_usession_free(s);
 }
 /* 11: precomputed Go CUBIC trace (derivation/generator in task report).
  * ACK four in slow start:20; early loss max20 clamps14->16;
@@ -284,14 +321,14 @@ static void test_cubic_trace(void)
     actual[1] = s->cubic.cwnd;
     input(s,incoming(8,0,4,16,NULL),100001);
     input(s,incoming(8,0,4,16,NULL),100002);
-    mieru_usession_advance(s,100002);
+    mieru_usession_advance(s,2000000);
     assert(peek(s->send_buf)->tx_count == 2);
     actual[2] = s->cubic.cwnd;
-    input(s,incoming(8,0,5,16,NULL),2100002);
+    input(s,incoming(8,0,5,16,NULL),4000002);
     actual[3] = s->cubic.cwnd;
-    mieru_usession_advance(s,2100002);
+    mieru_usession_advance(s,4000002);
     actual[4] = s->cubic.cwnd;
-    input(s,incoming(8,0,6,16,NULL),2200002);
+    input(s,incoming(8,0,6,16,NULL),4100002);
     actual[5] = s->cubic.cwnd;
     assert(!memcmp(actual,expected,sizeof(expected)));
     mieru_usession_free(s);
@@ -313,15 +350,24 @@ static void test_close_and_errors(void)
     s->remote_window = 0;
     mieru_usession_close(s,0,10);
     assert(s->closing && s->state != MIERU_USESSION_CLOSED && !sim.count);
-    assert(mieru_usession_next_deadline_us(s) == 1000010);
-    mieru_usession_advance(s,1000009); assert(!sim.closes);
-    mieru_usession_advance(s,1000010); assert(sim.closes == 1 && !sim.count);
+    assert(s->has_close_req_seq && s->close_req_seq == 0);
+    assert(mieru_usession_next_deadline_us(s) == 5000001);
+    mieru_usession_advance(s,10);
+    assert(sim.count == 1 && sim.records[0].n.protocol == 4);
+    assert(sim.records[0].n.seq == 0 && !sim.records[0].n.status_code);
+    assert(s->close_req_sent && !sim.closes);
+    input(s,incoming(5,0,0,0,NULL),11);
+    assert(sim.closes == 1 && sim.reason == 0);
     mieru_usession_free(s);
+    /* ACK unack_seq never removes a queued close request from send_buf. */
     s = session(1400,0); mieru_usession_close(s,0,0);
     mieru_usession_advance(s,0);
     assert(sim.count == 1 && sim.records[0].n.protocol == 4 && !sim.closes);
-    input(s,incoming(8,0,1,16,NULL),1);
-    mieru_usession_advance(s,1); assert(sim.closes == 1);
+    input(s,incoming(8,0,100,16,NULL),1);
+    assert(!sim.closes && mieru_useg_len(s->send_buf) == 1);
+    assert(peek(s->send_buf)->protocol == 4);
+    mieru_usession_advance(s,1);
+    assert(!sim.closes);
     mieru_usession_free(s);
     /* Fail ordinary data, ACK, close response, retransmission independently. */
     for (int path = 0; path < 4; ++path) {
@@ -454,15 +500,376 @@ static void test_boundaries(void)
     s->next_recv = UINT32_MAX;
     input(s,incoming(6,UINT32_MAX,0,16,"x"),1); assert(s->next_recv == 0);
     s->rtt.smoothed_rtt_us = INT64_MAX;
-    assert(timeout_us(s,20) == 10000000);
+    assert(timeout_us(s,20) == 5000000);
+    mieru_usession_free(s);
+}
+static void test_backoff_and_karn(void)
+{
+    mieru_usession_t *s = session(1400,0);
+    assert(timeout_us(s,0) == 2000000);
+    assert(timeout_us(s,1) == 2000000);
+    assert(timeout_us(s,2) == 3000000);
+    assert(timeout_us(s,3) == 4500000);
+    assert(timeout_us(s,4) == 5000000);
+    s->rtt.smoothed_rtt_us = 100000;
+    s->rtt.mean_dev_us = 0;
+    s->rtt.has_measurement = 1;
+    assert(timeout_us(s,1) == 111000);
+    assert(timeout_us(s,2) == 166500);
+    assert(timeout_us(s,3) == 249750);
+    assert(timeout_us(s,4) == 374625);
+    assert(timeout_us(s,5) == 561937);
+    s->rtt.smoothed_rtt_us = INT64_MAX;
+    assert(timeout_us(s,1) == 5000000);
+    assert(timeout_us(s,20) == 5000000);
+    mieru_usession_free(s);
+
+    s = session(1400,0);
+    write_bytes(s,1,0);
+    mieru_usession_advance(s,0);
+    assert(sim.count == 1 && s->rtt.smoothed_rtt_us == 0);
+    mieru_usession_advance(s,2000001);
+    assert(sim.count == 2 && peek(s->send_buf)->tx_count == 2);
+    assert(s->rtt.smoothed_rtt_us == 0 && !s->rtt.has_measurement);
+    input(s,incoming(6,0,1,16,NULL),2000002);
+    assert(!mieru_useg_len(s->send_buf));
+    assert(s->rtt.smoothed_rtt_us == 0 && !s->rtt.has_measurement);
+    sim.count = 0;
+    write_bytes(s,1,3000000);
+    mieru_usession_advance(s,3000000);
+    assert(sim.count >= 1 && sim.records[0].n.protocol == 7);
+    assert(peek(s->send_buf)->tx_count == 1);
+    input(s,incoming(8,0,2,16,NULL),3005000);
+    assert(s->rtt.has_measurement && s->rtt.latest_rtt_us == 5000);
+    assert(s->rtt.smoothed_rtt_us == 5000 && s->rtt.mean_dev_us == 2500);
+    mieru_usession_free(s);
+}
+static void test_graceful_close_loss(void)
+{
+    mieru_usession_t *s = session(1400,0);
+    write_bytes(s,4,0);
+    mieru_usession_close(s,0,0);
+    assert(s->closing && s->has_close_req_seq && s->close_req_seq == 1);
+    assert(mieru_useg_len(s->send_queue) == 2);
+    mieru_usession_advance(s,0);
+    assert(sim.count == 1 && sim.records[0].n.protocol == 7);
+    assert(sim.records[0].n.seq == 0);
+    assert(mieru_useg_len(s->send_buf) == 1 && mieru_useg_len(s->send_queue) == 1);
+    assert(!s->close_req_sent && !sim.closes);
+    /* Ignore a close response before any close request was emitted. */
+    input(s,incoming(5,0,0,0,NULL),1);
+    assert(!sim.closes && s->state != MIERU_USESSION_CLOSED);
+    mieru_usession_advance(s,2000001);
+    assert(sim.count == 2 && sim.records[1].n.protocol == 7);
+    assert(sim.records[1].n.tx_count == 2);
+    assert(!s->close_req_sent && mieru_useg_len(s->send_queue) == 1);
+    input(s,incoming(8,0,1,16,NULL),2000002);
+    assert(!mieru_useg_len(s->send_buf));
+    assert(s->last_close_progress_us == 2000002);
+    mieru_usession_advance(s,2000002);
+    assert(sim.count == 3 && sim.records[2].n.protocol == 4);
+    assert(sim.records[2].n.seq == 1 && s->close_req_sent);
+    assert(!sim.closes && s->state != MIERU_USESSION_CLOSED);
+    input(s,incoming(8,0,100,16,NULL),2000004);
+    assert(mieru_useg_len(s->send_buf) == 1);
+    assert(peek(s->send_buf)->protocol == 4);
+    assert(!sim.closes);
+    input(s,incoming(5,0,0,0,NULL),2000005);
+    assert(sim.closes == 1 && sim.reason == 0);
+    assert(mieru_usession_state(s) == MIERU_USESSION_CLOSED);
+    assert(!mieru_useg_len(s->send_buf) && !mieru_useg_len(s->send_queue));
+    mieru_usession_free(s);
+}
+static void test_close_stalls_and_retry_limit(void)
+{
+    mieru_usession_t *s = session(1400,0);
+    write_bytes(s,4,0);
+    mieru_usession_close(s,0,0);
+    mieru_usession_advance(s,0);
+    assert(sim.count == 1 && sim.records[0].n.protocol == 7);
+    mieru_usession_advance(s,2000001);
+    assert(sim.count == 2 && sim.records[1].n.tx_count == 2);
+    mieru_usession_advance(s,5000002);
+    assert(sim.count == 3 && sim.records[2].n.tx_count == 3);
+    assert(!sim.closes);
+    mieru_usession_advance(s,9500003);
+    assert(sim.closes == 1 && sim.reason == -1);
+    assert(sim.records[sim.count-1].n.protocol == 4);
+    assert(mieru_usession_state(s) == MIERU_USESSION_CLOSED);
+    mieru_usession_free(s);
+
+    s = session(1400,0);
+    write_bytes(s,4,0);
+    s->remote_window = 0;
+    mieru_usession_close(s,0,0);
+    mieru_usession_advance(s,0);
+    assert(!sim.count && !sim.closes && s->closing);
+    assert(mieru_usession_next_deadline_us(s) == 3000000);
+    mieru_usession_advance(s,2999999);
+    assert(!sim.closes);
+    mieru_usession_advance(s,3000000);
+    assert(sim.closes == 1 && sim.reason == -1);
+    assert(sim.count == 1 && sim.records[0].n.protocol == 4);
+    assert(sim.records[0].n.seq == 1);
+    mieru_usession_free(s);
+
+    s = session(1400,0);
+    mieru_usession_close(s,0,0);
+    mieru_usession_advance(s,0);
+    assert(sim.count == 1 && sim.records[0].n.protocol == 4);
+    assert(!sim.closes);
+    mieru_usession_advance(s,2000001);
+    assert(sim.count == 2 && sim.records[1].n.tx_count == 2);
+    mieru_usession_advance(s,5000002);
+    assert(sim.count == 3 && sim.records[2].n.tx_count == 3);
+    assert(!sim.closes);
+    mieru_usession_advance(s,9500003);
+    assert(sim.closes == 1 && sim.reason == 0);
+    assert(sim.count == 3);
+    assert(mieru_usession_state(s) == MIERU_USESSION_CLOSED);
+    mieru_usession_free(s);
+}
+static void test_remote_close_disorder(void)
+{
+    mieru_usession_t *s = session(1400,0);
+    input(s,incoming(4,2,0,0,NULL),10);
+    assert(s->remote_close_state == REMOTE_CLOSE_PENDING);
+    assert(s->remote_close_seq == 2 && s->remote_close_status == 0);
+    assert(s->remote_close_deadline_us == 500010);
+    assert(s->ack_on_data && !sim.closes && !sim.count);
+    mieru_usession_advance(s,10);
+    assert(sim.count == 1 && sim.records[0].n.protocol == 9);
+    assert(!s->ack_on_data && s->state != MIERU_USESSION_CLOSED);
+    input(s,incoming(6,1,0,16,"B"),20);
+    assert(s->remote_close_state == REMOTE_CLOSE_PENDING);
+    assert(s->remote_close_seq == 2 && s->next_recv == 0);
+    assert(s->remote_close_deadline_us == 500010);
+    uint8_t b[8];
+    input(s,incoming(6,0,0,16,"A"),30);
+    assert(s->state == MIERU_USESSION_CLOSED);
+    assert(s->remote_close_state == REMOTE_CLOSE_DONE);
+    assert(sim.closes == 1 && sim.reason == 0);
+    assert(sim.records[sim.count-1].n.protocol == 5);
+    assert(mieru_usession_read(s,b,8) == 2 && !memcmp(b,"AB",2));
+    assert(mieru_usession_read(s,b,8) == 0);
+    size_t records = sim.count;
+    input(s,incoming(4,2,0,0,NULL),31);
+    assert(sim.count == records && sim.closes == 1);
+    mieru_usession_free(s);
+}
+static void test_remote_close_grace(void)
+{
+    mieru_usession_t *s = session(1400,0);
+    input(s,incoming(4,3,0,0,NULL),100);
+    assert(s->remote_close_state == REMOTE_CLOSE_PENDING);
+    assert(s->remote_close_deadline_us == 500100);
+    input(s,incoming(6,0,0,16,"A"),200);
+    assert(s->next_recv == 1 && s->remote_close_seq == 3);
+    assert(s->remote_close_deadline_us == 500200);
+    input(s,incoming(6,1,0,16,"B"),300);
+    assert(s->next_recv == 2 && s->remote_close_seq == 3);
+    assert(s->remote_close_deadline_us == 500300);
+    input(s,incoming(6,2,0,16,"C"),400);
+    assert(s->state == MIERU_USESSION_CLOSED);
+    assert(sim.closes == 1 && sim.reason == 0);
+    assert(sim.records[sim.count-1].n.protocol == 5);
+    mieru_usession_free(s);
+
+    s = session(1400,0);
+    assert(remote_close_grace_us(s) == 500000);
+    s->rtt.smoothed_rtt_us = 100000;
+    s->rtt.mean_dev_us = 0;
+    assert(remote_close_grace_us(s) == 222000);
+    s->rtt.smoothed_rtt_us = 1;
+    assert(remote_close_grace_us(s) == 100000);
+    s->rtt.smoothed_rtt_us = 5000000;
+    assert(remote_close_grace_us(s) == 1000000);
+    s->rtt.smoothed_rtt_us = INT64_MAX;
+    assert(remote_close_grace_us(s) == 1000000);
+    mieru_usession_free(s);
+
+    s = session(1400,0);
+    input(s,incoming(6,0,0,16,"A"),50);
+    input(s,incoming(4,2,0,0,NULL),100);
+    assert(s->remote_close_state == REMOTE_CLOSE_PENDING);
+    assert(s->next_recv == 1 && s->remote_close_seq == 2);
+    assert(s->remote_close_deadline_us == 500100);
+    mieru_usession_advance(s,500099);
+    assert(!sim.closes && s->state != MIERU_USESSION_CLOSED);
+    mieru_usession_advance(s,500100);
+    assert(s->state == MIERU_USESSION_CLOSED);
+    assert(sim.closes == 1 && sim.reason == -1);
+    assert(s->remote_close_state == REMOTE_CLOSE_DONE);
+    assert(sim.records[sim.count-1].n.protocol == 5);
+    uint8_t b[4];
+    assert(mieru_usession_read(s,b,4) == 1 && b[0] == 'A');
+    assert(mieru_usession_read(s,b,4) == 0);
+    mieru_usession_free(s);
+}
+static void test_remote_close_full_queue(void)
+{
+    mieru_usession_t *s = session(1400,0);
+    for (uint32_t i = 0; i < 4096; ++i)
+        input(s,incoming(6,i,0,16,"x"),1);
+    assert(mieru_usession_receive_window(s) == 0);
+    assert(s->next_recv == 4096 && mieru_useg_len(s->recv_queue) == 4096);
+    input(s,incoming(4,4097,0,0,NULL),1000);
+    assert(s->remote_close_state == REMOTE_CLOSE_PENDING);
+    assert(s->remote_close_seq == 4097);
+    assert(s->remote_close_deadline_us == 501000);
+    mieru_usession_advance(s,501000);
+    assert(!sim.closes && s->state != MIERU_USESSION_CLOSED);
+    assert(s->remote_close_state == REMOTE_CLOSE_PENDING);
+    assert(s->remote_close_paused == 1);
+    uint8_t b = 0;
+    assert(mieru_usession_read(s,&b,1) == 1 && b == 'x');
+    assert(mieru_useg_len(s->recv_queue) == 4095);
+    assert(s->ack_on_data == 1 && s->remote_close_paused == 1);
+    mieru_usession_advance(s,501000);
+    assert(s->remote_close_paused == 0);
+    assert(s->remote_close_deadline_us == 1001000);
+    assert(s->state != MIERU_USESSION_CLOSED && !sim.closes);
+    assert(sim.records[sim.count-1].n.protocol == 9);
+    assert(sim.records[sim.count-1].n.window_size == 1);
+    input(s,incoming(6,4096,0,16,"y"),501001);
+    assert(s->state == MIERU_USESSION_CLOSED);
+    assert(sim.closes == 1 && sim.reason == 0);
+    assert(sim.records[sim.count-1].n.protocol == 5);
+    assert(mieru_usession_read(s,&b,1) == 1 && b == 'x');
+    mieru_usession_free(s);
+
+    s = session(1400,0);
+    for (uint32_t i = 0; i < 4096; ++i)
+        input(s,incoming(6,i,0,16,"x"),1);
+    input(s,incoming(4,4097,0,0,NULL),1000);
+    mieru_usession_advance(s,501000);
+    assert(s->remote_close_state == REMOTE_CLOSE_PENDING);
+    assert(s->remote_close_paused == 1 && !sim.closes);
+    assert(mieru_usession_read(s,&b,1) == 1 && b == 'x');
+    mieru_usession_advance(s,501000);
+    assert(s->remote_close_deadline_us == 1001000);
+    mieru_usession_advance(s,1000999);
+    assert(!sim.closes && s->state != MIERU_USESSION_CLOSED);
+    mieru_usession_advance(s,1001000);
+    assert(s->state == MIERU_USESSION_CLOSED);
+    assert(sim.closes == 1 && sim.reason == -1);
+    assert(sim.records[sim.count-1].n.protocol == 5);
+    assert(mieru_usession_read(s,&b,1) == 1 && b == 'x');
+    mieru_usession_free(s);
+}
+static void test_remote_close_window_pause(void)
+{
+    mieru_usession_t *s = session(1400, 0);
+    uint8_t b = 0;
+    /* recv_queue(4095) + recv_buf(1) fills the receive window. */
+    for (uint32_t i = 0; i < 4095; ++i)
+        input(s, incoming(6,i,0,16,"x"), 1);
+    input(s, incoming(6,4096,0,16,"z"), 1);
+    assert(mieru_useg_len(s->recv_queue) == 4095);
+    assert(mieru_useg_len(s->recv_buf) == 1);
+    assert(mieru_usession_receive_window(s) == 0);
+    input(s, incoming(4,4097,0,0,NULL), 1000);
+    assert(s->remote_close_state == REMOTE_CLOSE_PENDING);
+    mieru_usession_advance(s, 501000);
+    assert(s->remote_close_paused == 1 && !sim.closes);
+    assert(s->state != MIERU_USESSION_CLOSED);
+    assert(mieru_usession_read(s, &b, 1) == 1 && b == 'x');
+    assert(s->remote_close_paused == 1 && s->ack_on_data == 1);
+    mieru_usession_advance(s, 501000);
+    assert(s->remote_close_paused == 0);
+    assert(s->remote_close_deadline_us == 1001000);
+    assert(sim.records[sim.count-1].n.protocol == 9);
+    assert(sim.records[sim.count-1].n.window_size == 1);
+    input(s, incoming(6,4095,0,16,"y"), 501001);
+    assert(s->state == MIERU_USESSION_CLOSED);
+    assert(sim.closes == 1 && sim.reason == 0);
+    assert(sim.records[sim.count-1].n.protocol == 5);
+    assert(mieru_usession_read(s, &b, 1) == 1 && b == 'x');
+    mieru_usession_free(s);
+
+    /* Consuming only zero-payload nodes (done == 0) also frees window. */
+    s = session(1400, 0);
+    for (uint32_t i = 0; i < 4096; ++i)
+        input(s, incoming(6,i,0,16,NULL), 1);
+    assert(mieru_usession_receive_window(s) == 0);
+    assert(!mieru_usession_has_unread(s));
+    input(s, incoming(4,4097,0,0,NULL), 1000);
+    mieru_usession_advance(s, 501000);
+    assert(s->remote_close_paused == 1 && !sim.closes);
+    assert(mieru_usession_read(s, &b, 1) == MIERU_USESSION_EAGAIN);
+    assert(s->ack_on_data == 1 && s->remote_close_paused == 1);
+    mieru_usession_advance(s, 501000);
+    assert(s->remote_close_paused == 0);
+    assert(s->remote_close_deadline_us == 1001000);
+    assert(sim.records[sim.count-1].n.protocol == 9);
+    assert(sim.records[sim.count-1].n.window_size == 4096);
+    input(s, incoming(6,4096,0,16,"z"), 501001);
+    assert(s->state == MIERU_USESSION_CLOSED);
+    assert(sim.closes == 1 && sim.reason == 0);
+    assert(mieru_usession_read(s, &b, 1) == 1 && b == 'z');
+    mieru_usession_free(s);
+}
+static void test_has_unread_zero_payload(void)
+{
+    mieru_usession_t *s = session(1400, 0);
+    input(s, incoming(6,0,0,16,NULL), 1);
+    input(s, incoming(6,1,0,16,NULL), 2);
+    assert(mieru_useg_len(s->recv_queue) == 2);
+    assert(!mieru_usession_has_unread(s));
+    input(s, incoming(6,2,0,16,"x"), 3);
+    assert(mieru_usession_has_unread(s));
+    mieru_usession_free(s);
+}
+static void test_remote_close_all_out_of_order(void)
+{
+    mieru_usession_t *s = session(1400, 0);
+    for (uint32_t i = 1; i <= 4096; ++i)
+        input(s, incoming(6,i,0,16,"x"), 1);
+    assert(mieru_useg_len(s->recv_queue) == 0);
+    assert(mieru_useg_len(s->recv_buf) == 4096);
+    assert(mieru_usession_receive_window(s) == 0);
+    assert(s->next_recv == 0);
+    input(s, incoming(4,4097,0,0,NULL), 1000);
+    assert(s->remote_close_state == REMOTE_CLOSE_PENDING);
+    assert(s->remote_close_seq == 4097);
+    assert(s->remote_close_paused == 0);
+    mieru_usession_advance(s, 1000);
+    assert(s->remote_close_paused == 0 && !sim.closes);
+    assert(mieru_usession_next_deadline_us(s) == 501000);
+    mieru_usession_advance(s, 500999);
+    assert(!sim.closes && s->state != MIERU_USESSION_CLOSED);
+    mieru_usession_advance(s, 501000);
+    assert(s->state == MIERU_USESSION_CLOSED);
+    assert(sim.closes == 1 && sim.reason == -1);
+    assert(sim.records[sim.count-1].n.protocol == 5);
+    mieru_usession_free(s);
+}
+static void test_remote_close_quota_exhausted(void)
+{
+    mieru_usession_t *s = session(1400,0);
+    mieru_useg_node_t close = incoming(4,5,0,0,NULL);
+    close.status_code = MIERU_SESSION_STATUS_QUOTA_EXHAUSTED;
+    input(s,close,10);
+    assert(s->state == MIERU_USESSION_CLOSED);
+    assert(s->remote_close_state == REMOTE_CLOSE_DONE);
+    assert(sim.closes == 1 && sim.reason == 0);
+    assert(sim.count == 1 && sim.records[0].n.protocol == 5);
+    assert(sim.records[0].n.seq == 0);
     mieru_usession_free(s);
 }
 int main(void)
 {
-    test_send(); test_retransmission(); test_early(); test_ack(); test_receive();
+    test_send(); test_retransmission(); test_early();
+    test_negative_clock_early(); test_ack(); test_receive();
     test_full(); test_heartbeat(); test_lifecycle(); test_cubic_trace(); test_idle();
     test_close_and_errors(); test_low_entropy(); test_mixed_loss_and_refresh();
-    test_boundaries();
+    test_boundaries(); test_backoff_and_karn(); test_graceful_close_loss();
+    test_close_stalls_and_retry_limit(); test_remote_close_disorder();
+    test_remote_close_grace(); test_remote_close_full_queue();
+    test_remote_close_window_pause();
+    test_remote_close_all_out_of_order();
+    test_has_unread_zero_payload();
+    test_remote_close_quota_exhausted();
     puts("test_usession: ok (12 Go behavior cases + faults/low-entropy/boundaries)");
     return 0;
 }

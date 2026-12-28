@@ -61,6 +61,7 @@ typedef struct {
     size_t mtu;
     ngx_flag_t allow_loopback_destination;
     ngx_flag_t user_hint_mandatory;
+    ngx_msec_t tcp_idle_timeout;
     ngx_int_t egress_default; /* NGX_CONF_UNSET；0=allow(DIRECT) 1=deny(REJECT) */
     ngx_array_t *users;       /* ngx_stream_mieru_user_pair_t，NULL=未配置 */
     ngx_array_t *egress_deny; /* ngx_stream_mieru_deny_t */
@@ -104,8 +105,10 @@ struct ngx_stream_mieru_usess_s {
     size_t up_len;
     size_t up_sent;
     size_t up_cap;
+    int64_t drain_deadline_us;
     unsigned connected : 1;
     unsigned udp_paused : 1;
+    unsigned close_after_flush : 1;
 };
 
 struct ngx_stream_mieru_conn_s {
@@ -122,6 +125,7 @@ struct ngx_stream_mieru_conn_s {
     ngx_stream_mieru_conn_t *udp_next;
     ngx_stream_mieru_uapp_t *uapps;
     mieru_packet_addr_t remote;
+    uint64_t last_activity_ms;
     unsigned closing : 1;    /* 黑洞语义：静默拆除，不再产生任何输出 */
     unsigned finalized : 1;  /* teardown 幂等保护 */
     unsigned down_stalled : 1; /* 因 upstream 积压暂停下游 recv */
@@ -168,6 +172,14 @@ void ngx_stream_mieru_egress_close_session(ngx_stream_mieru_conn_t *conn,
 /* teardown：关闭 conn 下全部 upstream 会话。 */
 void ngx_stream_mieru_egress_close_all(ngx_stream_mieru_conn_t *conn);
 
+/* UDP 协议关闭收尾：无待发 up_buf 时立即释放 usess，否则进入排空状态。 */
+void ngx_stream_mieru_egress_finish_udp(ngx_stream_mieru_conn_t *conn,
+                                        uint32_t sid, int64_t now_us);
+void ngx_stream_mieru_egress_sweep_udp(ngx_stream_mieru_conn_t *conn,
+                                       int64_t now_us);
+int64_t ngx_stream_mieru_egress_next_deadline_us(
+    const ngx_stream_mieru_conn_t *conn);
+
 /* 任一会话上行积压超过门限 → 1（下游 recv 门控）。 */
 ngx_uint_t ngx_stream_mieru_egress_backpressured(ngx_stream_mieru_conn_t *conn);
 
@@ -190,6 +202,7 @@ int ngx_stream_mieru_udp_write(ngx_stream_mieru_conn_t *conn, uint32_t sid,
 void ngx_stream_mieru_udp_close(ngx_stream_mieru_conn_t *conn, uint32_t sid,
     int reason);
 int ngx_stream_mieru_udp_blocked(ngx_stream_mieru_conn_t *conn, uint32_t sid);
+int ngx_stream_mieru_udp_errored(ngx_stream_mieru_conn_t *conn, uint32_t sid);
 void ngx_stream_mieru_udp_resume(ngx_stream_mieru_conn_t *conn);
 
 /* Quota glue: absent zones skip; internal errors log and fail open. */
