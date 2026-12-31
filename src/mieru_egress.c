@@ -499,7 +499,8 @@ int mieru_egress_add_rule(mieru_egress_t *eg,
         tmp.n_cidrs = n_cidrs;
     }
 
-    /* 域名列表（对齐 5.2：非空、不以 '.' 开头/结尾；"*" 合法）。 */
+    /* 域名列表（对齐 5.2：非空、不以 '.' 开头/结尾；"*" 合法），
+     * 校验通过后按 normalize_name 转为 ASCII 小写存储。 */
     if (n_domains > 0) {
         tmp.domains = calloc(n_domains, sizeof(*tmp.domains));
         if (tmp.domains == NULL) {
@@ -511,7 +512,8 @@ int mieru_egress_add_rule(mieru_egress_t *eg,
          * 为 calloc 零值，free(NULL) 安全。 */
         tmp.n_domains = n_domains;
         for (i = 0; i < n_domains; i++) {
-            size_t dl;
+            char norm[MIERU_DNS_NAME_MAX + 1];
+            size_t dl, nlen;
             if (domains[i] == NULL) {
                 goto invalid;
             }
@@ -520,7 +522,10 @@ int mieru_egress_add_rule(mieru_egress_t *eg,
                 domains[i][0] == '.' || domains[i][dl - 1] == '.') {
                 goto invalid;
             }
-            tmp.domains[i] = xstrdup(domains[i]);
+            /* 尾部 '.' 已被拒绝，normalize_name 等价于纯 ASCII 小写。 */
+            nlen = normalize_name(domains[i], dl, norm);
+            norm[nlen] = '\0';
+            tmp.domains[i] = xstrdup(norm);
             if (tmp.domains[i] == NULL) {
                 rule_reset(&tmp);
                 return MIERU_EGRESS_ERR_NOMEM;
@@ -636,26 +641,43 @@ static int cidr_match(const egress_cidr_t *c, const uint8_t *ip,
     return 1;
 }
 
-/* 域名匹配（对齐 matchEgressRule 的域名分支）：
- *   d == "*"            → 命中（仅精确串 "*" 是通配）；
- *   domain == d         → 精确命中；
- *   HasSuffix("." + d)  → 后缀命中（带点的标签边界）。
- * 比较严格按 host_len 字节（可含内嵌 NUL），大小写敏感、不去尾部
- * 点（对齐 Go：无规范化）。 */
+/* 域名匹配（对齐上游规范化后的 matchEgressRule 域名分支，取
+ * NormalizeDomainName 的 ASCII 实用子集）：
+ *   - 规则域名 d 在 add_rule 时已存为 ASCII 小写；
+ *   - d == "*" 先判，命中所有非空原始域名目标（包括 "."）；
+ *   - 其余规则先去除目标至多一个尾部 '.' 得到有效长度 eff_len，
+ *     再做 ASCII 大小写不敏感的精确或带点标签边界后缀比较。
+ * 全程零拷贝、严格按长度比较（可含内嵌 NUL），不写入固定栈缓冲；
+ * 调用方须保证 host[0..host_len) 有效（mieru_socks_request_t 为 256 字节）。 */
 static int domain_match(const char *d, const char *host,
                         size_t host_len) {
     size_t dl = strlen(d);
+    size_t eff_len = host_len;
+    size_t off, i;
 
     if (dl == 1 && d[0] == '*') {
         return 1;
     }
-    if (host_len == dl) {
-        return memcmp(host, d, dl) == 0;
+    if (eff_len > 0 && host[eff_len - 1] == '.') {
+        eff_len--;
     }
-    if (host_len > dl && host[host_len - dl - 1] == '.') {
-        return memcmp(host + host_len - dl, d, dl) == 0;
+    if (eff_len == dl) {
+        off = 0;
+    } else if (eff_len > dl && host[eff_len - dl - 1] == '.') {
+        off = eff_len - dl;
+    } else {
+        return 0;
     }
-    return 0;
+    for (i = 0; i < dl; i++) {
+        unsigned char ch = (unsigned char)host[off + i];
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = (unsigned char)(ch - 'A' + 'a');
+        }
+        if (ch != (unsigned char)d[i]) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 void mieru_egress_decide(const mieru_egress_t *eg,

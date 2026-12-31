@@ -1,5 +1,6 @@
 /* mieru 出口策略：DNS 静态映射 + 出口规则决策（DIRECT/PROXY/REJECT）。
- * 对齐 mieru v3.36 上游：
+ * 以 mieru v3.36 为基线，并吸纳上游 97a652b67a / 80aa487cd2 的出口
+ * 域名规则规范化修复：
  *   - 决策语义：pkg/socks5/egress.go（Server.FindAction →
  *     forwardToProxyAction / matchEgressRule），动作枚举对齐
  *     pkg/appctl/appctlpb/servercfg.pb.go 的 EgressAction
@@ -47,13 +48,16 @@
  *     （v4/v6 皆可），否则按 CIDR 前缀匹配（族必须一致；
  *     非规范 CIDR 如 10.0.0.1/8 合法，按掩码后比较，对齐
  *     net.ParseCIDR + IPNet.Contains）；
- *   - 域名目标：规则任一 domainNames 命中——"*" 精确串匹配所有
- *     非空域名；否则 domain == d（精确）或 HasSuffix(domain,
- *     "."+d)（带点的后缀边界，故 notexample.com 不命中
- *     example.com）。大小写敏感、不去尾部点（对齐 Go：
- *     matchEgressRule 不做任何规范化）。
+ *   - 域名目标：规则任一 domainNames 命中。规则域名存储前转为
+ *     ASCII 小写；匹配目标按 NormalizeDomainName 的 ASCII 实用
+ *     子集规范化（去除恰好一个尾部 '.'，比较时按 ASCII 小写）。
+ *     "*" 精确串先判，匹配所有非空原始域名（包括 "."）；其余
+ *     规则做规范化后的精确匹配或带点标签边界后缀匹配（故
+ *     EXAMPLE.COM. 命中 example.com，example.com.. 与
+ *     notexample.com 不命中，内嵌 NUL 按长度比较不截断）。
  *   - 空域名目标（host_len == 0）：对齐 Go 的
- *     len(addr)==0 && domain=="" 提前返回 DIRECT，不进规则评估。
+ *     len(addr)==0 && domain=="" 提前返回 DIRECT，不进规则评估
+ *     （"*" 也不命中）。
  *
  * PROXY 动作：从规则的 proxyNames 中按调用方注入的随机数取模
  * 选取（对齐 Go mrand.Intn），再在代理表中按名字查找。本模块
@@ -213,7 +217,8 @@ int mieru_egress_add_proxy(mieru_egress_t *eg, const char *name,
  *   - cidrs：每项为 "*" 或可解析的 CIDR（v4/v6 皆可；非规范形式
  *     如 10.0.0.1/8 合法，按掩码比较）；前缀长度 0..32 / 0..128；
  *   - domains：每项非空、不以 '.' 开头/结尾（"*" 合法，表示匹配
- *     所有非空域名）；长度 <= MIERU_DNS_NAME_MAX；
+ *     所有非空域名）；长度 <= MIERU_DNS_NAME_MAX；校验通过后以
+ *     ASCII 小写规范化存储（"*" 不变）；
  *   - action 必须是三个枚举值之一；
  *   - action == PROXY：proxy_names 非空且每个名字必须引用已注册
  *     的代理（须先 add_proxy 再 add_rule；未定义 → ERR_NAME）；

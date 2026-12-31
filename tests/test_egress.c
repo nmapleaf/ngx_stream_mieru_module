@@ -516,13 +516,37 @@ static void test_domain_decision(void) {
     req = mk_conn(MIERU_ADDR_DOMAIN, "fooexample.com");
     check_int("domain nosubstring miss", decide(eg, &req, 0, NULL),
               MIERU_EGRESS_DIRECT);
-    /* 大小写敏感（对齐 Go：matchEgressRule 不做规范化）。 */
+    /* 规范化：大小写不敏感 + 去除恰好一个尾部 '.'。 */
     req = mk_conn(MIERU_ADDR_DOMAIN, "EXAMPLE.COM");
-    check_int("domain case sensitive miss", decide(eg, &req, 0, NULL),
-              MIERU_EGRESS_DIRECT);
-    /* 尾部点不去除（对齐 Go）。 */
+    check_int("domain upper exact hit", decide(eg, &req, 0, NULL),
+              MIERU_EGRESS_REJECT);
+    req = mk_conn(MIERU_ADDR_DOMAIN, "ExAmPlE.cOm");
+    check_int("domain mixed case exact hit", decide(eg, &req, 0, NULL),
+              MIERU_EGRESS_REJECT);
     req = mk_conn(MIERU_ADDR_DOMAIN, "example.com.");
-    check_int("domain trailing dot miss", decide(eg, &req, 0, NULL),
+    check_int("domain trailing dot hit", decide(eg, &req, 0, NULL),
+              MIERU_EGRESS_REJECT);
+    req = mk_conn(MIERU_ADDR_DOMAIN, "EXAMPLE.COM.");
+    check_int("domain upper trailing dot hit", decide(eg, &req, 0, NULL),
+              MIERU_EGRESS_REJECT);
+    req = mk_conn(MIERU_ADDR_DOMAIN, "Sub.Example.COM.");
+    check_int("domain mixed subdomain trailing dot hit",
+              decide(eg, &req, 0, NULL), MIERU_EGRESS_REJECT);
+    req = mk_conn(MIERU_ADDR_DOMAIN, "sub.EXAMPLE.COM.");
+    check_int("domain mixed sub2 trailing dot hit",
+              decide(eg, &req, 0, NULL), MIERU_EGRESS_REJECT);
+    /* 只去一个尾部点，双点规范化后仍带尾点，不命中。 */
+    req = mk_conn(MIERU_ADDR_DOMAIN, "example.com..");
+    check_int("domain double trailing dot miss", decide(eg, &req, 0, NULL),
+              MIERU_EGRESS_DIRECT);
+    req = mk_conn(MIERU_ADDR_DOMAIN, "EXAMPLE.COM..");
+    check_int("domain upper double trailing dot miss",
+              decide(eg, &req, 0, NULL), MIERU_EGRESS_DIRECT);
+    req = mk_conn(MIERU_ADDR_DOMAIN, "NOTEXAMPLE.COM.");
+    check_int("domain partial suffix upper dot miss",
+              decide(eg, &req, 0, NULL), MIERU_EGRESS_DIRECT);
+    req = mk_conn(MIERU_ADDR_DOMAIN, ".");
+    check_int("dot domain misses normal rule", decide(eg, &req, 0, NULL),
               MIERU_EGRESS_DIRECT);
     /* 域名规则对 IP 目标不可见。 */
     req = mk_conn(MIERU_ADDR_IPV4, "93.184.216.34");
@@ -534,9 +558,57 @@ static void test_domain_decision(void) {
     check_int("domain embedded NUL no exact match",
               decide(eg, &req, 0, NULL), MIERU_EGRESS_DIRECT);
     req = mk_req(MIERU_SOCKS_CMD_CONNECT, MIERU_ADDR_DOMAIN,
+                 "EXAMPLE.COM\0evil", 16, 443);
+    check_int("domain upper embedded NUL no exact match",
+              decide(eg, &req, 0, NULL), MIERU_EGRESS_DIRECT);
+    req = mk_req(MIERU_SOCKS_CMD_CONNECT, MIERU_ADDR_DOMAIN,
                  "a.example.com\0.evil", 19, 443);
     check_int("domain embedded NUL no suffix match",
               decide(eg, &req, 0, NULL), MIERU_EGRESS_DIRECT);
+
+    mieru_egress_free(eg);
+}
+
+static void test_domain_rule_normalization(void) {
+    mieru_egress_t *eg = mieru_egress_new();
+    mieru_socks_request_t req;
+
+    check_int("add mixed-case domain rule",
+              mieru_egress_add_rule(eg, NULL, 0,
+                                    (const char *const[]){"ExAmPlE.CoM"}, 1,
+                                    MIERU_EGRESS_REJECT, NULL, 0),
+              MIERU_EGRESS_OK);
+    req = mk_conn(MIERU_ADDR_DOMAIN, "example.com");
+    check_int("mixed rule lower target exact",
+              decide(eg, &req, 0, NULL), MIERU_EGRESS_REJECT);
+    req = mk_conn(MIERU_ADDR_DOMAIN, "EXAMPLE.COM");
+    check_int("mixed rule upper target exact",
+              decide(eg, &req, 0, NULL), MIERU_EGRESS_REJECT);
+    req = mk_conn(MIERU_ADDR_DOMAIN, "WWW.Example.Com");
+    check_int("mixed rule mixed subdomain",
+              decide(eg, &req, 0, NULL), MIERU_EGRESS_REJECT);
+    req = mk_conn(MIERU_ADDR_DOMAIN, "www.example.com.");
+    check_int("mixed rule lower subdomain dot",
+              decide(eg, &req, 0, NULL), MIERU_EGRESS_REJECT);
+    req = mk_conn(MIERU_ADDR_DOMAIN, "example.com..");
+    check_int("mixed rule double dot miss",
+              decide(eg, &req, 0, NULL), MIERU_EGRESS_DIRECT);
+
+    /* 手工构造 host_len=256（> MIERU_DNS_NAME_MAX）且不写 NUL：
+     * 验证零拷贝逐字节比较小写化不依赖固定栈缓冲，也不越界。
+     * 直接填 req.host[0..255]，避开 mk_req 的 host[host_len] 写入。 */
+    memset(&req, 0, sizeof(req));
+    req.cmd = MIERU_SOCKS_CMD_CONNECT;
+    req.atyp = MIERU_ADDR_DOMAIN;
+    req.port = 443;
+    req.host_len = 256;
+    memset(req.host, 'A', 256);
+    memcpy(req.host + 256 - 11, "EXAMPLE.COM", 11);
+    check_int("overlong label without dot boundary miss",
+              decide(eg, &req, 0, NULL), MIERU_EGRESS_DIRECT);
+    req.host[256 - 12] = '.';
+    check_int("overlong label with dot boundary hit",
+              decide(eg, &req, 0, NULL), MIERU_EGRESS_REJECT);
 
     mieru_egress_free(eg);
 }
@@ -576,6 +648,12 @@ static void test_wildcard_and_order(void) {
     req = mk_conn(MIERU_ADDR_DOMAIN, "anything.example");
     check_int("domain star matches", decide(eg, &req, 0, NULL),
               MIERU_EGRESS_REJECT);
+    req = mk_conn(MIERU_ADDR_DOMAIN, ".");
+    check_int("domain star matches single dot", decide(eg, &req, 0, NULL),
+              MIERU_EGRESS_REJECT);
+    req = mk_conn(MIERU_ADDR_DOMAIN, "EXAMPLE.COM.");
+    check_int("domain star matches normalized domain",
+              decide(eg, &req, 0, NULL), MIERU_EGRESS_REJECT);
     req = mk_conn(MIERU_ADDR_IPV4, "203.0.113.1");
     check_int("domain star does not match ip",
               decide(eg, &req, 0, NULL), MIERU_EGRESS_DIRECT);
@@ -859,6 +937,7 @@ int main(void) {
     test_rule_validation();
     test_cidr_decision();
     test_domain_decision();
+    test_domain_rule_normalization();
     test_wildcard_and_order();
     test_proxy_decision();
     test_command_and_default();
