@@ -93,14 +93,15 @@ stream {
 | `mieru_traffic_pattern_nonce type=random\|printable\|printable_subset\|fixed [apply_to_all_udp=on\|off] [min_len=N] [max_len=N] [hex=...]` | stream, server | — | Nonce prefix rewriting; `min_len`/`max_len` in `[0,12]`; `hex=` is repeatable up to 32 prefixes of at most 12 bytes |
 | `mieru_traffic_pattern_padding max_middle=N max_end=N` | stream, server | — | Middle and end padding length caps in `[0,255]` (`0` disables padding) |
 | `mieru_traffic_pattern_low_entropy mode=off\|32\|40\|48\|56 [mask_rotation=none\|right_1..15\|left_1..15]` | stream, server | — | Low-entropy mode and mask rotation (`mode=56` is deprecated and mapped to `48`; `mode=ascii` is rejected) |
+| `mieru_traffic_pattern_tcp_fragment [enable=on\|off] [max_sleep_ms=N] [target=session\|first_write] [min_len=N] [max_len=N] [max_fragments=N]` | stream, server | — | TCP segment fragmentation; `max_sleep_ms` in `[0,100]`, `min_len`/`max_len` in `[0,1024]` (`0` = automatic sizing), `max_fragments` `0` (default cap 16) or `2..16` |
 | `mieru_traffic_pattern_encoded <base64>` | stream, server | — | Base64-encoded `TrafficPattern` protobuf; overrides inherited fine-grained settings |
 
-All seven `mieru_traffic_pattern*` directives can appear in `stream` or
+All eight `mieru_traffic_pattern*` directives can appear in `stream` or
 `server` context. In a `server` block, fine-grained directives inherit from
 `stream` field by field, a server `encoded` directive replaces the parent
 configuration as a whole, and `mieru_traffic_pattern off` disables an
 inherited pattern. Within one scope, `mieru_traffic_pattern_encoded` and any
-fine-grained `mieru_traffic_pattern_{seed,unlock_all,nonce,padding,low_entropy}`
+fine-grained `mieru_traffic_pattern_{seed,unlock_all,nonce,padding,low_entropy,tcp_fragment}`
 directive are mutually exclusive.
 
 Traffic pattern example:
@@ -116,10 +117,25 @@ stream {
         mieru_traffic_pattern_nonce type=printable min_len=4 max_len=8;
         mieru_traffic_pattern_padding max_middle=0 max_end=16;
         mieru_traffic_pattern_low_entropy mode=32 mask_rotation=left_2;
+        mieru_traffic_pattern_tcp_fragment enable=on target=first_write min_len=8 max_len=32 max_sleep_ms=5 max_fragments=4;
         proxy_pass 127.0.0.1:8080;
     }
 }
 ```
+
+TCP fragmentation (`tcpFragment`) is supported both via the fine-grained
+`mieru_traffic_pattern_tcp_fragment` directive and via `mieru_traffic_pattern_encoded`.
+On TCP it splits matching outbound segments into pieces and optionally waits
+between pieces with a non-blocking event timer (`max_sleep_ms` in `[0,100]` ms;
+0 disables the wait). `target=session` fragments session control segments
+(protocols 2..5); `target=first_write` fragments only the first outbound segment.
+When `tcpFragment` is enabled on a TCP listener, the module also sets
+`TCP_NODELAY` on the downstream socket (best effort, non-fatal) so fragments
+are not coalesced by Nagle even when the sleep is 0. For UDP listeners
+`tcpFragment` may be configured or inherited without error and has no effect
+on the UDP transport. Note that configuring `mieru_traffic_pattern_tcp_fragment`
+alone still enables `trafficPattern` (implicit generation still runs for
+`nonce` and `padding` fields that are not explicitly set).
 
 ## Client Configuration
 
@@ -145,10 +161,6 @@ Use the official Mieru client. For UDP underlay, add a UDP port binding:
 ## Limitations
 
 - SOCKS5 `CONNECT` only; no `UDP ASSOCIATE` or `BIND`.
-- Traffic pattern `tcpFragment` (TCP packet fragmentation with sleeps) is not
-  supported yet: it is not exposed by the fine-grained directives, and a
-  `TrafficPattern` supplied via `mieru_traffic_pattern_encoded` with
-  `tcpFragment.enable=true` ignores it with a warning.
 - Low-entropy traffic pattern applies to `stream` data segments and low-entropy
   UDP data after the client sends low-entropy data.
 - Quota counters are not persisted across process restarts (reload preserves them).

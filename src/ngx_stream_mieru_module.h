@@ -125,6 +125,11 @@ struct ngx_stream_mieru_conn_s {
     mieru_mux_t *mux;
     ngx_stream_mieru_srv_conf_t *conf;
     ngx_event_t tick;
+    ngx_event_t frag_timer;
+    mieru_tcp_fragment_plan_t frag_plan;
+    size_t frag_idx;
+    size_t frag_rem;
+    unsigned frag_active : 1;
     ngx_stream_mieru_usess_t *usess_head;
     uint8_t *down_buf;
     size_t down_len;

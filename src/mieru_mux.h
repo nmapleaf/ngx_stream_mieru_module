@@ -106,6 +106,19 @@ size_t mieru_mux_pending_output_size(const mieru_mux_t *m);
 int mieru_mux_drain_output(mieru_mux_t *m, uint8_t *out,
                            size_t *outlen);
 
+/* Inspect or drain serialized wire output with TCP fragment boundaries.
+ * peek_output_segment returns MIERU_MUX_AGAIN when the queue is empty and
+ * leaves outputs unchanged. drain_output_segment never crosses a fragment
+ * node boundary in either direction: a fragment node is drained alone, and a
+ * run of non-fragment nodes stops before the next fragment node. A zero
+ * capacity is a non-consuming query when the queue is non-empty (or returns
+ * MIERU_MUX_OK with *outlen=0 when empty and capacity is 0). */
+int mieru_mux_peek_output_segment(const mieru_mux_t *m, size_t *seg_len,
+                                  int *should_fragment);
+int mieru_mux_drain_output_segment(mieru_mux_t *m, uint8_t *out,
+                                   size_t *outlen, int *should_fragment,
+                                   int *seg_done);
+
 /* The open response is queued after successful admission, before
  * on_open_session/dial. This compatibility helper drains connection output;
  * status_code != 0 instead performs a silent upstream failure and adds no new

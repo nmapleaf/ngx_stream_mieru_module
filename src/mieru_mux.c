@@ -41,6 +41,8 @@ typedef struct mieru_mux_wire_node {
     uint8_t *data;
     size_t len;
     size_t offset;
+    uint8_t protocol;
+    uint8_t should_fragment;
     struct mieru_mux_wire_node *next;
 } mieru_mux_wire_node_t;
 
@@ -83,6 +85,7 @@ struct mieru_mux {
     mieru_mux_wire_node_t *wire_head;
     mieru_mux_wire_node_t *wire_tail;
     size_t pending_wire_bytes;
+    int first_wire_emitted;
 
     int fixed_time;
     uint64_t fixed_unix_sec;
@@ -320,7 +323,8 @@ static int fail_on_output_error(mieru_mux_t *m, int rc) {
     return rc;
 }
 
-static int wire_append(mieru_mux_t *m, uint8_t *data, size_t len) {
+static int wire_append(mieru_mux_t *m, uint8_t *data, size_t len,
+                       uint8_t protocol, uint8_t should_fragment) {
     mieru_mux_wire_node_t *node;
 
     if (len == 0) {
@@ -341,6 +345,8 @@ static int wire_append(mieru_mux_t *m, uint8_t *data, size_t len) {
     }
     node->data = data;
     node->len = len;
+    node->protocol = protocol;
+    node->should_fragment = should_fragment;
     if (m->wire_tail != NULL) {
         m->wire_tail->next = node;
     } else {
@@ -399,6 +405,8 @@ static int serialize_output(mieru_mux_t *m,
     size_t payload_len = 0;
     size_t offset;
     int is_le_data = 0;
+    int is_first_write;
+    int should_frag;
     int rc;
 
     if (output == NULL || output->payload_len > MIERU_MAX_PAYLOAD ||
@@ -551,10 +559,15 @@ static int serialize_output(mieru_mux_t *m,
         memcpy(wire + offset, suffix, suffix_len);
         offset += suffix_len;
     }
-    rc = wire_append(m, wire, offset);
+    is_first_write = !m->first_wire_emitted;
+    should_frag = mieru_tcp_fragment_should_split(&m->tp, output->protocol,
+                                                  is_first_write);
+    rc = wire_append(m, wire, offset, output->protocol,
+                     (uint8_t)(should_frag != 0));
     if (rc != MIERU_MUX_OK) {
         return rc;
     }
+    m->first_wire_emitted = 1;
     (void)m->mtu; /* StreamTransport padding is not MTU constrained. */
     return MIERU_MUX_OK;
 }
@@ -1269,6 +1282,124 @@ int mieru_mux_drain_output(mieru_mux_t *m, uint8_t *out,
     }
     *outlen = copied;
     return copied == 0 && capacity != 0 ? MIERU_MUX_AGAIN : MIERU_MUX_OK;
+}
+
+int mieru_mux_peek_output_segment(const mieru_mux_t *m, size_t *seg_len,
+                                  int *should_fragment) {
+    if (m == NULL) {
+        return MIERU_MUX_ERR_INVALID;
+    }
+    if (m->wire_head == NULL) {
+        return MIERU_MUX_AGAIN;
+    }
+    if (seg_len != NULL) {
+        *seg_len = m->wire_head->len - m->wire_head->offset;
+    }
+    if (should_fragment != NULL) {
+        *should_fragment = m->wire_head->should_fragment != 0 ? 1 : 0;
+    }
+    return MIERU_MUX_OK;
+}
+
+static void wire_pop_node(mieru_mux_t *m, mieru_mux_wire_node_t *node) {
+    m->wire_head = node->next;
+    if (m->wire_head == NULL) {
+        m->wire_tail = NULL;
+    }
+    free(node->data);
+    free(node);
+}
+
+int mieru_mux_drain_output_segment(mieru_mux_t *m, uint8_t *out,
+                                   size_t *outlen, int *should_fragment,
+                                   int *seg_done) {
+    size_t capacity;
+    size_t copied = 0;
+
+    if (m == NULL || outlen == NULL) {
+        return MIERU_MUX_ERR_INVALID;
+    }
+    capacity = *outlen;
+    if (capacity != 0 && out == NULL) {
+        return MIERU_MUX_ERR_INVALID;
+    }
+    if (m->wire_head == NULL) {
+        *outlen = 0;
+        if (capacity == 0) {
+            if (should_fragment != NULL) {
+                *should_fragment = 0;
+            }
+            if (seg_done != NULL) {
+                *seg_done = 0;
+            }
+            return MIERU_MUX_OK;
+        }
+        return MIERU_MUX_AGAIN;
+    }
+    if (capacity == 0) {
+        *outlen = 0;
+        if (should_fragment != NULL) {
+            *should_fragment = m->wire_head->should_fragment != 0 ? 1 : 0;
+        }
+        if (seg_done != NULL) {
+            *seg_done = 0;
+        }
+        return MIERU_MUX_OK;
+    }
+
+    if (m->wire_head->should_fragment != 0) {
+        mieru_mux_wire_node_t *node = m->wire_head;
+        size_t available = node->len - node->offset;
+        size_t take = capacity < available ? capacity : available;
+        int done = 0;
+
+        memcpy(out, node->data + node->offset, take);
+        node->offset += take;
+        m->pending_wire_bytes -= take;
+        if (node->offset == node->len) {
+            wire_pop_node(m, node);
+            done = 1;
+        }
+        *outlen = take;
+        if (should_fragment != NULL) {
+            *should_fragment = 1;
+        }
+        if (seg_done != NULL) {
+            *seg_done = done;
+        }
+        return MIERU_MUX_OK;
+    }
+
+    {
+        int last_boundary = 1;
+
+        while (copied < capacity && m->wire_head != NULL &&
+               m->wire_head->should_fragment == 0) {
+            mieru_mux_wire_node_t *node = m->wire_head;
+            size_t available = node->len - node->offset;
+            size_t take = capacity - copied;
+
+            if (take > available) {
+                take = available;
+            }
+            memcpy(out + copied, node->data + node->offset, take);
+            node->offset += take;
+            copied += take;
+            m->pending_wire_bytes -= take;
+            last_boundary = (node->offset == node->len) ? 1 : 0;
+            if (node->offset == node->len) {
+                wire_pop_node(m, node);
+            }
+        }
+        *outlen = copied;
+        if (should_fragment != NULL) {
+            *should_fragment = 0;
+        }
+        if (seg_done != NULL) {
+            *seg_done = last_boundary;
+        }
+    }
+    return MIERU_MUX_OK;
 }
 
 int mieru_mux_open_session_resp(mieru_mux_t *m, uint32_t session_id,

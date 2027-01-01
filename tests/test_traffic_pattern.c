@@ -826,12 +826,811 @@ static void test_decode_base64(void) {
     }
 }
 
+static void test_tcp_fragment_validate_and_effective(void) {
+    mieru_traffic_pattern_raw_t raw;
+    mieru_traffic_pattern_t tp;
+    char err[128];
+    int v;
+
+    mieru_traffic_pattern_init_default(&tp);
+    check_long("init tcp_fragment_enabled=0", tp.tcp_fragment_enabled, 0);
+    check_long("init tcp_fragment_target=0", tp.tcp_fragment_target, 0);
+    check_long("init tcp_fragment_max_sleep_ms=0", tp.tcp_fragment_max_sleep_ms, 0);
+    check_long("init tcp_fragment_max_fragments=0", tp.tcp_fragment_max_fragments, 0);
+    check_long("init tcp_fragment_min_len=0", tp.tcp_fragment_min_len, 0);
+    check_long("init tcp_fragment_max_len=0", tp.tcp_fragment_max_len, 0);
+
+    memset(&raw, 0, sizeof(raw));
+    raw.tcp_fragment.has_enable = 1;
+    raw.tcp_fragment.enable = 1;
+    raw.tcp_fragment.max_sleep_ms = -1;
+    raw.tcp_fragment.target = 99;
+    raw.tcp_fragment.min_len = 9999;
+    raw.tcp_fragment.max_len = -5;
+    raw.tcp_fragment.max_fragments = 1;
+    check_long("raw unset tcp fields ignore backing",
+               mieru_traffic_pattern_validate(&raw, err, sizeof(err)), 0);
+
+    memset(&raw, 0, sizeof(raw));
+    raw.tcp_fragment.has_max_sleep_ms = 1;
+    raw.tcp_fragment.max_sleep_ms = 0;
+    check_long("raw max_sleep_ms 0 ok", mieru_traffic_pattern_validate(&raw, err, sizeof(err)), 0);
+    raw.tcp_fragment.max_sleep_ms = 100;
+    check_long("raw max_sleep_ms 100 ok", mieru_traffic_pattern_validate(&raw, err, sizeof(err)), 0);
+    raw.tcp_fragment.max_sleep_ms = -1;
+    check_long("raw max_sleep_ms -1 rejected", mieru_traffic_pattern_validate(&raw, err, sizeof(err)), -1);
+    raw.tcp_fragment.max_sleep_ms = 101;
+    check_long("raw max_sleep_ms 101 rejected", mieru_traffic_pattern_validate(&raw, err, sizeof(err)), -1);
+
+    memset(&raw, 0, sizeof(raw));
+    raw.tcp_fragment.has_target = 1;
+    raw.tcp_fragment.target = 0;
+    check_long("raw target 0 ok", mieru_traffic_pattern_validate(&raw, err, sizeof(err)), 0);
+    raw.tcp_fragment.target = 1;
+    check_long("raw target 1 ok", mieru_traffic_pattern_validate(&raw, err, sizeof(err)), 0);
+    raw.tcp_fragment.target = 2;
+    check_long("raw target 2 rejected", mieru_traffic_pattern_validate(&raw, err, sizeof(err)), -1);
+    raw.tcp_fragment.target = -1;
+    check_long("raw target -1 rejected", mieru_traffic_pattern_validate(&raw, err, sizeof(err)), -1);
+
+    memset(&raw, 0, sizeof(raw));
+    raw.tcp_fragment.has_min_len = 1;
+    raw.tcp_fragment.min_len = 0;
+    check_long("raw min_len 0 ok", mieru_traffic_pattern_validate(&raw, err, sizeof(err)), 0);
+    raw.tcp_fragment.min_len = 1024;
+    check_long("raw min_len 1024 ok", mieru_traffic_pattern_validate(&raw, err, sizeof(err)), 0);
+    raw.tcp_fragment.min_len = -1;
+    check_long("raw min_len -1 rejected", mieru_traffic_pattern_validate(&raw, err, sizeof(err)), -1);
+    raw.tcp_fragment.min_len = 1025;
+    check_long("raw min_len 1025 rejected", mieru_traffic_pattern_validate(&raw, err, sizeof(err)), -1);
+
+    memset(&raw, 0, sizeof(raw));
+    raw.tcp_fragment.has_max_len = 1;
+    raw.tcp_fragment.max_len = 0;
+    check_long("raw max_len 0 ok", mieru_traffic_pattern_validate(&raw, err, sizeof(err)), 0);
+    raw.tcp_fragment.max_len = 1024;
+    check_long("raw max_len 1024 ok", mieru_traffic_pattern_validate(&raw, err, sizeof(err)), 0);
+    raw.tcp_fragment.max_len = -1;
+    check_long("raw max_len -1 rejected", mieru_traffic_pattern_validate(&raw, err, sizeof(err)), -1);
+    raw.tcp_fragment.max_len = 1025;
+    check_long("raw max_len 1025 rejected", mieru_traffic_pattern_validate(&raw, err, sizeof(err)), -1);
+
+    memset(&raw, 0, sizeof(raw));
+    raw.tcp_fragment.has_min_len = 1;
+    raw.tcp_fragment.has_max_len = 1;
+    raw.tcp_fragment.min_len = 100;
+    raw.tcp_fragment.max_len = 100;
+    check_long("raw min==max 100 ok", mieru_traffic_pattern_validate(&raw, err, sizeof(err)), 0);
+    raw.tcp_fragment.min_len = 101;
+    check_long("raw min 101 > max 100 rejected", mieru_traffic_pattern_validate(&raw, err, sizeof(err)), -1);
+    raw.tcp_fragment.min_len = 100;
+    raw.tcp_fragment.max_len = 0;
+    check_long("raw min 100 max 0 ok", mieru_traffic_pattern_validate(&raw, err, sizeof(err)), 0);
+    raw.tcp_fragment.min_len = 0;
+    raw.tcp_fragment.max_len = 100;
+    check_long("raw min 0 max 100 ok", mieru_traffic_pattern_validate(&raw, err, sizeof(err)), 0);
+
+    memset(&raw, 0, sizeof(raw));
+    raw.tcp_fragment.has_max_fragments = 1;
+    for (v = 0; v <= 17; v++) {
+        int want = (v == 0 || (v >= 2 && v <= 16)) ? 0 : -1;
+        raw.tcp_fragment.max_fragments = v;
+        if (mieru_traffic_pattern_validate(&raw, err, sizeof(err)) != want) {
+            check_long("raw max_fragments range failed at v", v, want);
+            break;
+        }
+    }
+    check_long("raw max_fragments 0..17 checked", v, 18);
+    raw.tcp_fragment.max_fragments = -1;
+    check_long("raw max_fragments -1 rejected", mieru_traffic_pattern_validate(&raw, err, sizeof(err)), -1);
+}
+
+
+static void test_tcp_fragment_effective(void) {
+    mieru_traffic_pattern_t tp;
+
+    mieru_traffic_pattern_init_default(&tp);
+    tp.enabled = 1;
+    tp.tcp_fragment_enabled = 1;
+    tp.tcp_fragment_target = 1;
+    tp.tcp_fragment_max_sleep_ms = 50;
+    tp.tcp_fragment_min_len = 8;
+    tp.tcp_fragment_max_len = 64;
+    tp.tcp_fragment_max_fragments = 4;
+    check_long("eff valid tcp fields accepted",
+               mieru_traffic_pattern_validate_effective(&tp), 0);
+
+    tp.tcp_fragment_enabled = 2;
+    check_long("eff tcp enabled 2 rejected", mieru_traffic_pattern_validate_effective(&tp), -1);
+    tp.tcp_fragment_enabled = 1;
+
+    tp.tcp_fragment_target = 2;
+    check_long("eff tcp target 2 rejected", mieru_traffic_pattern_validate_effective(&tp), -1);
+    tp.tcp_fragment_target = 0;
+    check_long("eff tcp target 0 accepted", mieru_traffic_pattern_validate_effective(&tp), 0);
+    tp.tcp_fragment_target = 1;
+
+    tp.tcp_fragment_max_sleep_ms = 100;
+    check_long("eff max_sleep 100 accepted", mieru_traffic_pattern_validate_effective(&tp), 0);
+    tp.tcp_fragment_max_sleep_ms = 101;
+    check_long("eff max_sleep 101 rejected", mieru_traffic_pattern_validate_effective(&tp), -1);
+    tp.tcp_fragment_max_sleep_ms = 50;
+
+    tp.tcp_fragment_min_len = 1024;
+    tp.tcp_fragment_max_len = 1024;
+    check_long("eff min/max 1024 accepted", mieru_traffic_pattern_validate_effective(&tp), 0);
+    tp.tcp_fragment_min_len = 1025;
+    check_long("eff min 1025 rejected", mieru_traffic_pattern_validate_effective(&tp), -1);
+    tp.tcp_fragment_min_len = 8;
+
+    tp.tcp_fragment_max_len = 1025;
+    check_long("eff max 1025 rejected", mieru_traffic_pattern_validate_effective(&tp), -1);
+    tp.tcp_fragment_max_len = 64;
+
+    tp.tcp_fragment_min_len = 100;
+    tp.tcp_fragment_max_len = 50;
+    check_long("eff min>max both>0 rejected", mieru_traffic_pattern_validate_effective(&tp), -1);
+    tp.tcp_fragment_max_len = 0;
+    check_long("eff min>0 max=0 accepted", mieru_traffic_pattern_validate_effective(&tp), 0);
+    tp.tcp_fragment_min_len = 0;
+    tp.tcp_fragment_max_len = 50;
+    check_long("eff min=0 max>0 accepted", mieru_traffic_pattern_validate_effective(&tp), 0);
+    tp.tcp_fragment_min_len = 8;
+}
+
+static void check_tf_resolved(int32_t seed, int ua, int en, int ms, int target,
+                              int min_l, int max_l, int max_f) {
+    mieru_traffic_pattern_raw_t raw;
+    mieru_traffic_pattern_t tp;
+    char err[128];
+    char label[128];
+
+    memset(&raw, 0, sizeof(raw));
+    raw.has_seed = 1;
+    raw.seed = seed;
+    raw.has_unlock_all = 1;
+    raw.unlock_all = ua;
+    check_long("resolve tf rc", mieru_traffic_pattern_resolve(&raw, &tp, err, sizeof(err)), 0);
+    snprintf(label, sizeof(label), "tf golden seed=%d ua=%d", (int)seed, ua);
+    check_true(label, tp.tcp_fragment_enabled == en &&
+               tp.tcp_fragment_max_sleep_ms == ms &&
+               tp.tcp_fragment_target == target &&
+               tp.tcp_fragment_min_len == min_l &&
+               tp.tcp_fragment_max_len == max_l &&
+               tp.tcp_fragment_max_fragments == max_f);
+}
+
+static void test_tcp_fragment_resolve(void) {
+    /* Expected tuples independently computed with Python hashlib.sha256. */
+    check_tf_resolved(42, 0, 0, 0, 1, 0, 0, 0);
+    check_tf_resolved(42, 1, 1, 55, 1, 50, 62, 5);
+    check_tf_resolved(7, 0, 0, 0, 1, 0, 0, 0);
+    check_tf_resolved(7, 1, 1, 92, 1, 29, 38, 3);
+    check_tf_resolved(123456, 1, 1, 2, 1, 47, 88, 5);
+    check_tf_resolved(-99, 1, 1, 59, 1, 47, 57, 0);
+
+    /* Explicit max_len=10 clamps implicit min_len upper bound to 10. */
+    {
+        mieru_traffic_pattern_raw_t raw;
+        mieru_traffic_pattern_t tp;
+        char err[128];
+        int i, max_seen = -1;
+        for (i = 0; i < 200; i++) {
+            memset(&raw, 0, sizeof(raw));
+            raw.has_seed = 1;
+            raw.seed = i;
+            raw.has_unlock_all = 1;
+            raw.unlock_all = 1;
+            raw.tcp_fragment.has_max_len = 1;
+            raw.tcp_fragment.max_len = 10;
+            if (mieru_traffic_pattern_resolve(&raw, &tp, err, sizeof(err)) != 0) {
+                check_long("resolve with explicit max_len=10 rc", 1, 0);
+                return;
+            }
+            if (tp.tcp_fragment_min_len > 10 || tp.tcp_fragment_max_len != 10) {
+                check_long("explicit max_len=10 bound violated at seed", i, -1);
+                return;
+            }
+            if ((int)tp.tcp_fragment_min_len > max_seen) max_seen = tp.tcp_fragment_min_len;
+        }
+        check_true("explicit max_len=10 reaches varied min_len values", max_seen >= 5);
+    }
+    /* Explicit max_len=10 Python exact tuple. */
+    {
+        mieru_traffic_pattern_raw_t raw;
+        mieru_traffic_pattern_t tp;
+        char err[128];
+        memset(&raw, 0, sizeof(raw));
+        raw.has_seed = 1; raw.seed = 42;
+        raw.has_unlock_all = 1; raw.unlock_all = 1;
+        raw.tcp_fragment.has_max_len = 1; raw.tcp_fragment.max_len = 10;
+        check_long("resolve seed 42 max_len=10 rc",
+                   mieru_traffic_pattern_resolve(&raw, &tp, err, sizeof(err)), 0);
+        check_true("seed 42 max_len=10 tuple matches Python (1,55,1,3,10,5)",
+                   tp.tcp_fragment_enabled == 1 && tp.tcp_fragment_max_sleep_ms == 55 &&
+                   tp.tcp_fragment_target == 1 && tp.tcp_fragment_min_len == 3 &&
+                   tp.tcp_fragment_max_len == 10 && tp.tcp_fragment_max_fragments == 5);
+    }
+
+    /* Explicit min_len=200 raises implicit max_len upper bound to 400. */
+    {
+        mieru_traffic_pattern_raw_t raw;
+        mieru_traffic_pattern_t tp;
+        char err[128];
+        int i;
+        for (i = 0; i < 200; i++) {
+            memset(&raw, 0, sizeof(raw));
+            raw.has_seed = 1;
+            raw.seed = i;
+            raw.has_unlock_all = 1;
+            raw.unlock_all = 1;
+            raw.tcp_fragment.has_min_len = 1;
+            raw.tcp_fragment.min_len = 200;
+            if (mieru_traffic_pattern_resolve(&raw, &tp, err, sizeof(err)) != 0 ||
+                tp.tcp_fragment_min_len != 200 || tp.tcp_fragment_max_len < 200 ||
+                tp.tcp_fragment_max_len > 400) {
+                check_long("explicit min_len=200 implicit max bound violated at seed", i, -1);
+                return;
+            }
+        }
+        check_long("explicit min_len=200 implicit max in [200,400] 200 seeds", i, 200);
+
+        raw.seed = 42;
+        check_long("resolve seed 42 min_len=200 rc",
+                   mieru_traffic_pattern_resolve(&raw, &tp, err, sizeof(err)), 0);
+        check_long("seed 42 min_len=200 implicit max_len matches Python 386",
+                   tp.tcp_fragment_max_len, 386);
+
+        raw.seed = 7;
+        raw.tcp_fragment.min_len = 1000;
+        check_long("resolve seed 7 min_len=1000 rc",
+                   mieru_traffic_pattern_resolve(&raw, &tp, err, sizeof(err)), 0);
+        check_true("seed 7 min_len=1000 implicit max_len clamped to [1000,1024] (Python 1011)",
+                   tp.tcp_fragment_min_len == 1000 && tp.tcp_fragment_max_len == 1011);
+    }
+
+    /* Explicit fields preserved with unlock_all=0; sweep 2000 seeds for ranges. */
+    {
+        mieru_traffic_pattern_raw_t raw;
+        mieru_traffic_pattern_t tp;
+        char err[128];
+        int i, ua, saw_mf_zero = 0, saw_mf_nonzero = 0;
+        memset(&raw, 0, sizeof(raw));
+        raw.has_seed = 1; raw.seed = 5;
+        raw.has_unlock_all = 1; raw.unlock_all = 0;
+        raw.tcp_fragment.has_enable = 1; raw.tcp_fragment.enable = 1;
+        raw.tcp_fragment.has_max_sleep_ms = 1; raw.tcp_fragment.max_sleep_ms = 25;
+        raw.tcp_fragment.has_target = 1; raw.tcp_fragment.target = 0;
+        raw.tcp_fragment.has_min_len = 1; raw.tcp_fragment.min_len = 10;
+        raw.tcp_fragment.has_max_len = 1; raw.tcp_fragment.max_len = 20;
+        raw.tcp_fragment.has_max_fragments = 1; raw.tcp_fragment.max_fragments = 4;
+        check_long("resolve explicit tcp fields rc",
+                   mieru_traffic_pattern_resolve(&raw, &tp, err, sizeof(err)), 0);
+        check_true("explicit tcp fields preserved under unlock_all=0",
+                   tp.tcp_fragment_enabled == 1 && tp.tcp_fragment_max_sleep_ms == 25 &&
+                   tp.tcp_fragment_target == 0 && tp.tcp_fragment_min_len == 10 &&
+                   tp.tcp_fragment_max_len == 20 && tp.tcp_fragment_max_fragments == 4);
+
+        for (i = 0; i < 2000; i++) {
+            for (ua = 0; ua <= 1; ua++) {
+                memset(&raw, 0, sizeof(raw));
+                raw.has_seed = 1;
+                raw.seed = (int32_t)(i * 6151 - 900000);
+                raw.has_unlock_all = 1;
+                raw.unlock_all = ua;
+                if (mieru_traffic_pattern_resolve(&raw, &tp, err, sizeof(err)) != 0 ||
+                    mieru_traffic_pattern_validate_effective(&tp) != 0 ||
+                    tp.tcp_fragment_target != 1 ||
+                    (ua == 0 && (tp.tcp_fragment_enabled != 0 || tp.tcp_fragment_max_sleep_ms != 0 ||
+                                 tp.tcp_fragment_min_len != 0 || tp.tcp_fragment_max_len != 0 ||
+                                 tp.tcp_fragment_max_fragments != 0)) ||
+                    (ua == 1 && (tp.tcp_fragment_max_sleep_ms < 1 || tp.tcp_fragment_max_sleep_ms > 100 ||
+                                 tp.tcp_fragment_min_len > 64 || tp.tcp_fragment_min_len > tp.tcp_fragment_max_len ||
+                                 tp.tcp_fragment_max_len > 1024 ||
+                                 !(tp.tcp_fragment_max_fragments == 0 ||
+                                   (tp.tcp_fragment_max_fragments >= 2 && tp.tcp_fragment_max_fragments <= 8))))) {
+                    printf("FAIL sweep tcp implicit seed=%d unlock_all=%d out of range\n",
+                           (int)raw.seed, (int)ua);
+                    check_true("tcp implicit 2000-seed sweep range", 0);
+                    return;
+                }
+                if (ua == 1 && tp.tcp_fragment_max_fragments == 0) saw_mf_zero = 1;
+                if (ua == 1 && tp.tcp_fragment_max_fragments != 0) saw_mf_nonzero = 1;
+            }
+        }
+        check_true("2000 seeds x unlock_all implicit tcp ranges valid", i == 2000);
+        check_true("implicit max_fragments produces both 0 and 2..8",
+                   saw_mf_zero && saw_mf_nonzero);
+    }
+}
+
+static void add_pb_varint_field(uint8_t *buf, size_t *pos, uint32_t field,
+                                uint64_t val) {
+    *pos += put_varint(buf + *pos, ((uint64_t)field << 3) | 0);
+    *pos += put_varint(buf + *pos, val);
+}
+
+static size_t wrap_tf_submsg(const uint8_t *sub, size_t sub_len,
+                             uint8_t *outer) {
+    size_t pos = 0;
+    outer[pos++] = 0x1A;
+    pos += put_varint(outer + pos, sub_len);
+    memcpy(outer + pos, sub, sub_len);
+    return pos + sub_len;
+}
+
+static void expect_tf_submsg_fail(const char *label, const uint8_t *sub,
+                                  size_t sub_len) {
+    uint8_t outer[512];
+    char b64[2048];
+    size_t olen = wrap_tf_submsg(sub, sub_len, outer);
+    encode_b64(outer, olen, b64, sizeof(b64));
+    expect_b64_fail(label, b64, strlen(b64));
+}
+
+static void test_tcp_fragment_decode(void) {
+    mieru_traffic_pattern_raw_t raw;
+    mieru_traffic_pattern_t tp;
+    uint8_t sub[512], outer[1024];
+    char b64[2048];
+    size_t slen = 0, olen;
+    int frag = -1;
+
+    add_pb_varint_field(sub, &slen, 1, 1);
+    add_pb_varint_field(sub, &slen, 2, 77);
+    add_pb_varint_field(sub, &slen, 3, 0);
+    add_pb_varint_field(sub, &slen, 4, 15);
+    add_pb_varint_field(sub, &slen, 5, 90);
+    add_pb_varint_field(sub, &slen, 6, 3);
+    olen = wrap_tf_submsg(sub, slen, outer);
+    check_long("encode all-6 tf b64", encode_b64(outer, olen, b64, sizeof(b64)) >= 0, 1);
+    check_long("decode all 6 tf fields rc",
+               mieru_traffic_pattern_decode_base64(b64, strlen(b64), &raw, &frag, NULL, 0), 0);
+    check_long("all-6 frag flag out param", frag, 1);
+    check_true("all-6 raw tcp_fragment fields exact",
+               raw.tcp_fragment.has_enable && raw.tcp_fragment.enable == 1 &&
+               raw.tcp_fragment.has_max_sleep_ms && raw.tcp_fragment.max_sleep_ms == 77 &&
+               raw.tcp_fragment.has_target && raw.tcp_fragment.target == 0 &&
+               raw.tcp_fragment.has_min_len && raw.tcp_fragment.min_len == 15 &&
+               raw.tcp_fragment.has_max_len && raw.tcp_fragment.max_len == 90 &&
+               raw.tcp_fragment.has_max_fragments && raw.tcp_fragment.max_fragments == 3);
+    check_long("all-6 raw validate ok", mieru_traffic_pattern_validate(&raw, NULL, 0), 0);
+    check_long("all-6 raw resolve ok",
+               mieru_traffic_pattern_resolve(&raw, &tp, NULL, 0), 0);
+    check_true("all-6 resolved effective matches explicit fields",
+               tp.tcp_fragment_enabled == 1 && tp.tcp_fragment_max_sleep_ms == 77 &&
+               tp.tcp_fragment_target == 0 && tp.tcp_fragment_min_len == 15 &&
+               tp.tcp_fragment_max_len == 90 && tp.tcp_fragment_max_fragments == 3);
+}
+
+static void test_tcp_fragment_decode_edges(void) {
+    mieru_traffic_pattern_raw_t raw;
+    uint8_t sub1[64], sub2[64], full[256];
+    char b64[2048];
+    size_t l1 = 0, l2 = 0, fl = 0;
+    int frag = 0;
+
+    add_pb_varint_field(sub1, &l1, 1, 1);
+    add_pb_varint_field(sub1, &l1, 4, 7);
+    add_pb_varint_field(sub1, &l1, 5, 50);
+    add_pb_varint_field(sub2, &l2, 4, 20);
+    add_pb_varint_field(sub2, &l2, 4, 33);
+    add_pb_varint_field(sub2, &l2, 1, 0);
+    add_pb_varint_field(sub2, &l2, 6, 8);
+    fl = wrap_tf_submsg(sub1, l1, full);
+    fl += wrap_tf_submsg(sub2, l2, full + fl);
+    encode_b64(full, fl, b64, sizeof(b64));
+    check_long("decode merged tf submessages rc",
+               mieru_traffic_pattern_decode_base64(b64, strlen(b64), &raw, &frag, NULL, 0), 0);
+    check_true("merge preserves max_len and overwrites min_len=33",
+               raw.tcp_fragment.has_min_len && raw.tcp_fragment.min_len == 33 &&
+               raw.tcp_fragment.has_max_len && raw.tcp_fragment.max_len == 50 &&
+               raw.tcp_fragment.has_max_fragments && raw.tcp_fragment.max_fragments == 8);
+    check_true("merge last enable=0 clears frag flag and enable",
+               raw.tcp_fragment.has_enable && raw.tcp_fragment.enable == 0 && frag == 0);
+
+    l2 = 0;
+    add_pb_varint_field(sub2, &l2, 3, 1);
+    fl = wrap_tf_submsg(sub1, l1, full);
+    fl += wrap_tf_submsg(sub2, l2, full + fl);
+    encode_b64(full, fl, b64, sizeof(b64));
+    frag = 0;
+    check_long("decode second tf submessage without enable",
+               mieru_traffic_pattern_decode_base64(b64, strlen(b64), &raw, &frag, NULL, 0), 0);
+    check_true("omitted enable in later submsg keeps enable=1",
+               raw.tcp_fragment.enable == 1 && frag == 1 &&
+               raw.tcp_fragment.target == 1);
+
+    {
+        uint8_t neg_sub[64];
+        size_t nl = 0;
+        add_pb_varint_field(neg_sub, &nl, 4, (uint64_t)(int64_t)-1);
+        fl = wrap_tf_submsg(neg_sub, nl, full);
+        encode_b64(full, fl, b64, sizeof(b64));
+        check_long("decode negative minLen wire ok",
+                   mieru_traffic_pattern_decode_base64(b64, strlen(b64), &raw, &frag, NULL, 0), 0);
+        check_long("negative minLen stored as -1", raw.tcp_fragment.min_len, -1);
+        check_long("negative minLen rejected by validate",
+                   mieru_traffic_pattern_validate(&raw, NULL, 0), -1);
+    }
+
+    {
+        uint8_t wt_sub[64];
+        size_t wl = 0;
+        wt_sub[wl++] = 0x22; /* field 4 wire type 2 */
+        wt_sub[wl++] = 0x02;
+        wt_sub[wl++] = 0xAA;
+        wt_sub[wl++] = 0xBB;
+        add_pb_varint_field(wt_sub, &wl, 5, 44);
+        fl = wrap_tf_submsg(wt_sub, wl, full);
+        encode_b64(full, fl, b64, sizeof(b64));
+        check_long("decode wrong wire type in tf skipped",
+                   mieru_traffic_pattern_decode_base64(b64, strlen(b64), &raw, &frag, NULL, 0), 0);
+        check_true("wrong wire type leaves has_min_len=0 and decodes max_len",
+                   raw.tcp_fragment.has_min_len == 0 &&
+                   raw.tcp_fragment.has_max_len && raw.tcp_fragment.max_len == 44);
+    }
+    /* Malformed field numbers inside TCPFragment leave outputs unchanged. */
+    {
+        uint8_t bad[64];
+        size_t bl;
+
+        bl = 0;
+        bad[bl++] = 0x00; /* field number 0 */
+        expect_tf_submsg_fail("tcp submsg field 0 rejected", bad, bl);
+
+        bl = 0;
+        bl += put_varint(bad + bl, (UINT64_C(0x20000000) << 3) | 0);
+        bad[bl++] = 0x01;
+        expect_tf_submsg_fail("tcp submsg fnum 2^29 rejected", bad, bl);
+
+        bl = 0;
+        bl += put_varint(bad + bl, ((UINT64_C(1) << 32) + 1) * 8);
+        bad[bl++] = 0x03;
+        expect_tf_submsg_fail("tcp submsg fnum 2^32+1 collision rejected", bad, bl);
+
+        /* Boundary max field number 0x1fffffff is a legal unknown field. */
+        bl = 0;
+        bl += put_varint(bad + bl, (UINT64_C(0x1fffffff) << 3) | 0);
+        bad[bl++] = 0x01;
+        add_pb_varint_field(bad, &bl, 1, 1);
+        fl = wrap_tf_submsg(bad, bl, full);
+        encode_b64(full, fl, b64, sizeof(b64));
+        memset(&raw, 0, sizeof(raw));
+        check_long("tcp submsg max field number 0x1fffffff accepted",
+                   mieru_traffic_pattern_decode_base64(b64, strlen(b64), &raw, &frag, NULL, 0), 0);
+        check_true("max unknown field skipped and enable still parsed",
+                   frag == 1 && raw.tcp_fragment.has_enable);
+    }
+}
+
+
+static void test_tcp_fragment_bounds_and_split(void) {
+    mieru_traffic_pattern_t tp;
+    size_t min_l = 0, max_l = 0;
+    int p, fw;
+
+    check_long("split NULL tp", mieru_tcp_fragment_should_split(NULL, 3, 1), 0);
+    mieru_traffic_pattern_init_default(&tp);
+    tp.enabled = 1;
+    tp.tcp_fragment_enabled = 0;
+    for (p = 0; p <= 11; p++) {
+        for (fw = 0; fw <= 1; fw++) {
+            int got = mieru_tcp_fragment_should_split(&tp, (uint8_t)p, fw);
+            check_long("disabled tcp fragment got == 0", got, 0);
+        }
+    }
+    check_long("disabled tcp fragment matrix done p", p, 12);
+
+    tp.tcp_fragment_enabled = 1;
+    tp.tcp_fragment_target = MIERU_TCP_FRAGMENT_TARGET_FIRST_WRITE;
+    for (p = 0; p <= 11; p++) {
+        for (fw = 0; fw <= 1; fw++) {
+            int got = mieru_tcp_fragment_should_split(&tp, (uint8_t)p, fw);
+            check_long("FIRST_WRITE should_split got == fw", got, fw);
+        }
+    }
+    check_long("FIRST_WRITE matrix completed 12 protocols p", p, 12);
+
+    tp.tcp_fragment_target = MIERU_TCP_FRAGMENT_TARGET_SESSION;
+    for (p = 0; p <= 11; p++) {
+        for (fw = 0; fw <= 1; fw++) {
+            int got = mieru_tcp_fragment_should_split(&tp, (uint8_t)p, fw);
+            int want = p >= MIERU_PROTOCOL_OPEN_SESSION_REQUEST &&
+                           p <= MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE ? 1 : 0;
+            check_long("SESSION should_split got == want", got, want);
+        }
+    }
+    check_long("SESSION matrix completed 12 protocols p", p, 12);
+
+    mieru_traffic_pattern_init_default(&tp);
+    tp.tcp_fragment_enabled = 1;
+    tp.tcp_fragment_target = MIERU_TCP_FRAGMENT_TARGET_SESSION;
+    check_long("tp.enabled=0 prevents split",
+               mieru_tcp_fragment_should_split(&tp, 3, 1), 0);
+
+    mieru_tcp_fragment_bounds(72, 0, 0, &min_l, &max_l);
+    check_true("bounds (0,0) on 72 = (9,36)", min_l == 9 && max_l == 36);
+    mieru_tcp_fragment_bounds(1, 0, 0, &min_l, &max_l);
+    check_true("bounds (0,0) on 1 = (2,2)", min_l == 2 && max_l == 2);
+    mieru_tcp_fragment_bounds(100, 0, 0, &min_l, &max_l);
+    check_true("bounds (0,0) on 100 = (11,50)", min_l == 11 && max_l == 50);
+
+    mieru_tcp_fragment_bounds(72, 0, 16, &min_l, &max_l);
+    check_true("bounds (0,16) on 72 = (8,16)", min_l == 8 && max_l == 16);
+    mieru_tcp_fragment_bounds(800, 0, 16, &min_l, &max_l);
+    check_true("bounds (0,16) on 800 = (8,16)", min_l == 8 && max_l == 16);
+    mieru_tcp_fragment_bounds(72, 0, 1, &min_l, &max_l);
+    check_true("bounds (0,1) on 72 = (1,1)", min_l == 1 && max_l == 1);
+
+    mieru_tcp_fragment_bounds(72, 12, 0, &min_l, &max_l);
+    check_true("bounds (12,0) on 72 = (12,36)", min_l == 12 && max_l == 36);
+    mieru_tcp_fragment_bounds(72, 50, 0, &min_l, &max_l);
+    check_true("bounds (50,0) on 72 = (50,50)", min_l == 50 && max_l == 50);
+
+    mieru_tcp_fragment_bounds(72, 8, 16, &min_l, &max_l);
+    check_true("bounds (8,16) on 72 = (8,16)", min_l == 8 && max_l == 16);
+    mieru_tcp_fragment_bounds(72, 20, 10, &min_l, &max_l);
+    check_true("bounds (20,10) clamps max up to min = (20,20)", min_l == 20 && max_l == 20);
+
+    mieru_tcp_fragment_bounds((size_t)100000000ULL, 0, 0, &min_l, &max_l);
+    check_true("sqrt golden 100000000 -> (10001,50000000)", min_l == 10001u && max_l == 50000000u);
+    mieru_tcp_fragment_bounds((size_t)100020001ULL, 0, 0, &min_l, &max_l);
+    check_true("sqrt golden 100020001 -> (10002,50010000)", min_l == 10002u && max_l == 50010000u);
+    mieru_tcp_fragment_bounds((size_t)100019999ULL, 0, 0, &min_l, &max_l);
+    check_true("sqrt golden 100019999 -> (10001,50009999)", min_l == 10001u && max_l == 50009999u);
+    mieru_tcp_fragment_bounds((size_t)4294967295ULL, 0, 0, &min_l, &max_l);
+    check_true("sqrt golden 4294967295 -> (65536,2147483647)", min_l == 65536u && max_l == 2147483647u);
+#if SIZE_MAX > UINT32_MAX
+    mieru_tcp_fragment_bounds((size_t)4294967296ULL, 0, 0, &min_l, &max_l);
+    check_true("sqrt golden 4294967296 -> (65537,2147483648)", min_l == 65537u && max_l == 2147483648u);
+#endif
+}
+
+
+typedef struct {
+    mieru_tcp_fragment_plan_t plan;
+    uint8_t guard[32];
+} plan_guard_t;
+
+static int check_plan_ok(const char *label, const mieru_tcp_fragment_plan_t *p,
+                         size_t total, uint16_t max_sleep) {
+    size_t sum = 0, i;
+    if (p == NULL || p->count < 1 || p->count > MIERU_TP_MAX_TCP_FRAGMENTS) {
+        check_true("plan count must be in 1..MAX before indexing", 0);
+        return 0;
+    }
+    for (i = 0; i < p->count; i++) {
+        sum += p->lens[i];
+        if (p->lens[i] == 0) {
+            check_true(label, 0);
+            return 0;
+        }
+        if (i + 1 < p->count) {
+            if (max_sleep == 0) {
+                if (p->sleep_ms[i] != 0) { check_true(label, 0); return 0; }
+            } else if (p->sleep_ms[i] < 1 || p->sleep_ms[i] > max_sleep) {
+                check_true(label, 0); return 0;
+            }
+        }
+    }
+    if (p->count < 1 || p->count > MIERU_TP_MAX_TCP_FRAGMENTS ||
+        sum != total || p->sleep_ms[p->count - 1] != 0) {
+        check_true(label, 0);
+        return 0;
+    }
+    return 1;
+}
+
+static void test_tcp_fragment_build_plan(void) {
+    mieru_traffic_pattern_t tp;
+    mieru_tcp_fragment_plan_t plan;
+    plan_guard_t pg, psnap;
+    int i, sizes_i;
+
+    mieru_traffic_pattern_init_default(&tp);
+    tp.enabled = 1;
+    tp.tcp_fragment_enabled = 1;
+    tp.tcp_fragment_target = 1;
+    tp.tcp_fragment_max_sleep_ms = 25;
+    tp.tcp_fragment_min_len = 8;
+    tp.tcp_fragment_max_len = 16;
+    tp.tcp_fragment_max_fragments = 2;
+    check_long("build_plan base tp effective valid",
+               mieru_traffic_pattern_validate_effective(&tp), 0);
+
+    memset(&pg, 0x3C, sizeof(pg));
+    fill_guard(pg.guard, sizeof(pg.guard));
+    pg.plan.count = 77;
+    psnap = pg;
+    check_long("plan total_len 0 returns -1",
+               mieru_tcp_fragment_build_plan(&tp, 0, &pg.plan), -1);
+    check_true("plan total_len 0 unchanged", memcmp(&pg, &psnap, sizeof(pg)) == 0);
+    check_long("plan NULL tp returns -1",
+               mieru_tcp_fragment_build_plan(NULL, 100, &pg.plan), -1);
+    check_long("plan NULL plan returns -1",
+               mieru_tcp_fragment_build_plan(&tp, 100, NULL), -1);
+
+    {   /* Invalid effective tp variants leave plan untouched. */
+        mieru_traffic_pattern_t bad = tp;
+        bad.tcp_fragment_max_sleep_ms = 101;
+        check_long("plan sleep_ms 101 returns -1",
+                   mieru_tcp_fragment_build_plan(&bad, 100, &pg.plan), -1);
+        bad = tp; bad.tcp_fragment_max_fragments = 1;
+        check_long("plan max_fragments 1 returns -1",
+                   mieru_tcp_fragment_build_plan(&bad, 100, &pg.plan), -1);
+        bad = tp; bad.tcp_fragment_min_len = 20; bad.tcp_fragment_max_len = 10;
+        check_long("plan min>max returns -1",
+                   mieru_tcp_fragment_build_plan(&bad, 100, &pg.plan), -1);
+        bad = tp; bad.tcp_fragment_target = 2;
+        check_long("plan target 2 returns -1",
+                   mieru_tcp_fragment_build_plan(&bad, 100, &pg.plan), -1);
+        check_true("plan invalid tp leaves plan and guard intact",
+                   memcmp(&pg, &psnap, sizeof(pg)) == 0);
+    }
+
+    check_long("plan total_len=1 rc", mieru_tcp_fragment_build_plan(&tp, 1, &plan), 0);
+    check_true("plan total_len=1 single piece", plan.count == 1 && plan.lens[0] == 1 && plan.sleep_ms[0] == 0);
+
+    tp.tcp_fragment_enabled = 0;
+    check_long("plan disabled tcp_fragment rc", mieru_tcp_fragment_build_plan(&tp, 500, &plan), 0);
+    check_true("plan disabled tcp_fragment single piece", plan.count == 1 && plan.lens[0] == 500);
+    tp.tcp_fragment_enabled = 1;
+    tp.enabled = 0;
+    check_long("plan disabled tp.enabled rc", mieru_tcp_fragment_build_plan(&tp, 500, &plan), 0);
+    check_true("plan disabled tp.enabled single piece", plan.count == 1 && plan.lens[0] == 500);
+    tp.enabled = 1;
+
+    /* maxFragments=2 with explicit min/max on 800 bytes. */
+    for (i = 0; i < 100; i++) {
+        check_long("plan 800 rc", mieru_tcp_fragment_build_plan(&tp, 800, &plan), 0);
+        if (plan.count != 2 || plan.lens[0] < 8 || plan.lens[0] > 16 ||
+            plan.lens[1] != 800 - plan.lens[0] || plan.sleep_ms[1] != 0 ||
+            plan.sleep_ms[0] < 1 || plan.sleep_ms[0] > 25) {
+            check_long("maxFragments=2 layout wrong at iter", i, -1);
+            break;
+        }
+    }
+    check_long("maxFragments=2 100 runs exact layout", i, 100);
+
+    /* maxSleepMs == 0 gives zero sleeps. */
+    tp.tcp_fragment_max_sleep_ms = 0;
+    for (i = 0; i < 20; i++) {
+        mieru_tcp_fragment_build_plan(&tp, 800, &plan);
+        if (!check_plan_ok("plan maxSleep=0", &plan, 800, 0)) break;
+    }
+    check_long("plan maxSleep=0 all sleeps zero", i, 20);
+
+    /* maxFragments=0 default 16 pieces on 1600 / 66000 with 1..1 sizes. */
+    tp.tcp_fragment_min_len = 1;
+    tp.tcp_fragment_max_len = 1;
+    tp.tcp_fragment_max_sleep_ms = 10;
+    tp.tcp_fragment_max_fragments = 0;
+    for (sizes_i = 0; sizes_i < 2; sizes_i++) {
+        size_t want = sizes_i == 0 ? 1600 : 66000;
+        for (i = 0; i < 20; i++) {
+            mieru_tcp_fragment_build_plan(&tp, want, &plan);
+            if (!check_plan_ok("plan 1-byte cap pieces", &plan, want, 10) ||
+                plan.count != 16 || plan.lens[15] != want - 15) {
+                check_long("plan maxFragments=0 default 16 failed", (long)want, -1);
+                return;
+            }
+        }
+    }
+    check_true("default maxFragments 16 produces 16 pieces with sum==total", 1);
+
+    /* Diverse sizes and auto/explicit bounds. */
+    {
+        static const size_t totals[] = {2, 5, 72, 1600, 66000};
+        int ok_all = 1;
+        size_t si;
+        for (si = 0; si < sizeof(totals) / sizeof(totals[0]); si++) {
+            for (i = 0; i < 50; i++) {
+                memset(&tp, 0, sizeof(tp));
+                mieru_traffic_pattern_init_default(&tp);
+                tp.enabled = 1;
+                tp.tcp_fragment_enabled = 1;
+                tp.tcp_fragment_target = (i % 2 == 0) ? 1 : 0;
+                tp.tcp_fragment_max_sleep_ms = (uint16_t)(i % 3 == 0 ? 0 : (i % 2 == 0 ? 1 : 100));
+                if (i % 4 == 0) {
+                    tp.tcp_fragment_min_len = 0; tp.tcp_fragment_max_len = 0;
+                } else if (i % 4 == 1) {
+                    tp.tcp_fragment_min_len = 0; tp.tcp_fragment_max_len = 16;
+                } else if (i % 4 == 2) {
+                    tp.tcp_fragment_min_len = 100; tp.tcp_fragment_max_len = 0;
+                } else {
+                    tp.tcp_fragment_min_len = 100; tp.tcp_fragment_max_len = 120;
+                }
+                tp.tcp_fragment_max_fragments = (uint8_t)(i % 5 == 0 ? 0 : (2 + (i % 15)));
+                if (mieru_traffic_pattern_validate_effective(&tp) != 0 ||
+                    mieru_tcp_fragment_build_plan(&tp, totals[si], &plan) != 0 ||
+                    !check_plan_ok("plan matrix", &plan, totals[si], tp.tcp_fragment_max_sleep_ms)) {
+                    ok_all = 0;
+                }
+            }
+        }
+        check_true("plan matrix 5 sizes x 50 configs all invariants hold", ok_all);
+    }
+}
+
+static void test_tcp_fragment_size_max_bounds_and_plan(void)
+{
+    mieru_traffic_pattern_t tp;
+    mieru_tcp_fragment_plan_t plan;
+    size_t mn = 0, mx = 0, sum = 0, i;
+
+    mieru_tcp_fragment_bounds(SIZE_MAX, 0, 0, &mn, &mx);
+    check_true("bounds SIZE_MAX max == SIZE_MAX/2", mx == SIZE_MAX / 2);
+#if SIZE_MAX > UINT32_MAX
+    check_true("bounds SIZE_MAX auto min == 2^32", mn == (size_t)4294967296ULL);
+#endif
+    mieru_tcp_fragment_bounds(SIZE_MAX - 1, 0, 0, &mn, &mx);
+    check_true("bounds SIZE_MAX-1 max == (SIZE_MAX-1)/2", mx == (SIZE_MAX - 1) / 2);
+#if SIZE_MAX > UINT32_MAX
+    check_true("bounds SIZE_MAX-1 auto min == 2^32", mn == (size_t)4294967296ULL);
+#endif
+    mieru_tcp_fragment_bounds(SIZE_MAX, 0, 16, &mn, &mx);
+    check_true("bounds SIZE_MAX cfg_max=16 gives (8,16)", mn == 8 && mx == 16);
+    mieru_tcp_fragment_bounds(SIZE_MAX - 1, 64, 128, &mn, &mx);
+    check_true("bounds SIZE_MAX-1 explicit (64,128)", mn == 64 && mx == 128);
+
+    mieru_traffic_pattern_init_default(&tp);
+    tp.enabled = 1;
+    tp.tcp_fragment_enabled = 1;
+    tp.tcp_fragment_target = MIERU_TCP_FRAGMENT_TARGET_FIRST_WRITE;
+    tp.tcp_fragment_min_len = 64;
+    tp.tcp_fragment_max_len = 128;
+    tp.tcp_fragment_max_fragments = 4;
+    tp.tcp_fragment_max_sleep_ms = 0;
+    memset(&plan, 0, sizeof(plan));
+    if (mieru_tcp_fragment_build_plan(&tp, SIZE_MAX, &plan) == 0) {
+        check_plan_ok("plan SIZE_MAX explicit 64..128", &plan, SIZE_MAX, 0);
+        check_long("plan SIZE_MAX count == 4", (long)plan.count, 4);
+        if (plan.count == 4) {
+            sum = plan.lens[0] + plan.lens[1] + plan.lens[2] + plan.lens[3];
+            check_true("plan SIZE_MAX sum exact and leading pieces <=128",
+                       sum == SIZE_MAX && plan.lens[0] >= 64 && plan.lens[0] <= 128 &&
+                       plan.lens[1] >= 64 && plan.lens[1] <= 128 &&
+                       plan.lens[2] >= 64 && plan.lens[2] <= 128 &&
+                       plan.lens[3] > 128 && plan.sleep_ms[3] == 0);
+        }
+    } else {
+        check_long("plan SIZE_MAX explicit 64..128 rc", -1, 0);
+    }
+
+    /* Auto bounds on SIZE_MAX-1: leading pieces <=1024 and sum exact. */
+    tp.tcp_fragment_min_len = 0;
+    tp.tcp_fragment_max_len = 1024;
+    tp.tcp_fragment_max_fragments = 3;
+    memset(&plan, 0, sizeof(plan));
+    if (mieru_tcp_fragment_build_plan(&tp, SIZE_MAX - 1, &plan) == 0) {
+        check_plan_ok("plan SIZE_MAX-1 cfg_max=1024", &plan, SIZE_MAX - 1, 0);
+        if (plan.count >= 1 && plan.count <= MIERU_TP_MAX_TCP_FRAGMENTS) {
+            sum = 0;
+            for (i = 0; i < plan.count; i++) sum += plan.lens[i];
+            check_true("plan SIZE_MAX-1 count<=3, sum==SIZE_MAX-1, leading <=1024",
+                       plan.count <= 3 && sum == SIZE_MAX - 1 &&
+                       plan.lens[0] <= 1024 && plan.lens[plan.count - 1] > 0);
+        }
+    } else {
+        check_long("plan SIZE_MAX-1 cfg_max=1024 rc", -1, 0);
+    }
+}
+
 int main(void) {
     test_init_and_hex();
     test_validate();
     test_resolve();
     test_validate_effective();
     test_decode_base64();
+    test_tcp_fragment_validate_and_effective();
+    test_tcp_fragment_effective();
+    test_tcp_fragment_resolve();
+    test_tcp_fragment_decode();
+    test_tcp_fragment_decode_edges();
+    test_tcp_fragment_bounds_and_split();
+    test_tcp_fragment_build_plan();
+    test_tcp_fragment_size_max_bounds_and_plan();
 
     if (failures != 0) {
         printf("%d traffic pattern test(s) failed\n", failures);

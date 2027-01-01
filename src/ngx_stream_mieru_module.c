@@ -31,6 +31,8 @@
  */
 #include "ngx_stream_mieru_module.h"
 
+#include <netinet/tcp.h>
+
 #include "mieru_key.h"
 #include "mieru_replay_shm.h"
 
@@ -65,6 +67,8 @@ static char *ngx_stream_mieru_tp_low_entropy(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_stream_mieru_tp_encoded(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
+static char *ngx_stream_mieru_tp_tcp_fragment(ngx_conf_t *cf,
+    ngx_command_t *cmd, void *conf);
 static void ngx_stream_mieru_srv_conf_cleanup(void *data);
 static ngx_int_t ngx_stream_mieru_postconfiguration(ngx_conf_t *cf);
 static ngx_int_t ngx_stream_mieru_replay_zone_init(ngx_shm_zone_t *zone,
@@ -77,6 +81,7 @@ static ngx_int_t ngx_stream_mieru_content_handler(ngx_stream_session_t *s);
 static void ngx_stream_mieru_downstream_read(ngx_event_t *rev);
 static void ngx_stream_mieru_downstream_write(ngx_event_t *wev);
 static void ngx_stream_mieru_tick_handler(ngx_event_t *ev);
+static void ngx_stream_mieru_frag_timer_handler(ngx_event_t *ev);
 static int ngx_stream_mieru_on_admit_session(mieru_mux_t *m, uint32_t sid,
     void *ctx);
 static void ngx_stream_mieru_on_account(void *ctx, const char *user,
@@ -201,6 +206,13 @@ static ngx_command_t ngx_stream_mieru_commands[] = {
     { ngx_string("mieru_traffic_pattern_low_entropy"),
       NGX_STREAM_MAIN_CONF|NGX_STREAM_SRV_CONF|NGX_CONF_1MORE,
       ngx_stream_mieru_tp_low_entropy,
+      NGX_STREAM_SRV_CONF_OFFSET,
+      0,
+      NULL },
+
+    { ngx_string("mieru_traffic_pattern_tcp_fragment"),
+      NGX_STREAM_MAIN_CONF|NGX_STREAM_SRV_CONF|NGX_CONF_1MORE,
+      ngx_stream_mieru_tp_tcp_fragment,
       NGX_STREAM_SRV_CONF_OFFSET,
       0,
       NULL },
@@ -994,12 +1006,120 @@ bad_arg:
 }
 
 static char *
+ngx_stream_mieru_tp_tcp_fragment(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_stream_mieru_srv_conf_t *mscf = conf;
+    ngx_str_t *args = cf->args->elts;
+    ngx_uint_t i, nelts = cf->args->nelts;
+    mieru_traffic_pattern_raw_t tmp = mscf->traffic_pattern_raw;
+    char errbuf[256];
+
+    (void) cmd;
+    if (ngx_stream_mieru_tp_fine_blocked(cf, mscf)) {
+        return NGX_CONF_ERROR;
+    }
+    for (i = 1; i < nelts; i++) {
+        ngx_str_t val;
+        int iv;
+
+        if (ngx_stream_mieru_tp_kv(&args[i], "enable", &val)) {
+            if (tmp.tcp_fragment.has_enable) {
+                goto duplicate;
+            }
+            if (ngx_stream_mieru_tp_str_eq(&val, "on")) {
+                tmp.tcp_fragment.enable = 1;
+            } else if (ngx_stream_mieru_tp_str_eq(&val, "off")) {
+                tmp.tcp_fragment.enable = 0;
+            } else {
+                goto bad_arg;
+            }
+            tmp.tcp_fragment.has_enable = 1;
+        } else if (ngx_stream_mieru_tp_kv(&args[i], "max_sleep_ms", &val)) {
+            if (tmp.tcp_fragment.has_max_sleep_ms) {
+                goto duplicate;
+            }
+            if (ngx_stream_mieru_tp_parse_range(&val, 100, &iv) != 0) {
+                goto bad_arg;
+            }
+            tmp.tcp_fragment.has_max_sleep_ms = 1;
+            tmp.tcp_fragment.max_sleep_ms = iv;
+        } else if (ngx_stream_mieru_tp_kv(&args[i], "target", &val)) {
+            if (tmp.tcp_fragment.has_target) {
+                goto duplicate;
+            }
+            if (ngx_stream_mieru_tp_str_eq(&val, "session")) {
+                tmp.tcp_fragment.target =
+                    MIERU_TCP_FRAGMENT_TARGET_SESSION;
+            } else if (ngx_stream_mieru_tp_str_eq(&val, "first_write")) {
+                tmp.tcp_fragment.target =
+                    MIERU_TCP_FRAGMENT_TARGET_FIRST_WRITE;
+            } else {
+                goto bad_arg;
+            }
+            tmp.tcp_fragment.has_target = 1;
+        } else if (ngx_stream_mieru_tp_kv(&args[i], "min_len", &val)) {
+            if (tmp.tcp_fragment.has_min_len) {
+                goto duplicate;
+            }
+            if (ngx_stream_mieru_tp_parse_range(&val, 1024, &iv) != 0) {
+                goto bad_arg;
+            }
+            tmp.tcp_fragment.has_min_len = 1;
+            tmp.tcp_fragment.min_len = iv;
+        } else if (ngx_stream_mieru_tp_kv(&args[i], "max_len", &val)) {
+            if (tmp.tcp_fragment.has_max_len) {
+                goto duplicate;
+            }
+            if (ngx_stream_mieru_tp_parse_range(&val, 1024, &iv) != 0) {
+                goto bad_arg;
+            }
+            tmp.tcp_fragment.has_max_len = 1;
+            tmp.tcp_fragment.max_len = iv;
+        } else if (ngx_stream_mieru_tp_kv(&args[i], "max_fragments", &val)) {
+            if (tmp.tcp_fragment.has_max_fragments) {
+                goto duplicate;
+            }
+            if (ngx_stream_mieru_tp_parse_range(&val, 16, &iv) != 0 ||
+                iv == 1)
+            {
+                goto bad_arg;
+            }
+            tmp.tcp_fragment.has_max_fragments = 1;
+            tmp.tcp_fragment.max_fragments = iv;
+        } else {
+            goto bad_arg;
+        }
+    }
+
+    ngx_memzero(errbuf, sizeof(errbuf));
+    if (mieru_traffic_pattern_validate(&tmp, errbuf, sizeof(errbuf)) != 0) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "mieru_traffic_pattern_tcp_fragment: %s", errbuf);
+        return NGX_CONF_ERROR;
+    }
+    mscf->traffic_pattern_raw = tmp;
+    mscf->tp_has_fine = 1;
+    return NGX_CONF_OK;
+
+duplicate:
+    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                       "mieru_traffic_pattern_tcp_fragment: duplicate "
+                       "parameter \"%V\"", &args[i]);
+    return NGX_CONF_ERROR;
+
+bad_arg:
+    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                       "mieru_traffic_pattern_tcp_fragment: invalid "
+                       "parameter \"%V\"", &args[i]);
+    return NGX_CONF_ERROR;
+}
+
+static char *
 ngx_stream_mieru_tp_encoded(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
     ngx_stream_mieru_srv_conf_t *mscf = conf;
     ngx_str_t *value = cf->args->elts;
     mieru_traffic_pattern_raw_t raw;
-    int tcp_frag_enabled = 0;
     char errbuf[256];
 
     (void) cmd;
@@ -1018,18 +1138,13 @@ ngx_stream_mieru_tp_encoded(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_memzero(errbuf, sizeof(errbuf));
     if (mieru_traffic_pattern_decode_base64((const char *)value[1].data,
                                             value[1].len, &raw,
-                                            &tcp_frag_enabled, errbuf,
+                                            NULL, errbuf,
                                             sizeof(errbuf)) != 0)
     {
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                            "mieru_traffic_pattern_encoded: decode failed: %s",
                            errbuf);
         return NGX_CONF_ERROR;
-    }
-    if (tcp_frag_enabled) {
-        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
-                           "mieru_traffic_pattern_encoded: tcpFragment is not "
-                           "supported in this version and will be ignored");
     }
     mscf->traffic_pattern_raw = raw;
     mscf->tp_has_encoded = 1;
@@ -1085,6 +1200,30 @@ ngx_stream_mieru_tp_overlay_raw(mieru_traffic_pattern_raw_t *dst,
     if (src->low_entropy.has_mask_rotation) {
         dst->low_entropy.has_mask_rotation = 1;
         dst->low_entropy.mask_rotation = src->low_entropy.mask_rotation;
+    }
+    if (src->tcp_fragment.has_enable) {
+        dst->tcp_fragment.has_enable = 1;
+        dst->tcp_fragment.enable = src->tcp_fragment.enable;
+    }
+    if (src->tcp_fragment.has_max_sleep_ms) {
+        dst->tcp_fragment.has_max_sleep_ms = 1;
+        dst->tcp_fragment.max_sleep_ms = src->tcp_fragment.max_sleep_ms;
+    }
+    if (src->tcp_fragment.has_target) {
+        dst->tcp_fragment.has_target = 1;
+        dst->tcp_fragment.target = src->tcp_fragment.target;
+    }
+    if (src->tcp_fragment.has_min_len) {
+        dst->tcp_fragment.has_min_len = 1;
+        dst->tcp_fragment.min_len = src->tcp_fragment.min_len;
+    }
+    if (src->tcp_fragment.has_max_len) {
+        dst->tcp_fragment.has_max_len = 1;
+        dst->tcp_fragment.max_len = src->tcp_fragment.max_len;
+    }
+    if (src->tcp_fragment.has_max_fragments) {
+        dst->tcp_fragment.has_max_fragments = 1;
+        dst->tcp_fragment.max_fragments = src->tcp_fragment.max_fragments;
     }
 }
 
@@ -1680,6 +1819,19 @@ ngx_stream_mieru_content_handler(ngx_stream_session_t *s)
     conn->tick.handler = ngx_stream_mieru_tick_handler;
     conn->tick.data = conn;
     conn->tick.log = c->log;
+
+    conn->frag_timer.handler = ngx_stream_mieru_frag_timer_handler;
+    conn->frag_timer.data = conn;
+    conn->frag_timer.log = c->log;
+    if (mscf->traffic_pattern.enabled &&
+        mscf->traffic_pattern.tcp_fragment_enabled &&
+        c->fd >= 0 && c->type != SOCK_DGRAM)
+    {
+        int nodelay = 1;
+        (void) setsockopt(c->fd, IPPROTO_TCP, TCP_NODELAY,
+                          &nodelay, sizeof(nodelay));
+    }
+
     ngx_add_timer(&conn->tick, NGX_STREAM_MIERU_TICK_MS);
 
     /* 其他 preread 模块先行时可能已有缓冲字节（见文件头注释）。 */
@@ -1800,42 +1952,104 @@ ngx_stream_mieru_down_flush(ngx_stream_mieru_conn_t *conn)
     if (conn->conf->udp != NULL && c->type == SOCK_DGRAM) {
         return ngx_stream_mieru_udp_flush(conn);
     }
+    if (conn->frag_timer.timer_set) {
+        return NGX_OK;
+    }
+
     for (;;) {
-        ssize_t n;
-
-        if (conn->down_sent == conn->down_len) {
-            size_t outlen;
-
-            conn->down_len = conn->down_sent = 0;
-            outlen = NGX_STREAM_MIERU_DOWN_BUF_SIZE;
-            if (mieru_mux_drain_output(conn->mux, conn->down_buf, &outlen)
-                    != MIERU_MUX_OK)
-            {
-                outlen = 0;
+        if (conn->down_sent < conn->down_len) {
+            ssize_t n = c->send(c, conn->down_buf + conn->down_sent,
+                                conn->down_len - conn->down_sent);
+            if (n > 0) {
+                conn->last_activity_ms = ngx_stream_mieru_monotonic_ms();
+                conn->down_sent += (size_t) n;
+                continue;
             }
-            conn->down_len = outlen;
-            if (conn->down_len == 0) {
+            if (n == NGX_AGAIN) {
+                if (ngx_handle_write_event(c->write, 0) != NGX_OK) {
+                    return NGX_ERROR;
+                }
                 return NGX_OK;
             }
+            return NGX_ERROR;
         }
 
-        n = c->send(c, conn->down_buf + conn->down_sent,
-                    conn->down_len - conn->down_sent);
-        if (n > 0) {
-            conn->last_activity_ms = ngx_stream_mieru_monotonic_ms();
-            conn->down_sent += (size_t) n;
+        conn->down_len = conn->down_sent = 0;
+        if (conn->frag_active) {
+            if (conn->frag_rem > 0) {
+                size_t take = conn->frag_rem;
+                int sf = 0, seg_done = 0;
+                int rc;
+
+                if (take > NGX_STREAM_MIERU_DOWN_BUF_SIZE) {
+                    take = NGX_STREAM_MIERU_DOWN_BUF_SIZE;
+                }
+                rc = mieru_mux_drain_output_segment(conn->mux, conn->down_buf,
+                                                    &take, &sf, &seg_done);
+                if (rc != MIERU_MUX_OK || take == 0 || !sf) {
+                    return NGX_ERROR;
+                }
+                conn->frag_rem -= take;
+                conn->down_len = take;
+                conn->down_sent = 0;
+                continue;
+            }
+
+            if (conn->frag_idx + 1 < conn->frag_plan.count) {
+                uint16_t sleep_ms =
+                    conn->frag_plan.sleep_ms[conn->frag_idx];
+                conn->frag_idx++;
+                conn->frag_rem = conn->frag_plan.lens[conn->frag_idx];
+                if (sleep_ms > 0) {
+                    ngx_add_timer(&conn->frag_timer, (ngx_msec_t) sleep_ms);
+                    if (ngx_handle_write_event(c->write, 0) != NGX_OK) {
+                        return NGX_ERROR;
+                    }
+                    return NGX_OK;
+                }
+                continue;
+            }
+
+            conn->frag_active = 0;
+            conn->frag_idx = 0;
+            conn->frag_rem = 0;
             continue;
         }
-        if (n == NGX_AGAIN) {
-            /* 写事件注册失败：无法获知下游可写，残余数据永无法冲刷——
-             * 视为下游故障，返回 NGX_ERROR 让调用方拆除连接，避免留下
-             * 无法收发且不会主动关闭的连接。 */
-            if (ngx_handle_write_event(c->write, 0) != NGX_OK) {
-                return NGX_ERROR;
+
+        {
+            size_t seg_len = 0;
+            int should_frag = 0;
+
+            if (mieru_mux_peek_output_segment(conn->mux, &seg_len,
+                                              &should_frag) != MIERU_MUX_OK)
+            {
+                return NGX_OK;
             }
-            return NGX_OK;
+            if (should_frag) {
+                if (mieru_tcp_fragment_build_plan(
+                        &conn->conf->traffic_pattern, seg_len,
+                        &conn->frag_plan) != 0)
+                {
+                    return NGX_ERROR;
+                }
+                conn->frag_active = 1;
+                conn->frag_idx = 0;
+                conn->frag_rem = conn->frag_plan.lens[0];
+                continue;
+            }
         }
-        return NGX_ERROR;
+
+        {
+            size_t outlen = NGX_STREAM_MIERU_DOWN_BUF_SIZE;
+            int sf = 0, seg_done = 0;
+            int rc = mieru_mux_drain_output_segment(conn->mux, conn->down_buf,
+                                                    &outlen, &sf, &seg_done);
+            if (rc != MIERU_MUX_OK || outlen == 0) {
+                return NGX_OK;
+            }
+            conn->down_len = outlen;
+            conn->down_sent = 0;
+        }
     }
 }
 
@@ -1925,16 +2139,39 @@ ngx_stream_mieru_downstream_write(ngx_event_t *wev)
         ngx_stream_mieru_teardown(conn);
         return;
     }
+    if (conn->frag_timer.timer_set) {
+        if (ngx_handle_write_event(wev, 0) != NGX_OK) {
+            ngx_stream_mieru_defer_teardown(conn);
+        }
+        return;
+    }
     if (ngx_stream_mieru_down_flush(conn) != NGX_OK) {
         ngx_stream_mieru_teardown(conn);
         return;
     }
-    /* flush 有进展：泵送因 wire 高水位暂停的 upstream 读。 */
     ngx_stream_mieru_egress_pump(conn);
-    /* 写事件重挂失败：无法再被唤醒发送残余下行数据，走安全延迟拆除。 */
     if (ngx_handle_write_event(wev, 0) != NGX_OK) {
         ngx_stream_mieru_defer_teardown(conn);
     }
+}
+
+static void
+ngx_stream_mieru_frag_timer_handler(ngx_event_t *ev)
+{
+    ngx_stream_mieru_conn_t *conn = ev->data;
+
+    if (conn == NULL || conn->finalized) {
+        return;
+    }
+    if (conn->closing) {
+        ngx_stream_mieru_teardown(conn);
+        return;
+    }
+    if (ngx_stream_mieru_down_flush(conn) != NGX_OK) {
+        ngx_stream_mieru_teardown(conn);
+        return;
+    }
+    ngx_stream_mieru_egress_pump(conn);
 }
 
 static void
@@ -1992,6 +2229,9 @@ ngx_stream_mieru_teardown(ngx_stream_mieru_conn_t *conn)
     }
     if (conn->tick.timer_set) {
         ngx_del_timer(&conn->tick);
+    }
+    if (conn->frag_timer.timer_set) {
+        ngx_del_timer(&conn->frag_timer);
     }
     ngx_stream_mieru_egress_close_all(conn);
     mieru_mux_free(conn->mux);

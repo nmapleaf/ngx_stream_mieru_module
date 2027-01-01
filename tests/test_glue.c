@@ -5036,7 +5036,7 @@ static void test_tp_directive_shapes_and_defaults(void)
         "mieru_traffic_pattern", "mieru_traffic_pattern_seed",
         "mieru_traffic_pattern_unlock_all", "mieru_traffic_pattern_nonce",
         "mieru_traffic_pattern_padding", "mieru_traffic_pattern_low_entropy",
-        "mieru_traffic_pattern_encoded"
+        "mieru_traffic_pattern_encoded", "mieru_traffic_pattern_tcp_fragment"
     };
     size_t i;
     conf_fxt_t f;
@@ -5060,6 +5060,12 @@ static void test_tp_directive_shapes_and_defaults(void)
                (tp_find_cmd("mieru_traffic_pattern_padding")->type & NGX_CONF_1MORE) != 0);
     check_true("low_entropy is NGX_CONF_1MORE",
                (tp_find_cmd("mieru_traffic_pattern_low_entropy")->type & NGX_CONF_1MORE) != 0);
+    check_true("tcp_fragment is NGX_CONF_1MORE",
+               (tp_find_cmd("mieru_traffic_pattern_tcp_fragment")->type & NGX_CONF_1MORE) != 0);
+    check_true("tcp_fragment cmd stream+srv context",
+               (tp_find_cmd("mieru_traffic_pattern_tcp_fragment")->type &
+                (NGX_STREAM_MAIN_CONF | NGX_STREAM_SRV_CONF)) ==
+               (NGX_STREAM_MAIN_CONF | NGX_STREAM_SRV_CONF));
 
     conf_fxt_init(&f);
     check_true("tp unconfigured merge ok", conf_merge(&f) == NGX_CONF_OK);
@@ -5371,16 +5377,20 @@ static void test_tp_kv_directives_and_encoded(void)
                       "mask_rotation=none", "mask_rotation=left_1")), (long)(intptr_t)( NGX_CONF_ERROR));
     conf_fxt_destroy(&f);
 
-    /* encoded base64 + tcpFragment WARN + mutual exclusion. */
+    /* encoded base64 + supported tcpFragment (no WARN) + mutual exclusion. */
     conf_fxt_init(&f);
     ngx_stub_log_clear();
     check_int("encoded A ok", (long)(intptr_t)( conf_t1(&f, f.conf, "mieru_traffic_pattern_encoded", enc_a)), (long)(intptr_t)( NGX_CONF_OK));
-    check_int("encoded tcpFragment WARN", ngx_stub_last_log_level, NGX_LOG_WARN);
+    check_int("encoded tcpFragment no WARN", ngx_stub_last_log_level, 0);
+    check_true("encoded A stores tcpFragment.enable", f.conf->traffic_pattern_raw.tcp_fragment.has_enable &&
+               f.conf->traffic_pattern_raw.tcp_fragment.enable == 1);
     check_int("encoded A duplicate rejected", (long)(intptr_t)(
               conf_t1(&f, f.conf, "mieru_traffic_pattern_encoded", enc_a)), (long)(intptr_t)(
               NGX_CONF_ERROR));
     check_true("encoded merge ok",
                conf_merge(&f) == NGX_CONF_OK &&
+               f.conf->traffic_pattern.tcp_fragment_enabled == 1 &&
+               f.conf->traffic_pattern.tcp_fragment_target == MIERU_TCP_FRAGMENT_TARGET_FIRST_WRITE &&
                f.conf->traffic_pattern.enabled == 1 &&
                f.conf->traffic_pattern.nonce_type == MIERU_NONCE_TYPE_PRINTABLE &&
                f.conf->traffic_pattern.nonce_min_len == 3 &&
@@ -5414,7 +5424,7 @@ static void test_tp_kv_directives_and_encoded(void)
 
     /* fine then encoded (each fine kind) and encoded then fine: both orders fail. */
     for (int order = 0; order < 2; order++) {
-        for (int kind = 0; kind < 5; kind++) {
+        for (int kind = 0; kind < 6; kind++) {
             char *rc1 = NGX_CONF_OK, *rc2 = NGX_CONF_OK;
             conf_fxt_init(&f);
             if (order == 0) {
@@ -5423,7 +5433,8 @@ static void test_tp_kv_directives_and_encoded(void)
                 case 1: rc1 = conf_t1(&f, f.conf, "mieru_traffic_pattern_unlock_all", "off"); break;
                 case 2: rc1 = conf_t1(&f, f.conf, "mieru_traffic_pattern_nonce", "min_len=2"); break;
                 case 3: rc1 = conf_t1(&f, f.conf, "mieru_traffic_pattern_padding", "max_end=4"); break;
-                default: rc1 = conf_t1(&f, f.conf, "mieru_traffic_pattern_low_entropy", "mode=off"); break;
+                case 4: rc1 = conf_t1(&f, f.conf, "mieru_traffic_pattern_low_entropy", "mode=off"); break;
+                default: rc1 = conf_t1(&f, f.conf, "mieru_traffic_pattern_tcp_fragment", "enable=on"); break;
                 }
                 rc2 = conf_t1(&f, f.conf, "mieru_traffic_pattern_encoded", enc_a);
             } else {
@@ -5433,7 +5444,8 @@ static void test_tp_kv_directives_and_encoded(void)
                 case 1: rc2 = conf_t1(&f, f.conf, "mieru_traffic_pattern_unlock_all", "off"); break;
                 case 2: rc2 = conf_t1(&f, f.conf, "mieru_traffic_pattern_nonce", "min_len=2"); break;
                 case 3: rc2 = conf_t1(&f, f.conf, "mieru_traffic_pattern_padding", "max_end=4"); break;
-                default: rc2 = conf_t1(&f, f.conf, "mieru_traffic_pattern_low_entropy", "mode=off"); break;
+                case 4: rc2 = conf_t1(&f, f.conf, "mieru_traffic_pattern_low_entropy", "mode=off"); break;
+                default: rc2 = conf_t1(&f, f.conf, "mieru_traffic_pattern_tcp_fragment", "enable=on"); break;
                 }
             }
             check_true("first directive of pair accepted", rc1 == NGX_CONF_OK);
@@ -6245,6 +6257,1030 @@ static void test_tp_udp_mtu_boundaries_consistency(void)
     }
 }
 
+static void test_tp_tcp_fragment_directive(void)
+{
+    const char *dn = "mieru_traffic_pattern_tcp_fragment";
+    const char *bad_vals[] = {
+        "enable=yes", "enable=1", "enable=",
+        "max_sleep_ms=-1", "max_sleep_ms=101", "max_sleep_ms=abc", "max_sleep_ms=",
+        "target=all", "target=0", "target=",
+        "min_len=-1", "min_len=1025", "min_len=abc",
+        "max_len=-1", "max_len=1025",
+        "max_fragments=1", "max_fragments=17", "max_fragments=-1",
+        "max_fragments=abc", "foo=1", "enable", "min_len"
+    };
+    const char *full_keys[6] = {
+        "enable=on", "max_sleep_ms=100", "target=session",
+        "min_len=1024", "max_len=1024", "max_fragments=16"
+    };
+    conf_fxt_t f;
+    size_t i;
+
+    for (i = 0; i < sizeof(bad_vals) / sizeof(bad_vals[0]); i++) {
+        conf_fxt_init(&f);
+        check_int("tf bad arg rejected", (long)(intptr_t)
+                  conf_t1(&f, f.conf, dn, bad_vals[i]), (long)(intptr_t)NGX_CONF_ERROR);
+        check_true("tf bad arg zero pollution",
+                   memcmp(&f.conf->traffic_pattern_raw,
+                          &(mieru_traffic_pattern_raw_t){0},
+                          sizeof(f.conf->traffic_pattern_raw)) == 0 &&
+                   f.conf->tp_has_fine == 0);
+        conf_fxt_destroy(&f);
+    }
+
+    conf_fxt_init(&f);
+    check_int("tf all 6 keys parse ok", (long)(intptr_t)
+              conf_tokens(&f, f.conf, dn, full_keys, 6), (long)(intptr_t)NGX_CONF_OK);
+    check_true("tf all 6 raw fields set and exact",
+               f.conf->tp_has_fine == 1 &&
+               f.conf->traffic_pattern_raw.tcp_fragment.has_enable &&
+               f.conf->traffic_pattern_raw.tcp_fragment.enable == 1 &&
+               f.conf->traffic_pattern_raw.tcp_fragment.has_max_sleep_ms &&
+               f.conf->traffic_pattern_raw.tcp_fragment.max_sleep_ms == 100 &&
+               f.conf->traffic_pattern_raw.tcp_fragment.has_target &&
+               f.conf->traffic_pattern_raw.tcp_fragment.target == 0 &&
+               f.conf->traffic_pattern_raw.tcp_fragment.has_min_len &&
+               f.conf->traffic_pattern_raw.tcp_fragment.min_len == 1024 &&
+               f.conf->traffic_pattern_raw.tcp_fragment.has_max_len &&
+               f.conf->traffic_pattern_raw.tcp_fragment.max_len == 1024 &&
+               f.conf->traffic_pattern_raw.tcp_fragment.max_fragments == 16);
+    check_int("tf all 6 merge ok", (long)(intptr_t)conf_merge(&f), (long)(intptr_t)NGX_CONF_OK);
+    check_true("tf all 6 effective fields exact",
+               f.conf->traffic_pattern.tcp_fragment_enabled == 1 &&
+               f.conf->traffic_pattern.tcp_fragment_max_sleep_ms == 100 &&
+               f.conf->traffic_pattern.tcp_fragment_target == 0 &&
+               f.conf->traffic_pattern.tcp_fragment_min_len == 1024 &&
+               f.conf->traffic_pattern.tcp_fragment_max_len == 1024 &&
+               f.conf->traffic_pattern.tcp_fragment_max_fragments == 16);
+
+    /* Duplicate / rollback checks on a dirty config. */
+    {
+        mieru_traffic_pattern_raw_t snap = f.conf->traffic_pattern_raw;
+        check_int("tf cross-directive duplicate key rejected", (long)(intptr_t)
+                  conf_t1(&f, f.conf, dn, "min_len=30"), (long)(intptr_t)NGX_CONF_ERROR);
+        check_int("tf rollback preserves prior raw fields",
+                  memcmp(&snap, &f.conf->traffic_pattern_raw, sizeof(snap)), 0);
+    }
+    conf_fxt_destroy(&f);
+
+    /* Off / zero values accepted and resolve preserved. */
+    {
+        const char *zkeys[6] = {
+            "enable=off", "max_sleep_ms=0", "target=first_write",
+            "min_len=0", "max_len=0", "max_fragments=0"
+        };
+        conf_fxt_init(&f);
+        check_int("tf zero/off keys parse ok", (long)(intptr_t)
+                  conf_tokens(&f, f.conf, dn, zkeys, 6), (long)(intptr_t)NGX_CONF_OK);
+        check_int("tf zero/off merge ok", (long)(intptr_t)conf_merge(&f), (long)(intptr_t)NGX_CONF_OK);
+        check_true("tf explicit enable=off overrides fields",
+                   f.conf->traffic_pattern.enabled == 1 &&
+                   f.conf->traffic_pattern.tcp_fragment_enabled == 0 &&
+                   f.conf->traffic_pattern.tcp_fragment_target == 1 &&
+                   f.conf->traffic_pattern.tcp_fragment_max_fragments == 0);
+        conf_fxt_destroy(&f);
+    }
+
+    /* Same-call duplicate, min>max, cross-key rollback on dirty config. */
+    conf_fxt_init(&f);
+    check_int("tf initial min_len=10 ok", (long)(intptr_t)
+              conf_t1(&f, f.conf, dn, "min_len=10"), (long)(intptr_t)NGX_CONF_OK);
+    {
+        mieru_traffic_pattern_raw_t snap = f.conf->traffic_pattern_raw;
+        check_int("tf same-call dup min_len rejected", (long)(intptr_t)
+                  conf_t2(&f, f.conf, dn, "max_len=50", "max_len=60"), (long)(intptr_t)NGX_CONF_ERROR);
+        check_int("tf failures leave raw untouched",
+                  memcmp(&snap, &f.conf->traffic_pattern_raw, sizeof(snap)), 0);
+    }
+    conf_fxt_destroy(&f);
+
+    /* L5: min>max on fresh fixtures must hit range error, never duplicate. */
+    for (int variant = 0; variant < 2; variant++) {
+        char *rc;
+        conf_fxt_init(&f);
+        ngx_stub_log_clear();
+        if (variant == 0) {
+            rc = conf_t2(&f, f.conf, dn, "min_len=100", "max_len=50");
+        } else {
+            rc = conf_t2(&f, f.conf, dn, "max_len=20", "min_len=200");
+        }
+        check_int("L5 fresh min>max directive rejected", (long)(intptr_t)rc,
+                  (long)(intptr_t)NGX_CONF_ERROR);
+        check_int("L5 min>max logs EMERG", ngx_stub_last_log_level, NGX_LOG_EMERG);
+        check_log_contains("L5 min>max log has TCPFragment minLen", "TCPFragment minLen");
+        check_true("L5 min>max error is not duplicate key message",
+                   strstr(ngx_stub_last_log, "duplicate") == NULL);
+        check_true("L5 failed min>max left raw clean",
+                   f.conf->traffic_pattern_raw.tcp_fragment.has_min_len == 0 &&
+                   f.conf->traffic_pattern_raw.tcp_fragment.has_max_len == 0);
+        conf_fxt_destroy(&f);
+    }
+
+    /* Mutual exclusion with encoded in both directions. */
+    for (int order = 0; order < 2; order++) {
+        conf_fxt_init(&f);
+        if (order == 0) {
+            check_true("tf then encoded first ok",
+                       conf_t1(&f, f.conf, dn, "enable=on") == NGX_CONF_OK);
+            check_int("encoded after tcp_fragment rejected", (long)(intptr_t)
+                      conf_t1(&f, f.conf, "mieru_traffic_pattern_encoded", "GgwIARAoGAAgDCg8MAU="),
+                      (long)(intptr_t)NGX_CONF_ERROR);
+        } else {
+            check_true("encoded then tf first ok",
+                       conf_t1(&f, f.conf, "mieru_traffic_pattern_encoded", "GgwIARAoGAAgDCg8MAU=") == NGX_CONF_OK);
+            check_int("tcp_fragment after encoded rejected", (long)(intptr_t)
+                      conf_t1(&f, f.conf, dn, "enable=on"), (long)(intptr_t)NGX_CONF_ERROR);
+        }
+        conf_fxt_destroy(&f);
+    }
+
+    /* encoded carrying full TCPFragment 6 fields: no WARN, all fields active. */
+    conf_fxt_init(&f);
+    ngx_stub_log_clear();
+    check_int("encoded full tf 6 fields decodes",
+              (long)(intptr_t)conf_t1(&f, f.conf, "mieru_traffic_pattern_encoded",
+                                      "GgwIARAoGAAgDCg8MAU="), (long)(intptr_t)NGX_CONF_OK);
+    check_int("encoded full tf emits no WARN/log", ngx_stub_last_log_level, 0);
+    check_true("encoded full tf log buffer empty", ngx_stub_last_log[0] == '\0');
+    check_int("encoded full tf merge ok", (long)(intptr_t)conf_merge(&f), (long)(intptr_t)NGX_CONF_OK);
+    check_true("encoded full tf all 6 resolved exact",
+               f.conf->traffic_pattern.tcp_fragment_enabled == 1 &&
+               f.conf->traffic_pattern.tcp_fragment_max_sleep_ms == 40 &&
+               f.conf->traffic_pattern.tcp_fragment_target == 0 &&
+               f.conf->traffic_pattern.tcp_fragment_min_len == 12 &&
+               f.conf->traffic_pattern.tcp_fragment_max_len == 60 &&
+               f.conf->traffic_pattern.tcp_fragment_max_fragments == 5);
+    conf_fxt_destroy(&f);
+}
+
+static void test_tp_tcp_fragment_cross_level_and_udp(void)
+{
+    const char *dn = "mieru_traffic_pattern_tcp_fragment";
+    conf_fxt_t f;
+    ngx_stream_mieru_srv_conf_t *sc, *c1, *c2, *c3, *c4;
+
+    /* Unmerged stream parent field-level inheritance + server override. */
+    conf_fxt_init(&f);
+    sc = module_ctx()->create_srv_conf(&f.cf);
+    c1 = module_ctx()->create_srv_conf(&f.cf);
+    c2 = module_ctx()->create_srv_conf(&f.cf);
+    c3 = module_ctx()->create_srv_conf(&f.cf);
+    c4 = module_ctx()->create_srv_conf(&f.cf);
+    check_int("tf parent tcp_fragment ok", (long)(intptr_t)
+              conf_t1(&f, sc, dn, "enable=on"), (long)(intptr_t)NGX_CONF_OK);
+    check_int("tf parent more keys ok", (long)(intptr_t)
+              conf_t2(&f, sc, dn, "min_len=20", "max_sleep_ms=10"), (long)(intptr_t)NGX_CONF_OK);
+    check_int("tf parent target/frag ok", (long)(intptr_t)
+              conf_t2(&f, sc, dn, "target=first_write", "max_fragments=4"), (long)(intptr_t)NGX_CONF_OK);
+    check_true("tf parent raw not pre-merged", sc->traffic_pattern.enabled == 0);
+
+    check_int("tf child max_len=50 directive ok", (long)(intptr_t)
+              conf_t1(&f, c1, dn, "max_len=50"), (long)(intptr_t)NGX_CONF_OK);
+    check_int("tf child target=session directive ok", (long)(intptr_t)
+              conf_t1(&f, c2, dn, "target=session"), (long)(intptr_t)NGX_CONF_OK);
+    check_int("tf c3 explicit off flag ok", (long)(intptr_t)
+              conf_directive(&f, c3, "mieru_traffic_pattern", "off", NULL), (long)(intptr_t)NGX_CONF_OK);
+
+    check_int("tf merge c1 ok", (long)(intptr_t)
+              module_ctx()->merge_srv_conf(&f.cf, sc, c1), (long)(intptr_t)NGX_CONF_OK);
+    check_int("tf merge c2 ok", (long)(intptr_t)
+              module_ctx()->merge_srv_conf(&f.cf, sc, c2), (long)(intptr_t)NGX_CONF_OK);
+    check_int("tf merge c3 off ok", (long)(intptr_t)
+              module_ctx()->merge_srv_conf(&f.cf, sc, c3), (long)(intptr_t)NGX_CONF_OK);
+    check_int("tf merge c4 pure inherit ok", (long)(intptr_t)
+              module_ctx()->merge_srv_conf(&f.cf, sc, c4), (long)(intptr_t)NGX_CONF_OK);
+
+    check_true("tf c1 inherits and overrides per field",
+               c1->traffic_pattern.enabled == 1 &&
+               c1->traffic_pattern.tcp_fragment_enabled == 1 &&
+               c1->traffic_pattern.tcp_fragment_min_len == 20 &&
+               c1->traffic_pattern.tcp_fragment_max_len == 50 &&
+               c1->traffic_pattern.tcp_fragment_max_sleep_ms == 10 &&
+               c1->traffic_pattern.tcp_fragment_target == 1 &&
+               c1->traffic_pattern.tcp_fragment_max_fragments == 4);
+    check_true("tf c2 overrides target",
+               c2->traffic_pattern.tcp_fragment_target == 0 &&
+               c2->traffic_pattern.tcp_fragment_min_len == 20);
+    check_int("tf c3 off disables pattern", c3->traffic_pattern.enabled, 0);
+    check_true("tf c4 pure inherit has defaults for unset max",
+               c4->traffic_pattern.tcp_fragment_max_len == 0);
+    check_true("tf parent stream raw untouched after 4 server merges",
+               sc->traffic_pattern_raw.tcp_fragment.min_len == 20 &&
+               sc->traffic_pattern_raw.tcp_fragment.has_max_len == 0);
+    conf_fxt_destroy(&f);
+
+    conf_fxt_init(&f);
+    sc = module_ctx()->create_srv_conf(&f.cf);
+    c1 = module_ctx()->create_srv_conf(&f.cf);
+    check_int("tf cross-level 20/10 parent min_len=20 ok", (long)(intptr_t)
+              conf_t1(&f, sc, dn, "min_len=20"), (long)(intptr_t)NGX_CONF_OK);
+    check_int("tf cross-level 20/10 child max_len=10 ok", (long)(intptr_t)
+              conf_t1(&f, c1, dn, "max_len=10"), (long)(intptr_t)NGX_CONF_OK);
+    ngx_stub_log_clear();
+    check_int("tf cross-level 20/10 merge rejected", (long)(intptr_t)
+              module_ctx()->merge_srv_conf(&f.cf, sc, c1), (long)(intptr_t)NGX_CONF_ERROR);
+    check_int("tf cross-level 20/10 merge logs EMERG", ngx_stub_last_log_level, NGX_LOG_EMERG);
+    check_log_contains("tf cross-level 20/10 message", "TCPFragment minLen");
+    conf_fxt_destroy(&f);
+
+    /* UDP server configured or inheriting tcp_fragment does not error. */
+    for (int use_child = 0; use_child < 2; use_child++) {
+        conf_fxt_init(&f);
+        conf_directive(&f, f.conf, "mieru", "on", NULL);
+        conf_directive(&f, f.conf, "mieru_user", "name=a", "password=b");
+        if (use_child == 0) {
+            check_int("udp child tf directive ok", (long)(intptr_t)
+                      conf_t2(&f, f.conf, dn, "enable=on", "max_sleep_ms=5"), (long)(intptr_t)NGX_CONF_OK);
+        } else {
+            check_int("udp parent tf directive ok", (long)(intptr_t)
+                      conf_t2(&f, f.prev, dn, "enable=on", "max_sleep_ms=5"), (long)(intptr_t)NGX_CONF_OK);
+        }
+        check_int("udp merge with tcp_fragment ok", (long)(intptr_t)conf_merge(&f), (long)(intptr_t)NGX_CONF_OK);
+        check_int("udp tcp_fragment resolved enabled", f.conf->traffic_pattern.tcp_fragment_enabled, 1);
+        udp_config_listen(&f, SOCK_DGRAM);
+        check_int("udp gate allows tcp_fragment", ngx_stream_mieru_udp_gate(&f.cf), NGX_OK);
+        conf_fxt_destroy(&f);
+    }
+}
+
+typedef struct {
+    size_t req[512];
+    size_t got[512];
+    size_t ncalls;
+    int script;
+    int step;
+} frag_send_log_t;
+
+static frag_send_log_t frag_log;
+static ngx_send_pt frag_orig_send;
+
+static ssize_t frag_record_send(ngx_connection_t *c, u_char *buf, size_t size)
+{
+    ssize_t n;
+    size_t req_sz = size;
+
+    if (frag_log.script == 1) {
+        if (frag_log.step == 0) {
+            size_t half = size / 2;
+            frag_log.step = 1;
+            req_sz = size;
+            n = frag_orig_send(c, buf, half);
+        } else if (frag_log.step == 1) {
+            frag_log.step = 2;
+            c->write->ready = 0;
+            n = NGX_AGAIN;
+        } else {
+            n = frag_orig_send(c, buf, size);
+        }
+    } else {
+        n = frag_orig_send(c, buf, size);
+    }
+    if (frag_log.ncalls < 512) {
+        frag_log.req[frag_log.ncalls] = req_sz;
+        frag_log.got[frag_log.ncalls] = n > 0 ? (size_t)n : 0;
+    }
+    frag_log.ncalls++;
+    return n;
+}
+
+static void frag_dp_init(dp_fxt_t *f, const char *const *keys, size_t nkeys)
+{
+    ngx_stream_handler_pt *handlers;
+    char user_arg[128], pass_arg[180];
+
+    memset(f, 0, sizeof(*f));
+    conf_fxt_init(&f->cf);
+    conf_directive(&f->cf, f->cf.main_conf, "mieru_replay_shm_size", "1m", NULL);
+    conf_directive(&f->cf, f->cf.conf, "mieru", "on", NULL);
+    snprintf(user_arg, sizeof(user_arg), "name=%s", goldvec_stream_vector.username);
+    snprintf(pass_arg, sizeof(pass_arg), "password=%s",
+             goldvec_stream_vector.password);
+    conf_fixture_user(&f->cf, user_arg, pass_arg, 0);
+    check_int("frag dp zero padding ok", (long)(intptr_t)
+              conf_t2(&f->cf, f->cf.conf, "mieru_traffic_pattern_padding",
+                      "max_middle=0", "max_end=0"), (long)(intptr_t)NGX_CONF_OK);
+    if (nkeys > 0) {
+        check_int("frag dp tcp_fragment directive ok", (long)(intptr_t)
+                  conf_tokens(&f->cf, f->cf.conf, "mieru_traffic_pattern_tcp_fragment",
+                              keys, nkeys), (long)(intptr_t)NGX_CONF_OK);
+    }
+    check_int("frag dp merge ok", (long)(intptr_t)conf_merge(&f->cf),
+              (long)(intptr_t)NGX_CONF_OK);
+    check_int("frag dp postconfig", conf_postconfiguration(&f->cf, NULL), NGX_OK);
+    handlers = f->cf.cmcf->phases[NGX_STREAM_PREREAD_PHASE].handlers.elts;
+    f->content = handlers[0];
+    set_fake_clocks(goldvec_stream_vector.unix_sec, 123456789000ULL);
+    check_int("frag dp init_process", ngx_stream_mieru_module.init_process(&f->cf.cycle), NGX_OK);
+    f->resolver = NULL;
+    f->cscf.resolver = NULL;
+    f->down = ngx_stub_conn_new();
+    f->down->c.data = &f->s;
+    f->s.connection = &f->down->c;
+    f->s.ctx = f->sess_ctx;
+    f->s.srv_conf = f->sess_srv_conf;
+    f->sess_srv_conf[MOD_IDX] = f->cf.conf;
+    f->sess_srv_conf[CORE_IDX] = &f->cscf;
+    ngx_stub_finalize_reset();
+    ngx_stub_connect_reset();
+    f->takeover_rc = f->content(&f->s);
+    check_int("frag dp takeover NGX_DONE", f->takeover_rc, NGX_DONE);
+
+    memset(&frag_log, 0, sizeof(frag_log));
+    frag_orig_send = f->down->c.send;
+    f->down->c.send = frag_record_send;
+}
+
+static size_t frag_client_open_wire(uint8_t protocol_open, uint32_t sid,
+                                    mieru_cipher_t *cs, uint8_t *wire, size_t cap)
+{
+    static const uint8_t socks_v4[10] = {5,1,0,1,127,0,0,1,0,80};
+    size_t wlen = 0;
+    int rc = glue_append_session_segment(cs, goldvec_stream_vector.unix_sec,
+                                         protocol_open, sid, 0, 0,
+                                         socks_v4, sizeof(socks_v4),
+                                         wire, cap, &wlen);
+    return rc == 0 ? wlen : 0;
+}
+
+
+static void frag_complete_up(dp_fxt_t *f)
+{
+    ngx_resolver_ctx_t *rctx = ngx_stub_resolve_pending();
+    if (rctx != NULL) {
+        ngx_stub_resolve_ok(rctx, "127.0.0.1");
+    }
+    dp_complete_connect(f);
+    ngx_stub_drain_posted();
+}
+
+static void frag_fire_timers(ngx_stream_mieru_conn_t *conn, int max_n)
+{
+    int n = 0;
+    while (ngx_stub_timer_active(&conn->frag_timer) && n < max_n) {
+        ngx_stub_fire_timer(&conn->frag_timer);
+        n++;
+    }
+}
+
+/* Decrypt all server wire bytes sequentially; return count of segments or -1. */
+static int frag_count_segs(mieru_cipher_t *dec, const uint8_t *w, size_t wlen,
+                           int *first_proto, size_t *first_seg_end,
+                           size_t *app_bytes, int *saw_close)
+{
+    uint8_t *pt = malloc(MIERU_MAX_PAYLOAD + 64);
+    size_t off = 0, plen = 0, abytes = 0;
+    int count = 0, fproto = -1, close_seen = 0;
+    mieru_session_meta_t sm;
+    mieru_data_meta_t dm;
+
+    if (pt == NULL) return -1;
+    while (off < wlen) {
+        if (tp_read_server_seg(dec, w, wlen, &off, pt, &plen, &sm, &dm) != 0) {
+            free(pt);
+            return -1;
+        }
+        if (count == 0) {
+            fproto = sm.protocol != 0 ? sm.protocol : (int)dm.protocol;
+            *first_seg_end = off;
+        }
+        if (dm.protocol == MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT) {
+            abytes += plen;
+        }
+        if (sm.protocol == MIERU_PROTOCOL_CLOSE_SESSION_REQUEST ||
+            sm.protocol == MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE) {
+            close_seen = 1;
+        }
+        count++;
+    }
+    *first_proto = fproto;
+    *app_bytes = abytes;
+    *saw_close = close_seen;
+    free(pt);
+    return off == wlen ? count : -1;
+}
+
+static void test_tp_frag_fw_zero_sleep(void)
+{
+    const char *keys[6] = {
+        "enable=on", "target=first_write", "max_sleep_ms=0",
+        "min_len=8", "max_len=16", "max_fragments=2"
+    };
+    const uint32_t sid = 0x24681012u;
+    dp_fxt_t f;
+    ngx_stream_mieru_conn_t *conn;
+    mieru_cipher_t cs, cr;
+    uint8_t *wire = malloc(64 * 1024);
+    size_t wlen, seg_end = 0, app_bytes = 0, i;
+    int fp = 0, saw_close = 0, close_clean = 1;
+
+    frag_dp_init(&f, keys, 6);
+    conn = dp_conn(&f);
+    check_true("fw0 frag timer initialized",
+               conn->frag_timer.data == conn &&
+               conn->frag_timer.handler != NULL &&
+               !conn->frag_timer.timer_set);
+
+    glue_init_client_cipher(goldvec_stream_vector.unix_sec, &cs);
+    wlen = frag_client_open_wire(MIERU_PROTOCOL_OPEN_SESSION_REQUEST, sid,
+                                 &cs, wire, 64 * 1024);
+    check_true("fw0 open wire built", wlen > 0);
+    dp_feed(&f, wire, wlen);
+
+    check_int("fw0 exactly two c->send calls for first segment",
+               (long)frag_log.ncalls, 2);
+    check_true("fw0 piece1 [8,16] and piece2 remainder sum 72",
+               frag_log.req[0] >= 8 && frag_log.req[0] <= 16 &&
+               frag_log.req[0] + frag_log.req[1] == 72 &&
+               frag_log.got[0] == frag_log.req[0] &&
+               frag_log.got[1] == frag_log.req[1]);
+    check_int("fw0 total wire bytes 72", (long)f.down->send_len, 72);
+    check_true("fw0 no frag timer when sleep=0",
+               !conn->frag_timer.timer_set &&
+               !ngx_stub_timer_active(&conn->frag_timer));
+
+    frag_complete_up(&f);
+    {
+        ngx_stub_conn_t *up = ngx_stub_last_upstream();
+        check_true("fw0 upstream exists", up != NULL);
+        for (i = 0; i < 3; i++) {
+            ngx_stub_conn_feed(up, (const uint8_t *)"upstream-payload-chunk-0123456789", 33);
+            up->c.read->ready = 1;
+            up->c.read->handler(up->c.read);
+        }
+        ngx_stub_drain_posted();
+    }
+
+    frag_log.ncalls = 0;
+    wlen = 0;
+    check_int("fw0 client close append", glue_append_session_segment(
+                  &cs, goldvec_stream_vector.unix_sec,
+                  MIERU_PROTOCOL_CLOSE_SESSION_REQUEST, sid, 1,
+                  MIERU_SESSION_STATUS_OK, NULL, 0,
+                  wire, 64 * 1024, &wlen), 0);
+    dp_feed(&f, wire, wlen);
+    check_true("fw0 close emitted and not fragmented", frag_log.ncalls >= 1);
+    for (i = 0; i < frag_log.ncalls && i < 512; i++) {
+        if (frag_log.req[i] <= 16) close_clean = 0;
+    }
+    check_true("fw0 no close piece <=16B (non-fragmented)", close_clean);
+
+    glue_init_client_cipher(goldvec_stream_vector.unix_sec, &cr);
+    check_int("fw0 reassembled stream decrypts all segments",
+              frag_count_segs(&cr, f.down->send_q, f.down->send_len,
+                              &fp, &seg_end, &app_bytes, &saw_close) > 0, 1);
+    check_int("fw0 first protocol openSessionResponse", fp, MIERU_PROTOCOL_OPEN_SESSION_RESPONSE);
+    check_int("fw0 first segment wire boundary is 72", (long)seg_end, 72);
+    check_true("fw0 close seen and data present", saw_close && app_bytes > 0);
+    mieru_cipher_clean(&cs);
+    mieru_cipher_clean(&cr);
+    dp_fxt_destroy(&f);
+    free(wire);
+}
+
+static void test_tp_frag_session_data_close_order(void)
+{
+    const char *keys[6] = {
+        "enable=on", "target=session", "max_sleep_ms=0",
+        "min_len=8", "max_len=12", "max_fragments=2"
+    };
+    const uint32_t sid = 0x11223344u;
+    dp_fxt_t f;
+    ngx_stream_mieru_conn_t *conn;
+    mieru_cipher_t cs, cr;
+    uint8_t *wire = malloc(64 * 1024);
+    uint8_t data[2000];
+    size_t wlen = 0, i;
+    size_t dlen = 0;
+    int pflag = 0;
+
+    for (i = 0; i < sizeof(data); i++) {
+        data[i] = (uint8_t)(i * 3u + 1u);
+    }
+    frag_dp_init(&f, keys, 6);
+    conn = dp_conn(&f);
+    glue_init_client_cipher(goldvec_stream_vector.unix_sec, &cs);
+    glue_init_client_cipher(goldvec_stream_vector.unix_sec, &cr);
+    wlen = frag_client_open_wire(MIERU_PROTOCOL_OPEN_SESSION_REQUEST, sid,
+                                 &cs, wire, 64 * 1024);
+    check_true("sess order open built", wlen > 0);
+    dp_feed(&f, wire, wlen);
+    check_int("sess openResp split into 2 sends", (long)frag_log.ncalls, 2);
+    check_true("sess openResp first piece [8,12] sum 72",
+               frag_log.req[0] >= 8 && frag_log.req[0] <= 12 &&
+               frag_log.req[0] + frag_log.req[1] == 72);
+
+    frag_complete_up(&f);
+    /* Queue [Data(0), Close(1)] directly in mux, then flush via down_flush. */
+    {
+        size_t zero_cap = 0;
+        check_int("sess mux session_write no immediate drain",
+                  mieru_mux_session_write(conn->mux, sid, data, sizeof(data),
+                                          NULL, &zero_cap), MIERU_MUX_OK);
+        check_int("sess queue server close session",
+                  mieru_mux_close_session(conn->mux, sid), MIERU_MUX_OK);
+    }
+    check_int("sess peek Data flag 0",
+              mieru_mux_peek_output_segment(conn->mux, &dlen, &pflag), MIERU_MUX_OK);
+    check_int("sess Data should_fragment=0", pflag, 0);
+
+    /* Consume the non-frag Data first with cap smaller than dlen to verify seg_done. */
+    frag_log.ncalls = 0;
+    check_int("sess down_flush sends queued Data+Close",
+              ngx_stream_mieru_down_flush(conn), NGX_OK);
+    check_true("sess Data merged (first send size == Data wire len dlen)",
+               frag_log.ncalls >= 2 && frag_log.req[0] == dlen &&
+               frag_log.req[0] > 1000);
+    check_int("sess Close(1) split into exactly 2 following sends",
+               (long)frag_log.ncalls, 3);
+    check_true("sess Close piece0 in [8,12] and piece0+piece1==close seg wire len",
+               frag_log.req[1] >= 8 && frag_log.req[1] <= 12 &&
+               frag_log.req[1] + frag_log.req[2] == 48);
+
+    /* Remaining close control output (closeResponse etc.) all flushes and decrypts. */
+    wlen = 0;
+    glue_append_session_segment(&cs, goldvec_stream_vector.unix_sec,
+                                MIERU_PROTOCOL_CLOSE_SESSION_REQUEST, sid, 1,
+                                MIERU_SESSION_STATUS_OK, NULL, 0,
+                                wire, 64 * 1024, &wlen);
+    dp_feed(&f, wire, wlen);
+
+    {
+        mieru_session_meta_t sm;
+        mieru_data_meta_t dm;
+        uint8_t *pt = malloc(MIERU_MAX_PAYLOAD + 64);
+        size_t off = 0, plen = 0, idx = 0, dsum = 0;
+        long data_idx = -1, close_idx = -1;
+        int proto_seq_ok = 1, saw_close_resp = 0;
+        while (off < f.down->send_len) {
+            if (tp_read_server_seg(&cr, f.down->send_q, f.down->send_len, &off,
+                                   pt, &plen, &sm, &dm) != 0) {
+                proto_seq_ok = 0;
+                break;
+            }
+            if (idx == 0 && sm.protocol != 3) proto_seq_ok = 0;
+            if (dm.protocol == MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT && plen == 2000) {
+                if (memcmp(pt, data, 2000) != 0) proto_seq_ok = 0;
+                dsum += plen;
+                data_idx = (long)idx;
+            }
+            if (sm.protocol == MIERU_PROTOCOL_CLOSE_SESSION_REQUEST) {
+                if (close_idx < 0) close_idx = (long)idx;
+            }
+            idx++;
+        }
+        check_true("sess decrypt order [open(3), ...Data(2000B), CloseReq(4)...] exact",
+                   proto_seq_ok && off == f.down->send_len && dsum == 2000 &&
+                   data_idx > 0 && close_idx > data_idx);
+                (void)saw_close_resp;
+        free(pt);
+    }
+    mieru_cipher_clean(&cs);
+    mieru_cipher_clean(&cr);
+    dp_fxt_destroy(&f);
+    free(wire);
+}
+
+static void test_frag_pause_and_resume_flow(void)
+{
+    const char *keys[6] = {
+        "enable=on", "target=first_write", "max_sleep_ms=20",
+        "min_len=8", "max_len=12", "max_fragments=3"
+    };
+    const uint32_t sid = 0x10203040u;
+    dp_fxt_t f;
+    ngx_stream_mieru_conn_t *conn;
+    ngx_stub_conn_t *up;
+    mieru_cipher_t cs, cr;
+    uint8_t *wire = malloc(64 * 1024);
+    uint8_t payload[32];
+    size_t wlen = 0, seg_end = 0, app_bytes = 0;
+    size_t l0, l1, l2;
+    int fp = -1, saw_close = 0;
+
+    memset(payload, 'p', sizeof(payload));
+    frag_dp_init(&f, keys, 6);
+    conn = dp_conn(&f);
+    glue_init_client_cipher(goldvec_stream_vector.unix_sec, &cs);
+    wlen = frag_client_open_wire(MIERU_PROTOCOL_OPEN_SESSION_REQUEST, sid,
+                                 &cs, wire, 64 * 1024);
+    check_true("frag pause open wire built", wlen > 0);
+    dp_feed(&f, wire, wlen);
+
+    check_int("frag pause only piece1 sent on feed",
+              (long)frag_log.ncalls, 1);
+    check_true("frag pause piece1 request in [8,12]",
+               frag_log.req[0] >= 8 && frag_log.req[0] <= 12);
+    check_true("frag pause timer armed",
+               conn->frag_timer.timer_set == 1 &&
+               ngx_stub_timer_active(&conn->frag_timer));
+    check_true("frag pause timer_key in [1,20]",
+               conn->frag_timer.timer_key >= 1 &&
+               conn->frag_timer.timer_key <= 20);
+    check_true("frag pause timer armed via native write handling",
+               ngx_stub_handle_write_count >= 1 && f.down->c.write->active == 1);
+    l0 = conn->frag_plan.lens[0];
+    l1 = conn->frag_plan.lens[1];
+    l2 = conn->frag_plan.lens[2];
+    check_int("frag pause plan count 3", (long)conn->frag_plan.count, 3);
+    check_int("frag pause plan lens sum 72", (long)(l0 + l1 + l2), 72);
+
+    check_int("frag pause direct down_flush gated NGX_OK",
+              ngx_stream_mieru_down_flush(conn), NGX_OK);
+    check_int("frag pause direct down_flush keeps send_len l0",
+              (long)f.down->send_len, (long)l0);
+    check_int("frag pause direct down_flush keeps ncalls 1",
+              (long)frag_log.ncalls, 1);
+
+    f.down->c.write->active = 1;
+    ngx_stub_handle_reset();
+    f.down->c.write->handler(f.down->c.write);
+    check_int("frag pause write handler keeps send_len l0",
+              (long)f.down->send_len, (long)l0);
+    check_int("frag pause write handler keeps ncalls 1",
+              (long)frag_log.ncalls, 1);
+    check_int("frag pause write event handled via ngx_handle_write_event",
+              ngx_stub_handle_write_count, 1);
+    check_int("frag pause wev active follows ngx_handle_write_event stub",
+              f.down->c.write->active, 1);
+    check_true("frag pause timer still armed after write",
+               conn->frag_timer.timer_set == 1 &&
+               ngx_stub_timer_active(&conn->frag_timer));
+
+    frag_complete_up(&f);
+    up = ngx_stub_last_upstream();
+    check_true("frag pause upstream exists", up != NULL);
+    for (int i = 0; i < 3; i++) {
+        ngx_stub_conn_feed(up, payload, sizeof(payload));
+        up->c.read->ready = 1;
+        up->c.read->handler(up->c.read);
+    }
+    ngx_stub_drain_posted();
+    check_true("frag pause mux output queued behind timer",
+               mieru_mux_pending_output_size(conn->mux) > 0);
+    check_true("frag pause timer still pending before fire",
+               conn->frag_timer.timer_set == 1 &&
+               ngx_stub_timer_active(&conn->frag_timer));
+
+    ngx_stub_fire_timer(&conn->frag_timer);
+    check_int("frag pause timer1 sent only piece2",
+              (long)frag_log.ncalls, 2);
+    check_int("frag pause piece2 request matches l1",
+              (long)frag_log.req[1], (long)l1);
+    check_int("frag pause wire send_len l0+l1",
+              (long)f.down->send_len, (long)(l0 + l1));
+    check_int("frag pause timer rearmed for piece3",
+              conn->frag_timer.timer_set, 1);
+
+    frag_fire_timers(conn, 16);
+    check_true("frag pause timer cleared after drain",
+               !conn->frag_timer.timer_set &&
+               !ngx_stub_timer_active(&conn->frag_timer));
+    check_int("frag pause frag_active cleared", conn->frag_active, 0);
+    check_int("frag pause mux output fully drained",
+              (long)mieru_mux_pending_output_size(conn->mux), 0);
+    check_true("frag pause piece3 own send call",
+               frag_log.ncalls >= 3 && frag_log.req[2] == l2);
+
+    glue_init_client_cipher(goldvec_stream_vector.unix_sec, &cr);
+    check_true("frag pause full stream decrypts >=3 segments",
+               frag_count_segs(&cr, f.down->send_q, f.down->send_len,
+                               &fp, &seg_end, &app_bytes, &saw_close) >= 3);
+    check_int("frag pause first protocol openSessionResponse",
+              fp, MIERU_PROTOCOL_OPEN_SESSION_RESPONSE);
+    check_int("frag pause first segment ends at 72",
+              (long)seg_end, 72);
+    mieru_cipher_clean(&cs);
+    mieru_cipher_clean(&cr);
+    dp_fxt_destroy(&f);
+    free(wire);
+}
+
+static void test_frag_half_again_flow(void)
+{
+    const char *keys[6] = {
+        "enable=on", "target=first_write", "max_sleep_ms=20",
+        "min_len=8", "max_len=12", "max_fragments=3"
+    };
+    const uint32_t sid = 0x11223344u;
+    dp_fxt_t f;
+    ngx_stream_mieru_conn_t *conn;
+    mieru_cipher_t cs, cr;
+    uint8_t *wire = malloc(64 * 1024);
+    uint8_t *pt = malloc(MIERU_MAX_PAYLOAD + 64);
+    size_t wlen = 0, l1, half, off = 0, pt_len = 0;
+    mieru_session_meta_t sm;
+    mieru_data_meta_t dm;
+
+    frag_dp_init(&f, keys, 6);
+    conn = dp_conn(&f);
+    glue_init_client_cipher(goldvec_stream_vector.unix_sec, &cs);
+    wlen = frag_client_open_wire(MIERU_PROTOCOL_OPEN_SESSION_REQUEST, sid,
+                                 &cs, wire, 64 * 1024);
+    check_true("frag half open wire built", wlen > 0);
+
+    frag_log.ncalls = 0;
+    frag_log.script = 1;
+    frag_log.step = 0;
+    dp_feed(&f, wire, wlen);
+
+    l1 = conn->frag_plan.lens[0];
+    half = l1 / 2;
+    check_int("frag half ncalls 2 after feed",
+              (long)frag_log.ncalls, 2);
+    check_int("frag half req0 is full l1",
+              (long)frag_log.req[0], (long)l1);
+    check_int("frag half got0 is half",
+              (long)frag_log.got[0], (long)half);
+    check_int("frag half req1 is remainder",
+              (long)frag_log.req[1], (long)(l1 - half));
+    check_int("frag half write event active",
+              f.down->c.write->active, 1);
+    check_true("frag half timer not armed",
+               conn->frag_timer.timer_set == 0 &&
+               !ngx_stub_timer_active(&conn->frag_timer));
+    check_int("frag half down_len is l1",
+              (long)conn->down_len, (long)l1);
+    check_int("frag half down_sent is half",
+              (long)conn->down_sent, (long)half);
+    check_int("frag half send_q len is half",
+              (long)f.down->send_len, (long)half);
+    check_true("frag half frag_active still set", conn->frag_active != 0);
+
+    frag_log.script = 0;
+    f.down->c.write->ready = 1;
+    f.down->c.write->handler(f.down->c.write);
+
+    check_int("frag half write completion ncalls 3",
+              (long)frag_log.ncalls, 3);
+    check_int("frag half write completion req2 remainder",
+              (long)frag_log.req[2], (long)(l1 - half));
+    check_int("frag half write completion got2 remainder",
+              (long)frag_log.got[2], (long)(l1 - half));
+    check_int("frag half send_q len is l1",
+              (long)f.down->send_len, (long)l1);
+    check_true("frag half timer armed after piece complete",
+               conn->frag_timer.timer_set != 0 &&
+               ngx_stub_timer_active(&conn->frag_timer));
+    check_true("frag half timer_key in [1,20]",
+               conn->frag_timer.timer_key >= 1 &&
+               conn->frag_timer.timer_key <= 20);
+    check_true("frag half native write handling after piece complete",
+               f.down->c.write->active == 1 && conn->frag_timer.timer_set);
+
+    frag_fire_timers(conn, 16);
+    check_true("frag half final timer cleared",
+               !conn->frag_timer.timer_set);
+    check_int("frag half final frag_active 0", conn->frag_active, 0);
+    check_int("frag half final wire len 72",
+              (long)f.down->send_len, 72);
+
+    glue_init_client_cipher(goldvec_stream_vector.unix_sec, &cr);
+    check_int("frag half first segment decrypts",
+              tp_read_server_seg(&cr, f.down->send_q, f.down->send_len, &off,
+                                 pt, &pt_len, &sm, &dm), 0);
+    check_int("frag half decrypted protocol openSessionResponse",
+              sm.protocol, MIERU_PROTOCOL_OPEN_SESSION_RESPONSE);
+    check_int("frag half decrypted offset 72", (long)off, 72);
+
+    mieru_cipher_clean(&cs);
+    mieru_cipher_clean(&cr);
+    dp_fxt_destroy(&f);
+    free(pt);
+    free(wire);
+}
+
+static void test_frag_high_water_pump_flow(void)
+{
+    const char *keys[6] = {
+        "enable=on", "target=session", "max_sleep_ms=20",
+        "min_len=32", "max_len=32", "max_fragments=2"
+    };
+    const uint32_t sidA = 0x11223344u;
+    const uint32_t sidB = 0x55667788u;
+    const size_t big_len = 4 * 1024 * 1024;
+    dp_fxt_t f;
+    ngx_stream_mieru_conn_t *conn;
+    ngx_stream_mieru_usess_t *u;
+    ngx_connection_t *pc;
+    ngx_stub_conn_t *upA;
+    mieru_cipher_t cs;
+    uint8_t *wire = malloc(64 * 1024);
+    uint8_t *big;
+    size_t wlenA, wlenB;
+
+    frag_dp_init(&f, keys, 6);
+    conn = dp_conn(&f);
+    glue_init_client_cipher(goldvec_stream_vector.unix_sec, &cs);
+
+    wlenA = frag_client_open_wire(MIERU_PROTOCOL_OPEN_SESSION_REQUEST, sidA,
+                                  &cs, wire, 64 * 1024);
+    check_true("frag hwm session A open built", wlenA > 0);
+    dp_feed(&f, wire, wlenA);
+    frag_complete_up(&f);
+    for (int i = 0; i < 8 && conn->frag_timer.timer_set; i++) {
+        frag_fire_timers(conn, 32);
+        ngx_stub_drain_posted();
+    }
+    check_true("frag hwm session A frag timer finished",
+               !conn->frag_timer.timer_set);
+    ngx_stub_drain_posted();
+
+    u = conn->usess_head;
+    while (u != NULL && u->sid != sidA) {
+        u = u->next;
+    }
+    check_true("frag hwm session A usess found", u != NULL);
+    pc = u != NULL ? u->pc.connection : NULL;
+    check_true("frag hwm session A upstream conn found", pc != NULL);
+    upA = (ngx_stub_conn_t *)pc;
+
+    wlenB = frag_client_open_wire(MIERU_PROTOCOL_OPEN_SESSION_REQUEST, sidB,
+                                  &cs, wire + wlenA, 64 * 1024 - wlenA);
+    check_true("frag hwm session B open built", wlenB > 0);
+    dp_feed(&f, wire + wlenA, wlenB);
+    check_true("frag hwm session B frag timer armed",
+               conn->frag_timer.timer_set == 1 &&
+               ngx_stub_timer_active(&conn->frag_timer));
+
+    big = malloc(big_len);
+    check_true("frag hwm big alloc", big != NULL);
+    if (big == NULL || pc == NULL) {
+        free(big);
+        mieru_cipher_clean(&cs);
+        dp_fxt_destroy(&f);
+        free(wire);
+        return;
+    }
+    memset(big, 'B', big_len);
+    ngx_stub_conn_feed(upA, big, big_len);
+    free(big);
+
+    ngx_stub_handle_reset();
+    upA->c.read->ready = 1;
+    upA->c.read->handler(upA->c.read);
+    ngx_stub_drain_posted();
+
+    check_true("frag hwm mux pending >= high water",
+               mieru_mux_pending_output_size(conn->mux) >=
+                   NGX_STREAM_MIERU_WIRE_HIGH_WATER);
+    check_true("frag hwm upstream A has unread bytes",
+               upA->recv_off < upA->recv_len);
+    check_true("frag hwm upstream read not posted at high water",
+               !ngx_stub_posted_has(pc->read));
+
+    f.down->c.write->handler(f.down->c.write);
+    check_true("frag hwm down write during timer keeps pending >= high water",
+               mieru_mux_pending_output_size(conn->mux) >=
+                   NGX_STREAM_MIERU_WIRE_HIGH_WATER);
+    check_int("frag hwm no upstream read posted while timer active",
+              ngx_stub_posted_count(pc->read), 0);
+
+    ngx_stub_fire_timer(&conn->frag_timer);
+    check_true("frag hwm after timer fire pending dropped below high water",
+               mieru_mux_pending_output_size(conn->mux) <
+                   NGX_STREAM_MIERU_WIRE_HIGH_WATER);
+    check_true("frag hwm frag timer cleared after last piece",
+               !conn->frag_timer.timer_set);
+    check_int("frag hwm upstream A read re-posted once",
+              ngx_stub_posted_count(pc->read), 1);
+    check_int("frag hwm conn alive after pump",
+              ngx_stub_finalize_count, 0);
+
+    ngx_stub_drain_posted();
+    mieru_cipher_clean(&cs);
+    dp_fxt_destroy(&f);
+    free(wire);
+}
+
+static void test_frag_teardown_timer_uaf_flow(void)
+{
+    const char *keys[6] = {
+        "enable=on", "target=first_write", "max_sleep_ms=20",
+        "min_len=8", "max_len=12", "max_fragments=2"
+    };
+    dp_fxt_t f;
+    ngx_stream_mieru_conn_t *conn;
+    mieru_cipher_t cs;
+    uint8_t *wire = malloc(64 * 1024);
+    size_t wlen;
+    ngx_event_t *evp;
+
+    /* Run 0: frag timer handler sees closing and tears down. */
+    frag_dp_init(&f, keys, 6);
+    conn = dp_conn(&f);
+    glue_init_client_cipher(goldvec_stream_vector.unix_sec, &cs);
+    wlen = frag_client_open_wire(MIERU_PROTOCOL_OPEN_SESSION_REQUEST,
+                                 0x10203040u, &cs, wire, 64 * 1024);
+    check_true("frag uaf run0 open built", wlen > 0);
+    dp_feed(&f, wire, wlen);
+    check_true("frag uaf run0 frag timer active",
+               conn->frag_timer.timer_set == 1);
+    evp = &conn->frag_timer;
+    conn->closing = 1;
+    ngx_stub_fire_timer(evp);
+    check_int("frag uaf run0 timer inactive after free",
+              ngx_stub_timer_active(evp), 0);
+    check_int("frag uaf run0 all timers removed",
+              ngx_stub_timer_count(), 0);
+    check_int("frag uaf run0 finalize count 1",
+              ngx_stub_finalize_count, 1);
+    check_true("frag uaf run0 module ctx cleared", dp_conn(&f) == NULL);
+    mieru_cipher_clean(&cs);
+    dp_fxt_destroy(&f);
+
+    /* Run 1: direct teardown removes armed frag timer without UAF. */
+    frag_dp_init(&f, keys, 6);
+    conn = dp_conn(&f);
+    glue_init_client_cipher(goldvec_stream_vector.unix_sec, &cs);
+    wlen = frag_client_open_wire(MIERU_PROTOCOL_OPEN_SESSION_REQUEST,
+                                 0x10203040u, &cs, wire, 64 * 1024);
+    check_true("frag uaf run1 open built", wlen > 0);
+    dp_feed(&f, wire, wlen);
+    check_true("frag uaf run1 frag timer active",
+               conn->frag_timer.timer_set == 1 &&
+               ngx_stub_timer_active(&conn->frag_timer));
+    evp = &conn->frag_timer;
+    ngx_stream_mieru_teardown(conn);
+    check_int("frag uaf run1 timer inactive after teardown",
+              ngx_stub_timer_active(evp), 0);
+    check_int("frag uaf run1 all timers removed",
+              ngx_stub_timer_count(), 0);
+    mieru_cipher_clean(&cs);
+    dp_fxt_destroy(&f);
+    free(wire);
+}
+
+static void test_frag_write_event_fail_paths(void)
+{
+    static const char *keys[] = {
+        "enable=on", "target=first_write", "max_sleep_ms=20",
+        "min_len=8", "max_len=20", "max_fragments=2"
+    };
+    dp_fxt_t f;
+    ngx_stream_mieru_conn_t *conn;
+    mieru_cipher_t cs;
+    uint8_t *w = malloc(65536);
+    size_t wlen = 0, ncalls0, bytes0;
+    ngx_event_t *evp;
+
+    frag_dp_init(&f, keys, 6);
+    conn = dp_conn(&f);
+    glue_init_client_cipher(goldvec_stream_vector.unix_sec, &cs);
+    wlen = frag_client_open_wire(MIERU_PROTOCOL_OPEN_SESSION_REQUEST, 0x41424344u, &cs, w, 65536);
+    dp_feed(&f, w, wlen);
+    check_int("h1 timer armed after first piece", conn->frag_timer.timer_set, 1);
+    evp = &conn->frag_timer;
+    ncalls0 = frag_log.ncalls;
+    bytes0 = f.down->send_len;
+
+    ngx_stub_handle_reset();
+    ngx_stub_handle_write_fail = 1;
+    f.down->c.write->handler(f.down->c.write);
+    ngx_stub_handle_write_fail = 0;
+    check_int("h1 downstream write during timer calls handle_write_event", ngx_stub_handle_write_count, 1);
+    check_int("h1 timer still set on write fail path", conn->frag_timer.timer_set, 1);
+    check_true("h1 defer_teardown marks closing", conn->closing == 1);
+    check_int("h1 write fail never sends early bytes", (long)f.down->send_len, (long)bytes0);
+    check_int("h1 write fail never invokes send", (long)frag_log.ncalls, (long)ncalls0);
+    ngx_stream_mieru_teardown(conn);
+    check_int("h1 teardown after defer removes frag timer", ngx_stub_timer_active(evp), 0);
+    mieru_cipher_clean(&cs);
+    dp_fxt_destroy(&f);
+    free(w);
+}
+
+static void test_frag_flush_timer_arm_fail(void)
+{
+    static const char *keys[] = {
+        "enable=on", "target=first_write", "max_sleep_ms=20",
+        "min_len=8", "max_len=20", "max_fragments=2"
+    };
+    dp_fxt_t f;
+    ngx_stream_mieru_conn_t *conn;
+    mieru_cipher_t cs;
+    uint8_t *w = malloc(65536);
+    size_t wlen = 0;
+    ngx_event_t *evp;
+
+    frag_dp_init(&f, keys, 6);
+    conn = dp_conn(&f);
+    evp = &conn->frag_timer;
+    glue_init_client_cipher(goldvec_stream_vector.unix_sec, &cs);
+    wlen = frag_client_open_wire(MIERU_PROTOCOL_OPEN_SESSION_REQUEST, 0x51525354u, &cs, w, 65536);
+
+    ngx_stub_handle_reset();
+    ngx_stub_handle_write_fail = 1;
+    dp_feed(&f, w, wlen);
+    ngx_stub_handle_write_fail = 0;
+    check_true("h2 arm-timer write event failure handled via handle_write_event",
+               ngx_stub_handle_write_count >= 1);
+    check_int("h2 failure tears down connection once", ngx_stub_finalize_count, 1);
+    check_int("h2 teardown removes armed frag timer", ngx_stub_timer_active(evp), 0);
+    mieru_cipher_clean(&cs);
+    dp_fxt_destroy(&f);
+    free(w);
+}
+
 int main(void) {
     test_quota_rejected_socks_tail();
     test_egress_config();
@@ -6327,6 +7363,16 @@ int main(void) {
     test_dp_downstream_write_reg_fail();
     test_dp_tick();
     test_tcp_idle_timeout_runtime();
+    test_tp_tcp_fragment_directive();
+    test_tp_tcp_fragment_cross_level_and_udp();
+    test_frag_write_event_fail_paths();
+    test_frag_flush_timer_arm_fail();
+    test_tp_frag_fw_zero_sleep();
+    test_tp_frag_session_data_close_order();
+    test_frag_pause_and_resume_flow();
+    test_frag_half_again_flow();
+    test_frag_high_water_pump_flow();
+    test_frag_teardown_timer_uaf_flow();
 
     if (failures != 0) {
         printf("FAILED: %d check(s)\n", failures);

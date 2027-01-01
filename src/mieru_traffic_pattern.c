@@ -1,4 +1,4 @@
-/* See mieru_traffic_pattern.h. Pure libc + mieru_segment helpers. */
+/* See mieru_traffic_pattern.h. Pure libc + libsodium + mieru_segment helpers. */
 #include "mieru_traffic_pattern.h"
 
 #include <inttypes.h>
@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sodium.h>
 
 #include "mieru_segment.h"
 
@@ -159,6 +160,51 @@ int mieru_traffic_pattern_validate(const mieru_traffic_pattern_raw_t *raw,
                    (int)raw->low_entropy.mask_rotation);
         return -1;
     }
+    if (raw->tcp_fragment.has_max_sleep_ms &&
+        (raw->tcp_fragment.max_sleep_ms < 0 ||
+         raw->tcp_fragment.max_sleep_ms > MIERU_TP_MAX_TCP_SLEEP_MS)) {
+        tp_set_err(errbuf, errlen,
+                   "TCPFragment maxSleepMs %d is out of range",
+                   (int)raw->tcp_fragment.max_sleep_ms);
+        return -1;
+    }
+    if (raw->tcp_fragment.has_target &&
+        (raw->tcp_fragment.target < MIERU_TCP_FRAGMENT_TARGET_SESSION ||
+         raw->tcp_fragment.target > MIERU_TCP_FRAGMENT_TARGET_FIRST_WRITE)) {
+        tp_set_err(errbuf, errlen, "TCPFragment target %d is invalid",
+                   (int)raw->tcp_fragment.target);
+        return -1;
+    }
+    if (raw->tcp_fragment.has_min_len &&
+        (raw->tcp_fragment.min_len < 0 ||
+         raw->tcp_fragment.min_len > MIERU_TP_MAX_TCP_FRAG_LEN)) {
+        tp_set_err(errbuf, errlen, "TCPFragment minLen %d is out of range",
+                   (int)raw->tcp_fragment.min_len);
+        return -1;
+    }
+    if (raw->tcp_fragment.has_max_len &&
+        (raw->tcp_fragment.max_len < 0 ||
+         raw->tcp_fragment.max_len > MIERU_TP_MAX_TCP_FRAG_LEN)) {
+        tp_set_err(errbuf, errlen, "TCPFragment maxLen %d is out of range",
+                   (int)raw->tcp_fragment.max_len);
+        return -1;
+    }
+    if (raw->tcp_fragment.has_min_len && raw->tcp_fragment.has_max_len &&
+        raw->tcp_fragment.min_len > 0 && raw->tcp_fragment.max_len > 0 &&
+        raw->tcp_fragment.min_len > raw->tcp_fragment.max_len) {
+        tp_set_err(errbuf, errlen, "TCPFragment minLen %d > maxLen %d",
+                   (int)raw->tcp_fragment.min_len,
+                   (int)raw->tcp_fragment.max_len);
+        return -1;
+    }
+    if (raw->tcp_fragment.has_max_fragments &&
+        (raw->tcp_fragment.max_fragments < 0 ||
+         raw->tcp_fragment.max_fragments == 1 ||
+         raw->tcp_fragment.max_fragments > MIERU_TP_MAX_TCP_FRAGMENTS)) {
+        tp_set_err(errbuf, errlen, "TCPFragment maxFragments %d is invalid",
+                   (int)raw->tcp_fragment.max_fragments);
+        return -1;
+    }
     return 0;
 }
 
@@ -170,6 +216,7 @@ int mieru_traffic_pattern_resolve(const mieru_traffic_pattern_raw_t *raw,
     int unlock_all;
     int min_len, max_len;
     int mode, rot_idx;
+    int tf_min_len = 0, tf_max_len = 0;
 
     if (mieru_traffic_pattern_validate(raw, errbuf, errlen) != 0 ||
         out == NULL) {
@@ -297,6 +344,90 @@ int mieru_traffic_pattern_resolve(const mieru_traffic_pattern_raw_t *raw,
         }
     }
 
+    if (raw->tcp_fragment.has_enable) {
+        tp.tcp_fragment_enabled = raw->tcp_fragment.enable != 0 ? 1 : 0;
+    } else if (unlock_all) {
+        char hint[64];
+        snprintf(hint, sizeof(hint), "%" PRId32 ":tcpFragment.enable", seed);
+        tp.tcp_fragment_enabled = mieru_fixed_int(2, hint) == 1 ? 1 : 0;
+    } else {
+        tp.tcp_fragment_enabled = 0;
+    }
+
+    if (raw->tcp_fragment.has_max_sleep_ms) {
+        tp.tcp_fragment_max_sleep_ms =
+            (uint8_t)raw->tcp_fragment.max_sleep_ms;
+    } else if (unlock_all) {
+        char hint[64];
+        snprintf(hint, sizeof(hint), "%" PRId32 ":tcpFragment.maxSleepMs",
+                 seed);
+        tp.tcp_fragment_max_sleep_ms =
+            (uint8_t)(mieru_fixed_int(MIERU_TP_MAX_TCP_SLEEP_MS, hint) + 1);
+    } else {
+        tp.tcp_fragment_max_sleep_ms = 0;
+    }
+
+    if (raw->tcp_fragment.has_target) {
+        tp.tcp_fragment_target = (uint8_t)raw->tcp_fragment.target;
+    } else {
+        tp.tcp_fragment_target = MIERU_TCP_FRAGMENT_TARGET_FIRST_WRITE;
+    }
+
+    if (raw->tcp_fragment.has_min_len) {
+        tf_min_len = (int)raw->tcp_fragment.min_len;
+    } else if (unlock_all) {
+        char min_hint[64];
+        int upper = MIERU_TP_IMPLICIT_MAX_TCP_FRAG_LEN;
+        if (raw->tcp_fragment.has_max_len &&
+            raw->tcp_fragment.max_len > 0 &&
+            raw->tcp_fragment.max_len < upper) {
+            upper = (int)raw->tcp_fragment.max_len;
+        }
+        snprintf(min_hint, sizeof(min_hint), "%" PRId32 ":tcpFragment.minLen",
+                 seed);
+        tf_min_len = mieru_fixed_int(upper + 1, min_hint);
+    } else {
+        tf_min_len = 0;
+    }
+
+    if (raw->tcp_fragment.has_max_len) {
+        tf_max_len = (int)raw->tcp_fragment.max_len;
+    } else if (unlock_all) {
+        char max_hint[64];
+        int upper = MIERU_TP_IMPLICIT_MAX_TCP_FRAG_LEN;
+        if (tf_min_len * 2 > upper) {
+            upper = tf_min_len * 2;
+        }
+        if (upper > MIERU_TP_MAX_TCP_FRAG_LEN) {
+            upper = MIERU_TP_MAX_TCP_FRAG_LEN;
+        }
+        snprintf(max_hint, sizeof(max_hint), "%" PRId32 ":tcpFragment.maxLen",
+                 seed);
+        tf_max_len = tf_min_len + mieru_fixed_int(upper - tf_min_len + 1,
+                                                  max_hint);
+    } else {
+        tf_max_len = 0;
+    }
+    tp.tcp_fragment_min_len = (uint16_t)tf_min_len;
+    tp.tcp_fragment_max_len = (uint16_t)tf_max_len;
+
+    if (raw->tcp_fragment.has_max_fragments) {
+        tp.tcp_fragment_max_fragments =
+            (uint8_t)raw->tcp_fragment.max_fragments;
+    } else if (unlock_all) {
+        char hint[64];
+        int v;
+        snprintf(hint, sizeof(hint), "%" PRId32 ":tcpFragment.maxFragments",
+                 seed);
+        v = mieru_fixed_int(MIERU_TP_IMPLICIT_MAX_TCP_FRAGMENTS, hint);
+        if (v >= 1) {
+            v++;
+        }
+        tp.tcp_fragment_max_fragments = (uint8_t)v;
+    } else {
+        tp.tcp_fragment_max_fragments = 0;
+    }
+
     tp.enabled = 1;
     *out = tp;
     return 0;
@@ -337,6 +468,18 @@ int mieru_traffic_pattern_validate_effective(const mieru_traffic_pattern_t *tp) 
     }
     rot = tp->low_entropy_mask_rotation;
     if (!(rot <= 15 || (rot <= 240 && rot % 16 == 0))) {
+        return -1;
+    }
+    if (tp->tcp_fragment_enabled > 1 ||
+        tp->tcp_fragment_target > MIERU_TCP_FRAGMENT_TARGET_FIRST_WRITE ||
+        tp->tcp_fragment_max_sleep_ms > MIERU_TP_MAX_TCP_SLEEP_MS ||
+        tp->tcp_fragment_min_len > MIERU_TP_MAX_TCP_FRAG_LEN ||
+        tp->tcp_fragment_max_len > MIERU_TP_MAX_TCP_FRAG_LEN ||
+        (tp->tcp_fragment_min_len > 0 && tp->tcp_fragment_max_len > 0 &&
+         tp->tcp_fragment_min_len > tp->tcp_fragment_max_len) ||
+        !(tp->tcp_fragment_max_fragments == 0 ||
+          (tp->tcp_fragment_max_fragments >= 2 &&
+           tp->tcp_fragment_max_fragments <= MIERU_TP_MAX_TCP_FRAGMENTS))) {
         return -1;
     }
     return 0;
@@ -549,20 +692,42 @@ static int decode_nonce_message(const uint8_t *p, const uint8_t *end,
 }
 
 static int decode_tcp_fragment_message(const uint8_t *p, const uint8_t *end,
-                                       int *tcp_fragment_enabled) {
+                                       mieru_traffic_pattern_raw_t *raw) {
     while (p < end) {
         uint64_t tag, v;
+        uint32_t field;
         if (pb_read_varint(&p, end, &tag) != 0 || (tag >> 3) == 0 ||
             (tag >> 3) > UINT64_C(0x1fffffff)) {
             return -1;
         }
-        if ((tag & 7) == 0 && (tag >> 3) == 1) {
-            if (pb_read_varint(&p, end, &v) != 0) {
+        field = (uint32_t)(tag >> 3);
+        if ((tag & 7) != 0 || field < 1 || field > 6) {
+            if (pb_skip_field((uint32_t)(tag & 7), &p, end) != 0) {
                 return -1;
             }
-            *tcp_fragment_enabled = v != 0 ? 1 : 0;
-        } else if (pb_skip_field((uint32_t)(tag & 7), &p, end) != 0) {
+            continue;
+        }
+        if (pb_read_varint(&p, end, &v) != 0) {
             return -1;
+        }
+        if (field == 1) {
+            raw->tcp_fragment.has_enable = 1;
+            raw->tcp_fragment.enable = v != 0 ? 1 : 0;
+        } else if (field == 2) {
+            raw->tcp_fragment.has_max_sleep_ms = 1;
+            raw->tcp_fragment.max_sleep_ms = pb_varint_to_i32(v);
+        } else if (field == 3) {
+            raw->tcp_fragment.has_target = 1;
+            raw->tcp_fragment.target = pb_varint_to_i32(v);
+        } else if (field == 4) {
+            raw->tcp_fragment.has_min_len = 1;
+            raw->tcp_fragment.min_len = pb_varint_to_i32(v);
+        } else if (field == 5) {
+            raw->tcp_fragment.has_max_len = 1;
+            raw->tcp_fragment.max_len = pb_varint_to_i32(v);
+        } else {
+            raw->tcp_fragment.has_max_fragments = 1;
+            raw->tcp_fragment.max_fragments = pb_varint_to_i32(v);
         }
     }
     return 0;
@@ -620,7 +785,6 @@ int mieru_traffic_pattern_decode_base64(const char *b64, size_t b64_len,
     size_t decoded_len = 0;
     const uint8_t *p, *end;
     mieru_traffic_pattern_raw_t tmp;
-    int frag = 0;
 
     if (out == NULL ||
         base64_decode_strict(b64, b64_len, &decoded, &decoded_len) != 0) {
@@ -665,7 +829,7 @@ int mieru_traffic_pattern_decode_base64(const char *b64, size_t b64_len,
             tmp.unlock_all = v != 0;
         } else if (field_no == 3 && wire_type == 2) {
             if (pb_read_len(&p, end, &sub_p, &sub_end) != 0) goto fail;
-            if (decode_tcp_fragment_message(sub_p, sub_end, &frag) != 0) {
+            if (decode_tcp_fragment_message(sub_p, sub_end, &tmp) != 0) {
                 goto fail;
             }
         } else if (field_no == 4 && wire_type == 2) {
@@ -687,7 +851,8 @@ int mieru_traffic_pattern_decode_base64(const char *b64, size_t b64_len,
     free(decoded);
     *out = tmp;
     if (tcp_fragment_enabled != NULL) {
-        *tcp_fragment_enabled = frag;
+        *tcp_fragment_enabled =
+            (tmp.tcp_fragment.has_enable && tmp.tcp_fragment.enable) ? 1 : 0;
     }
     return 0;
 
@@ -695,4 +860,132 @@ fail:
     free(decoded);
     tp_set_err(errbuf, errlen, "proto.Unmarshal: malformed message");
     return -1;
+}
+
+static size_t tp_isqrt_floor(size_t n) {
+    size_t lo = 0, hi = n;
+
+    while (lo < hi) {
+        size_t delta = hi - lo;
+        size_t mid = lo + delta / 2 + (delta & 1U);
+        if (mid <= n / mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return lo;
+}
+
+int mieru_tcp_fragment_should_split(const mieru_traffic_pattern_t *tp,
+                                    uint8_t protocol, int first_write) {
+    if (tp == NULL || !tp->enabled || !tp->tcp_fragment_enabled) {
+        return 0;
+    }
+    switch (tp->tcp_fragment_target) {
+    case MIERU_TCP_FRAGMENT_TARGET_FIRST_WRITE:
+        return first_write != 0 ? 1 : 0;
+    case MIERU_TCP_FRAGMENT_TARGET_SESSION:
+        return protocol >= MIERU_PROTOCOL_OPEN_SESSION_REQUEST &&
+               protocol <= MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE ? 1 : 0;
+    default:
+        return 0;
+    }
+}
+
+void mieru_tcp_fragment_bounds(size_t total_len,
+                               uint16_t cfg_min, uint16_t cfg_max,
+                               size_t *out_min, size_t *out_max) {
+    size_t auto_min = tp_isqrt_floor(total_len) + 1;
+    size_t min_len, max_len;
+
+    if (cfg_min == 0 && cfg_max == 0) {
+        size_t half = total_len / 2;
+        min_len = auto_min;
+        max_len = half > min_len ? half : min_len;
+    } else if (cfg_min == 0 && cfg_max > 0) {
+        size_t half_max = cfg_max / 2;
+        size_t upper_min = half_max > 1 ? half_max : 1;
+        min_len = auto_min < upper_min ? auto_min : upper_min;
+        max_len = cfg_max;
+    } else if (cfg_min > 0 && cfg_max == 0) {
+        size_t half = total_len / 2;
+        min_len = cfg_min;
+        max_len = half > min_len ? half : min_len;
+    } else {
+        min_len = cfg_min;
+        max_len = cfg_max > min_len ? cfg_max : min_len;
+    }
+    if (out_min != NULL) {
+        *out_min = min_len;
+    }
+    if (out_max != NULL) {
+        *out_max = max_len;
+    }
+}
+
+static size_t tp_random_below(size_t bound) {
+    uint64_t value, threshold;
+
+    if (bound <= (size_t)UINT32_MAX) {
+        return (size_t)randombytes_uniform((uint32_t)bound);
+    }
+    threshold = (uint64_t)(-(uint64_t)bound) % (uint64_t)bound;
+    do {
+        randombytes_buf(&value, sizeof(value));
+    } while (value < threshold);
+    return (size_t)(value % (uint64_t)bound);
+}
+
+int mieru_tcp_fragment_build_plan(const mieru_traffic_pattern_t *tp,
+                                  size_t total_len,
+                                  mieru_tcp_fragment_plan_t *plan) {
+    mieru_tcp_fragment_plan_t tmp;
+    size_t remaining, min_len, max_len, max_frags, count = 0;
+    uint16_t max_sleep_ms;
+
+    if (tp == NULL || plan == NULL || total_len == 0 ||
+        mieru_traffic_pattern_validate_effective(tp) != 0 ||
+        sodium_init() < 0) {
+        return -1;
+    }
+    memset(&tmp, 0, sizeof(tmp));
+    if (!tp->enabled || !tp->tcp_fragment_enabled || total_len <= 1) {
+        tmp.count = 1;
+        tmp.lens[0] = total_len;
+        *plan = tmp;
+        return 0;
+    }
+
+    max_frags = tp->tcp_fragment_max_fragments != 0
+                    ? (size_t)tp->tcp_fragment_max_fragments
+                    : (size_t)MIERU_TP_MAX_TCP_FRAGMENTS;
+    max_sleep_ms = tp->tcp_fragment_max_sleep_ms;
+    mieru_tcp_fragment_bounds(total_len, tp->tcp_fragment_min_len,
+                              tp->tcp_fragment_max_len, &min_len, &max_len);
+
+    remaining = total_len;
+    while (remaining > 0) {
+        size_t len;
+
+        if (count + 1 >= max_frags) {
+            len = remaining;
+        } else {
+            size_t span = max_len - min_len + 1;
+            len = min_len + (span > 1 ? tp_random_below(span) : 0);
+            if (len > remaining) {
+                len = remaining;
+            }
+        }
+        tmp.lens[count] = len;
+        remaining -= len;
+        count++;
+        if (remaining > 0 && max_sleep_ms > 0) {
+            tmp.sleep_ms[count - 1] =
+                (uint16_t)(1u + randombytes_uniform((uint32_t)max_sleep_ms));
+        }
+    }
+    tmp.count = count;
+    *plan = tmp;
+    return 0;
 }

@@ -1867,6 +1867,593 @@ static void test_mux_tp_set_state_guards(void)
     fixture_destroy(&f, 1);
 }
 
+static void test_mux_seg_api_empty_and_invalid(void) {
+    fixture_t f;
+    uint8_t buf[64];
+    size_t len = 0;
+    size_t seg_len = 0;
+    int sfrag = 0;
+    int sdone = 0;
+
+    check_long("empty fixture init", fixture_init(&f, 90), 0);
+    check_long("peek NULL mux invalid",
+               mieru_mux_peek_output_segment(NULL, &seg_len, &sfrag),
+               MIERU_MUX_ERR_INVALID);
+    seg_len = 1234;
+    sfrag = 77;
+    check_long("peek empty queue AGAIN",
+               mieru_mux_peek_output_segment(f.mux, &seg_len, &sfrag),
+               MIERU_MUX_AGAIN);
+    check_true("peek empty queue unchanged",
+               seg_len == 1234 && sfrag == 77);
+
+    check_long("drain_seg NULL mux invalid",
+               mieru_mux_drain_output_segment(NULL, buf, &len, &sfrag, &sdone),
+               MIERU_MUX_ERR_INVALID);
+    len = 16;
+    check_long("drain_seg NULL outlen invalid",
+               mieru_mux_drain_output_segment(f.mux, buf, NULL, &sfrag, &sdone),
+               MIERU_MUX_ERR_INVALID);
+    check_long("drain_seg cap>0 NULL out invalid",
+               mieru_mux_drain_output_segment(f.mux, NULL, &len, &sfrag, &sdone),
+               MIERU_MUX_ERR_INVALID);
+
+    len = 0;
+    sfrag = 9;
+    sdone = 9;
+    check_long("empty queue cap=0 returns OK",
+               mieru_mux_drain_output_segment(f.mux, NULL, &len, &sfrag, &sdone),
+               MIERU_MUX_OK);
+    check_true("empty queue cap=0 outputs zero",
+               len == 0 && sfrag == 0 && sdone == 0);
+
+    len = 64;
+    check_long("empty queue cap>0 returns AGAIN",
+               mieru_mux_drain_output_segment(f.mux, buf, &len, &sfrag, &sdone),
+               MIERU_MUX_AGAIN);
+    check_long("empty queue AGAIN outlen zero", (long)len, 0);
+    fixture_destroy(&f, 1);
+}
+
+static void test_mux_fragment_first_write(void) {
+    const uint32_t sid = 0x44556677u;
+    fixture_t f;
+    mieru_traffic_pattern_t tp;
+    mieru_cipher_t cs, cr;
+    uint8_t *in_wire = malloc(128 * 1024);
+    uint8_t *wire = malloc(512 * 1024);
+    uint8_t *seg_pt = malloc(MIERU_MAX_PAYLOAD + 64);
+    uint8_t *payload = malloc(40000);
+    size_t in_len = 0, wire_len = 0, peek_len = 0;
+    size_t first_got = 0, peek_first = 0;
+    size_t off = 0, total_pt = 0, seg_count = 0;
+    int sfrag = 0, sdone = 0, peek_frag = 0;
+    size_t i;
+
+    check_long("fw fixture init", fixture_init(&f, 91), 0);
+    check_true("fw buffers allocated", in_wire && wire && seg_pt && payload);
+    for (i = 0; i < 40000; i++) payload[i] = (uint8_t)(i * 29u + 7u);
+
+    mieru_traffic_pattern_init_default(&tp);
+    tp.enabled = 1;
+    tp.tcp_fragment_enabled = 1;
+    tp.tcp_fragment_target = MIERU_TCP_FRAGMENT_TARGET_FIRST_WRITE;
+    tp.tcp_fragment_min_len = 8;
+    tp.tcp_fragment_max_len = 32;
+    check_long("fw set tp", mieru_mux_set_traffic_pattern(f.mux, &tp), MIERU_MUX_OK);
+
+    init_client_cipher(goldvec_stream_vector.unix_sec, &cs);
+    check_long("fw append open",
+               append_session_segment(&cs, goldvec_stream_vector.unix_sec,
+                                      MIERU_PROTOCOL_OPEN_SESSION_REQUEST, sid,
+                                      0, 0, goldvec_stream_vector.socks_request,
+                                      goldvec_stream_vector.socks_request_len,
+                                      in_wire, 128 * 1024, &in_len), 0);
+    mieru_cipher_clean(&cs);
+    check_long("fw input open", mieru_mux_input(f.mux, in_wire, in_len), MIERU_MUX_OK);
+    check_long("fw upstream dial ok",
+               mieru_mux_session_upstream_result(f.mux, sid, MIERU_SESSION_STATUS_OK),
+               MIERU_MUX_OK);
+
+    /* Queue [openResp(frag), Data(0), Data(0), Close(0)] before draining. */
+    {
+        size_t zero_cap = 0;
+        check_long("fw session_write 40000 stays queued",
+                   mieru_mux_session_write(f.mux, sid, payload, 40000, NULL, &zero_cap),
+                   MIERU_MUX_OK);
+        check_long("fw zero cap query consumed nothing", (long)zero_cap, 0);
+    }
+    check_long("fw close session queued", mieru_mux_close_session(f.mux, sid), MIERU_MUX_OK);
+
+    check_long("fw peek head rc",
+               mieru_mux_peek_output_segment(f.mux, &peek_len, &peek_frag), MIERU_MUX_OK);
+    peek_first = peek_len;
+    check_long("fw first node marked should_fragment=1", peek_frag, 1);
+    check_long("fw first peek seg_len positive", peek_len > 0 ? 1 : 0, 1);
+
+    while (first_got < peek_first) {
+        size_t want = peek_first - first_got;
+        size_t got_len, pending_before, pending_after;
+        int rc;
+
+        if (want > 13) want = 13;
+        if (wire_len > 512 * 1024 || want > 512 * 1024 - wire_len) {
+            check_true("fw partial drain target buffer has capacity", 0);
+            break;
+        }
+        pending_before = mieru_mux_pending_output_size(f.mux);
+        got_len = want;
+        rc = mieru_mux_drain_output_segment(f.mux, wire + wire_len, &got_len,
+                                            &sfrag, &sdone);
+        pending_after = mieru_mux_pending_output_size(f.mux);
+        if (rc != MIERU_MUX_OK || got_len == 0 || got_len > want ||
+            got_len > 512 * 1024 - wire_len || pending_after >= pending_before) {
+            check_true("fw partial drain rc/len/pending progress", 0);
+            break;
+        }
+        first_got += got_len;
+        wire_len += got_len;
+        check_long("fw partial drain consumed exact bytes", (long)(pending_before - pending_after), (long)got_len);
+        check_long("fw fragment piece flag=1", sfrag, 1);
+        check_long("fw fragment piece length", (long)got_len, (long)want);
+        check_long("fw seg_done flag matches end of node", sdone,
+                   first_got == peek_first ? 1 : 0);
+    }
+    check_long("fw peek after first node rc",
+               mieru_mux_peek_output_segment(f.mux, &peek_len, &peek_frag), MIERU_MUX_OK);
+    check_long("fw second node marked should_fragment=0", peek_frag, 0);
+
+    /* Partial read of non-fragment node: seg_done=0, then bulk merge. */
+    {
+        size_t small = 5;
+        check_long("fw small non-frag drain rc",
+                   mieru_mux_drain_output_segment(f.mux, wire + wire_len, &small,
+                                                  &sfrag, &sdone), MIERU_MUX_OK);
+        check_long("fw small non-frag flag 0 len 5", sfrag == 0 && small == 5, 1);
+        check_long("fw partial non-frag seg_done=0", sdone, 0);
+        wire_len += small;
+    }
+    for (;;) {
+        size_t got_len, pending_before, pending_after;
+        int rc;
+
+        pending_before = mieru_mux_pending_output_size(f.mux);
+        if (pending_before == 0) break;
+        if (wire_len >= 512 * 1024) {
+            check_true("fw bulk drain target buffer has capacity", 0);
+            break;
+        }
+        size_t req_len = 512 * 1024 - wire_len;
+        got_len = req_len;
+        rc = mieru_mux_drain_output_segment(f.mux, wire + wire_len, &got_len,
+                                            &sfrag, &sdone);
+        pending_after = mieru_mux_pending_output_size(f.mux);
+        if (rc != MIERU_MUX_OK || got_len == 0 || got_len > req_len ||
+            pending_after >= pending_before ||
+            pending_after != pending_before - got_len) {
+            check_true("fw bulk drain rc/len/pending strict progress", 0);
+            break;
+        }
+        check_true("fw bulk non-frag flag=0 done=1", sfrag == 0 && sdone == 1);
+        wire_len += got_len;
+    }
+    check_long("fw all wire drained", (long)mieru_mux_pending_output_size(f.mux), 0);
+
+    /* Full reassembly decrypts cleanly to open response + 40000 data + close. */
+    init_client_cipher(goldvec_stream_vector.unix_sec, &cr);
+    {
+        int ok = 1;
+        while (off < wire_len) {
+            mieru_session_meta_t sm;
+            mieru_data_meta_t dm;
+            size_t pt_len = 0;
+            if (read_server_segment(&cr, wire, wire_len, &off, seg_pt, &pt_len,
+                                    &sm, &dm) != 0) {
+                ok = 0;
+                break;
+            }
+            if (seg_count == 0) {
+                if (sm.protocol != MIERU_PROTOCOL_OPEN_SESSION_RESPONSE ||
+                    sm.session_id != sid) ok = 0;
+            } else if (dm.protocol == MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT &&
+                       pt_len > 0) {
+                if (total_pt + pt_len <= 40000 &&
+                    memcmp(payload + total_pt, seg_pt, pt_len) != 0) ok = 0;
+                total_pt += pt_len;
+            } else if (sm.protocol == MIERU_PROTOCOL_CLOSE_SESSION_REQUEST) {
+                if (pt_len != 0 || off != wire_len) ok = 0;
+            } else {
+                ok = 0;
+            }
+            seg_count++;
+        }
+        check_true("fw reassembled stream decrypts 100% in order", ok && off == wire_len);
+        check_long("fw decrypted 40000 payload bytes exact", (long)total_pt, 40000);
+    }
+    mieru_cipher_clean(&cr);
+    fixture_destroy(&f, 1);
+    free(in_wire);
+    free(wire);
+    free(seg_pt);
+    free(payload);
+}
+
+static void test_mux_fragment_session_target(void) {
+    const uint32_t sid_a = 0x11223344u, sid_b = 0x55667788u;
+    fixture_t f;
+    mieru_traffic_pattern_t tp;
+    mieru_cipher_t cs, cr;
+    uint8_t *in_wire = malloc(128 * 1024);
+    uint8_t *wire = malloc(1024 * 1024);
+    uint8_t *seg_pt = malloc(MIERU_MAX_PAYLOAD + 64);
+    size_t in_len = 0, wire_len = 0, offset = 0, qsize;
+    size_t peek_len = 0, peek_a = 0, peek_b = 0, close_len = 0;
+    int sfrag = 0, sdone = 0, pfrag = 0;
+
+    check_long("sess fixture init", fixture_init(&f, 92), 0);
+    mieru_traffic_pattern_init_default(&tp);
+    tp.enabled = 1;
+    tp.tcp_fragment_enabled = 1;
+    tp.tcp_fragment_target = MIERU_TCP_FRAGMENT_TARGET_SESSION;
+    check_long("sess set tp", mieru_mux_set_traffic_pattern(f.mux, &tp), MIERU_MUX_OK);
+    init_client_cipher(goldvec_stream_vector.unix_sec, &cs);
+
+    /* Open sidA -> openSessionResponse marked 1. */
+    check_long("sess append open A",
+               append_session_segment(&cs, goldvec_stream_vector.unix_sec,
+                                      MIERU_PROTOCOL_OPEN_SESSION_REQUEST, sid_a,
+                                      0, 0, goldvec_stream_vector.socks_request,
+                                      goldvec_stream_vector.socks_request_len,
+                                      in_wire, 128 * 1024, &in_len), 0);
+    check_long("sess feed open A", mieru_mux_input(f.mux, in_wire, in_len), MIERU_MUX_OK);
+    check_long("sess upstream A ok",
+               mieru_mux_session_upstream_result(f.mux, sid_a, MIERU_SESSION_STATUS_OK),
+               MIERU_MUX_OK);
+    check_long("sess peek openRespA", mieru_mux_peek_output_segment(f.mux, &peek_len, &pfrag), MIERU_MUX_OK);
+    peek_a = peek_len;
+    check_long("sess openRespA marked frag=1", pfrag, 1);
+    {
+        size_t got_len = 1024 * 1024 - wire_len;
+        check_long("sess drain openRespA rc",
+                   mieru_mux_drain_output_segment(f.mux, wire + wire_len, &got_len, &sfrag, &sdone),
+                   MIERU_MUX_OK);
+        check_true("sess openRespA drained whole node flag=1 done=1",
+                   sfrag == 1 && sdone == 1 && got_len == peek_a);
+        wire_len += got_len;
+    }
+
+    /* Open sidB -> openSessionResponse marked 1. */
+    in_len = 0;
+    check_long("sess append open B",
+               append_session_segment(&cs, goldvec_stream_vector.unix_sec,
+                                      MIERU_PROTOCOL_OPEN_SESSION_REQUEST, sid_b,
+                                      0, 0, goldvec_stream_vector.socks_request,
+                                      goldvec_stream_vector.socks_request_len,
+                                      in_wire, 128 * 1024, &in_len), 0);
+    check_long("sess feed open B", mieru_mux_input(f.mux, in_wire, in_len), MIERU_MUX_OK);
+    check_long("sess upstream B ok",
+               mieru_mux_session_upstream_result(f.mux, sid_b, MIERU_SESSION_STATUS_OK),
+               MIERU_MUX_OK);
+    check_long("sess peek openRespB", mieru_mux_peek_output_segment(f.mux, &peek_len, &pfrag), MIERU_MUX_OK);
+    check_long("sess openRespB marked frag=1", pfrag, 1);
+    {
+        size_t got_len = 1024 * 1024 - wire_len;
+        check_long("sess drain openRespB",
+                   mieru_mux_drain_output_segment(f.mux, wire + wire_len, &got_len, &sfrag, &sdone),
+                   MIERU_MUX_OK);
+        wire_len += got_len;
+    }
+
+    /* Queue [DataA(0), CloseA(1), DataB(0)]. */
+    {
+        size_t zero_cap = 0;
+        uint8_t data_a[2000], data_b[2500];
+        size_t i;
+        for (i = 0; i < sizeof(data_a); i++) data_a[i] = (uint8_t)(i + 3);
+        for (i = 0; i < sizeof(data_b); i++) data_b[i] = (uint8_t)(255 - (int)(i % 200));
+        check_long("sess write A queued",
+                   mieru_mux_session_write(f.mux, sid_a, data_a, sizeof(data_a), NULL, &zero_cap),
+                   MIERU_MUX_OK);
+        check_long("sess close A queued", mieru_mux_close_session(f.mux, sid_a), MIERU_MUX_OK);
+        check_long("sess write B queued",
+                   mieru_mux_session_write(f.mux, sid_b, data_b, sizeof(data_b), NULL, &zero_cap),
+                   MIERU_MUX_OK);
+    }
+
+    /* 1) Leading Data(0) merges up to Close(1) boundary and stops. */
+    check_long("sess peek DataA", mieru_mux_peek_output_segment(f.mux, &peek_a, &pfrag), MIERU_MUX_OK);
+    check_long("sess DataA flag=0", pfrag, 0);
+    {
+        size_t got_len = 1024 * 1024 - wire_len;
+        check_long("sess drain DataA rc",
+                   mieru_mux_drain_output_segment(f.mux, wire + wire_len, &got_len, &sfrag, &sdone),
+                   MIERU_MUX_OK);
+        check_true("sess DataA stops at fragment node (outlen == peek_a, done=1, flag=0)",
+                   got_len == peek_a && sfrag == 0 && sdone == 1);
+        wire_len += got_len;
+    }
+
+    /* 2) Fragment node Close(1) partial drains, never crosses into DataB. */
+    qsize = mieru_mux_pending_output_size(f.mux);
+    {
+        size_t zero_len = 0;
+        sfrag = 9; sdone = 9;
+        check_long("sess zero-cap query on fragment head OK",
+                   mieru_mux_drain_output_segment(f.mux, NULL, &zero_len, &sfrag, &sdone),
+                   MIERU_MUX_OK);
+        check_true("sess zero-cap query reports flag=1 done=0 no consume",
+                   zero_len == 0 && sfrag == 1 && sdone == 0 &&
+                   mieru_mux_pending_output_size(f.mux) == qsize);
+    }
+    check_long("sess peek CloseA", mieru_mux_peek_output_segment(f.mux, &close_len, &pfrag), MIERU_MUX_OK);
+    check_long("sess CloseA flag=1", pfrag, 1);
+    {
+        size_t part = 9;
+        check_long("sess drain CloseA 9B rc",
+                   mieru_mux_drain_output_segment(f.mux, wire + wire_len, &part, &sfrag, &sdone),
+                   MIERU_MUX_OK);
+        check_true("sess CloseA partial 9B flag=1 done=0", part == 9 && sfrag == 1 && sdone == 0);
+        wire_len += part;
+        check_long("sess peek remaining CloseA",
+                   mieru_mux_peek_output_segment(f.mux, &peek_len, &pfrag), MIERU_MUX_OK);
+        check_true("sess peek remaining equals close_len-9 flag=1",
+                   peek_len == close_len - 9 && pfrag == 1);
+
+        part = 1024 * 1024 - wire_len;
+        check_long("sess drain CloseA remainder",
+                   mieru_mux_drain_output_segment(f.mux, wire + wire_len, &part, &sfrag, &sdone),
+                   MIERU_MUX_OK);
+        check_true("sess CloseA remainder exact (no DataB bytes mixed)",
+                   part == close_len - 9 && sfrag == 1 && sdone == 1);
+        wire_len += part;
+    }
+
+    /* 3) Trailing Data(0) drains separately. */
+    check_long("sess peek DataB", mieru_mux_peek_output_segment(f.mux, &peek_b, &pfrag), MIERU_MUX_OK);
+    check_long("sess DataB flag=0", pfrag, 0);
+    {
+        size_t got_len = 1024 * 1024 - wire_len;
+        check_long("sess drain DataB",
+                   mieru_mux_drain_output_segment(f.mux, wire + wire_len, &got_len, &sfrag, &sdone),
+                   MIERU_MUX_OK);
+        check_true("sess DataB drained alone", got_len == peek_b && sfrag == 0 && sdone == 1);
+        wire_len += got_len;
+    }
+    check_long("sess queue empty after three segments",
+               (long)mieru_mux_pending_output_size(f.mux), 0);
+
+    /* Protocol 5 closeSessionResponse also marked should_fragment=1. */
+    in_len = 0;
+    check_long("sess append client close B",
+               append_session_segment(&cs, goldvec_stream_vector.unix_sec,
+                                      MIERU_PROTOCOL_CLOSE_SESSION_REQUEST, sid_b,
+                                      1, MIERU_SESSION_STATUS_OK, NULL, 0,
+                                      in_wire, 128 * 1024, &in_len), 0);
+    mieru_cipher_clean(&cs);
+    check_long("sess feed client close B", mieru_mux_input(f.mux, in_wire, in_len), MIERU_MUX_OK);
+    {
+        int all_control_frag = 1;
+        size_t node_cnt = 0;
+        int drain_abort = 0;
+        while (!drain_abort && mieru_mux_pending_output_size(f.mux) > 0) {
+            size_t rem, npos, pending_outer;
+            pending_outer = mieru_mux_pending_output_size(f.mux);
+            check_long("sess peek close-resp node",
+                       mieru_mux_peek_output_segment(f.mux, &rem, &pfrag), MIERU_MUX_OK);
+            if (!pfrag || rem == 0) {
+                check_true("sess close-resp node non-empty and fragment flag", 0);
+                break;
+            }
+            if (!pfrag) all_control_frag = 0;
+            npos = 0;
+            while (npos < rem) {
+                size_t want = rem - npos;
+                size_t got_len, pb, pa;
+                int rc;
+                if (want > 17) want = 17;
+                if (wire_len > 1024 * 1024 || want > 1024 * 1024 - wire_len) {
+                    check_true("sess close-resp drain target buffer capacity", 0);
+                    drain_abort = 1;
+                    break;
+                }
+                pb = mieru_mux_pending_output_size(f.mux);
+                got_len = want;
+                rc = mieru_mux_drain_output_segment(f.mux, wire + wire_len,
+                                                    &got_len, &sfrag, &sdone);
+                pa = mieru_mux_pending_output_size(f.mux);
+                if (rc != MIERU_MUX_OK || got_len == 0 || got_len > want ||
+                    got_len > 1024 * 1024 - wire_len || pa >= pb ||
+                    pa < pb - got_len) {
+                    check_true("sess close-resp slice strict progress", 0);
+                    all_control_frag = 0;
+                    drain_abort = 1;
+                    break;
+                }
+                if (sfrag != 1 || got_len != want) all_control_frag = 0;
+                npos += got_len;
+                wire_len += got_len;
+            }
+            if (drain_abort) break;
+            if (mieru_mux_pending_output_size(f.mux) >= pending_outer) {
+                check_true("sess close-resp outer loop pending decreases", 0);
+                break;
+            }
+            if (!sdone) all_control_frag = 0;
+            node_cnt++;
+        }
+        check_true("sess close response nodes all flagged frag=1 and drained per node",
+                   all_control_frag && node_cnt > 0 && !drain_abort);
+    }
+
+    /* Decrypt full wire once and verify exact protocol and payload order. */
+    init_client_cipher(goldvec_stream_vector.unix_sec, &cr);
+    {
+        size_t seg_idx = 0, close_ctl_seen = 0;
+        int saw_proto5 = 0, ok = 1;
+        while (offset < wire_len) {
+            mieru_session_meta_t sm;
+            mieru_data_meta_t dm;
+            size_t pt_len = 0;
+            if (read_server_segment(&cr, wire, wire_len, &offset, seg_pt, &pt_len,
+                                    &sm, &dm) != 0) {
+                ok = 0;
+                break;
+            }
+            if (seg_idx == 0 && (sm.protocol != 3 || sm.session_id != sid_a)) ok = 0;
+            if (seg_idx == 1 && (sm.protocol != 3 || sm.session_id != sid_b)) ok = 0;
+            if (seg_idx == 2 && (dm.protocol != 7 || dm.session_id != sid_a ||
+                                 pt_len != 2000)) ok = 0;
+            if (seg_idx == 3 && (sm.protocol != 4 || sm.session_id != sid_a)) ok = 0;
+            if (seg_idx == 4 && (dm.protocol != 7 || dm.session_id != sid_b ||
+                                 pt_len != 2500)) ok = 0;
+            if (seg_idx >= 5) {
+                if (pt_len != 0) ok = 0;
+                if (sm.protocol == MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE) saw_proto5 = 1;
+                if (sm.protocol == MIERU_PROTOCOL_CLOSE_SESSION_REQUEST ||
+                    sm.protocol == MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE) {
+                    close_ctl_seen++;
+                } else {
+                    ok = 0;
+                }
+            }
+            seg_idx++;
+        }
+        check_true("sess full wire decrypts exact [Data,Close,Data] + close control order",
+                   ok && offset == wire_len && close_ctl_seen >= 1);
+        check_true("sess protocol 5 closeSessionResponse present in close output", saw_proto5);
+    }
+    mieru_cipher_clean(&cr);
+    fixture_destroy(&f, 1);
+    free(in_wire);
+    free(wire);
+    free(seg_pt);
+}
+
+static void test_mux_fragment_disabled_merge(void) {
+    const uint32_t sid = 0x77889900u;
+    fixture_t f;
+    mieru_traffic_pattern_t tp;
+    mieru_cipher_t cs, cr;
+    uint8_t *in_wire = malloc(128 * 1024);
+    uint8_t *wire = malloc(1024 * 1024);
+    uint8_t *seg_pt = malloc(MIERU_MAX_PAYLOAD + 64);
+    uint8_t payload[5000];
+    size_t in_len = 0, wire_len = 0, offset = 0, total_pt = 0, segs = 0, i;
+    int sfrag = 0, sdone = 0, pfrag = 0, ok = 1;
+
+    for (i = 0; i < sizeof(payload); i++) payload[i] = (uint8_t)(i * 13u + 5u);
+    for (int mode = 0; mode < 2; mode++) {
+        check_long("disabled merge fixture init", fixture_init(&f, 93 + mode), 0);
+        mieru_traffic_pattern_init_default(&tp);
+        tp.enabled = (uint8_t)(mode == 0 ? 0 : 1);
+        tp.tcp_fragment_enabled = 0;
+        tp.tcp_fragment_target = MIERU_TCP_FRAGMENT_TARGET_SESSION;
+        check_long("disabled set tp", mieru_mux_set_traffic_pattern(f.mux, &tp), MIERU_MUX_OK);
+
+        init_client_cipher(goldvec_stream_vector.unix_sec, &cs);
+        in_len = 0;
+        check_long("disabled append open",
+                   append_session_segment(&cs, goldvec_stream_vector.unix_sec,
+                                          MIERU_PROTOCOL_OPEN_SESSION_REQUEST, sid,
+                                          0, 0, goldvec_stream_vector.socks_request,
+                                          goldvec_stream_vector.socks_request_len,
+                                          in_wire, 128 * 1024, &in_len), 0);
+        mieru_cipher_clean(&cs);
+        check_long("disabled feed open", mieru_mux_input(f.mux, in_wire, in_len), MIERU_MUX_OK);
+        check_long("disabled upstream dial ok",
+                   mieru_mux_session_upstream_result(f.mux, sid, MIERU_SESSION_STATUS_OK),
+                   MIERU_MUX_OK);
+
+        for (int w = 0; w < 4; w++) {
+            size_t zero_cap = 0;
+            check_long("disabled queue data write",
+                       mieru_mux_session_write(f.mux, sid, payload, sizeof(payload), NULL, &zero_cap),
+                       MIERU_MUX_OK);
+        }
+        check_long("disabled queue close", mieru_mux_close_session(f.mux, sid), MIERU_MUX_OK);
+
+        wire_len = 0;
+        while (mieru_mux_pending_output_size(f.mux) > 0) {
+            size_t pending_before = mieru_mux_pending_output_size(f.mux);
+            size_t pending_after;
+            size_t req_cap;
+            size_t cap_sz;
+            int rc;
+
+            if (wire_len >= 1024 * 1024) {
+                check_true("disabled drain target buffer has capacity", 0);
+                ok = 0;
+                break;
+            }
+            req_cap = 1024 * 1024 - wire_len;
+            if (req_cap > 600) {
+                req_cap = 600;
+            }
+            cap_sz = req_cap;
+            if (mieru_mux_peek_output_segment(f.mux, &offset, &pfrag) != MIERU_MUX_OK || pfrag != 0) {
+                check_long("disabled peek expected flag=0", pfrag, 0);
+                ok = 0;
+                break;
+            }
+            /* Drain via legacy drain_output half the time, new API otherwise. */
+            if (segs % 2 == 0) {
+                rc = mieru_mux_drain_output(f.mux, wire + wire_len, &cap_sz);
+                check_long("disabled legacy drain chunk", rc, MIERU_MUX_OK);
+            } else {
+                rc = mieru_mux_drain_output_segment(f.mux, wire + wire_len, &cap_sz,
+                                                    &sfrag, &sdone);
+                check_long("disabled seg drain chunk", rc, MIERU_MUX_OK);
+                if (sfrag != 0) {
+                    check_long("disabled seg drain flag=0", sfrag, 0);
+                    ok = 0;
+                    break;
+                }
+            }
+            pending_after = mieru_mux_pending_output_size(f.mux);
+            if (rc != MIERU_MUX_OK || cap_sz == 0 || cap_sz > req_cap ||
+                pending_after >= pending_before ||
+                pending_after != pending_before - cap_sz) {
+                check_true("disabled drain rc/len/pending strict progress", 0);
+                ok = 0;
+                break;
+            }
+            wire_len += cap_sz;
+            segs++;
+        }
+        segs = 0;
+
+        init_client_cipher(goldvec_stream_vector.unix_sec, &cr);
+        offset = 0;
+        total_pt = 0;
+        segs = 0;
+        while (offset < wire_len) {
+            mieru_session_meta_t sm;
+            mieru_data_meta_t dm;
+            size_t pt_len = 0;
+            if (read_server_segment(&cr, wire, wire_len, &offset, seg_pt, &pt_len, &sm, &dm) != 0) {
+                ok = 0;
+                break;
+            }
+            if (dm.protocol == MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT) {
+                for (size_t k = 0; k < pt_len && total_pt + k < 20000; k++) {
+                    if (seg_pt[k] != payload[(total_pt + k) % sizeof(payload)]) ok = 0;
+                }
+                total_pt += pt_len;
+            } else if (sm.protocol == MIERU_PROTOCOL_CLOSE_SESSION_REQUEST) {
+                if (total_pt != 20000) ok = 0;
+            }
+            segs++;
+        }
+        mieru_cipher_clean(&cr);
+        check_true("disabled tcpFragment merges all nodes and reassembles byte-exact",
+                   ok && offset == wire_len && total_pt == 20000 && segs >= 6);
+        fixture_destroy(&f, 1);
+    }
+    free(in_wire);
+    free(wire);
+    free(seg_pt);
+}
+
 int main(int argc, char **argv) {
     test_invalid_socks_accounting();
     if (argc == 3 && strcmp(argv[1], "--emit-server-wire") == 0) {
@@ -1887,6 +2474,10 @@ int main(int argc, char **argv) {
     test_open_response_dial_order_and_silent_error();
     test_mux_traffic_pattern();
     test_mux_tp_set_state_guards();
+    test_mux_seg_api_empty_and_invalid();
+    test_mux_fragment_first_write();
+    test_mux_fragment_session_target();
+    test_mux_fragment_disabled_merge();
 
     if (failures != 0) {
         printf("%d mux test(s) failed\n", failures);
