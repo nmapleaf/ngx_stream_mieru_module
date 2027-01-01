@@ -50,6 +50,7 @@ struct mieru_mux {
     uint16_t mtu;
     mieru_mux_handler_t handler;
 
+    mieru_traffic_pattern_t tp;
     mieru_cipher_t recv_cipher;
     mieru_cipher_t send_cipher;
     int recv_ready;
@@ -373,6 +374,7 @@ static int init_send_cipher(mieru_mux_t *m) {
                           m->authenticated_user->name) != 0) {
         return MIERU_MUX_ERR_OUTPUT;
     }
+    mieru_cipher_set_nonce_pattern(&m->send_cipher, &m->tp);
     m->send_ready = 1;
     return MIERU_MUX_OK;
 }
@@ -382,34 +384,44 @@ static int serialize_output(mieru_mux_t *m,
     uint8_t plain_meta[MIERU_METADATA_LEN];
     uint8_t prefix[MIERU_MAX_PADDING_LEN];
     uint8_t suffix[MIERU_MAX_PADDING_LEN];
+    uint8_t ct[MIERU_MAX_PAYLOAD + MIERU_TAG_LEN];
+    mieru_data_meta_t data_meta;
     uint8_t *wire;
     size_t prefix_len = 0;
     size_t suffix_len = 0;
+    size_t max_mid = MIERU_MAX_PADDING_LEN;
+    size_t max_end = MIERU_MAX_PADDING_LEN;
     size_t metadata_capacity;
     size_t payload_capacity;
+    size_t encoded_body_len = 0;
     size_t capacity;
     size_t metadata_len = 0;
     size_t payload_len = 0;
     size_t offset;
+    int is_le_data = 0;
     int rc;
 
     if (output == NULL || output->payload_len > MIERU_MAX_PAYLOAD ||
         (output->payload_len != 0 && output->payload == NULL)) {
         return MIERU_MUX_ERR_INVALID;
     }
+    if (m->tp.enabled) {
+        max_mid = m->tp.max_middle_padding_len;
+        max_end = m->tp.max_end_padding_len;
+    }
     rc = init_send_cipher(m);
     if (rc != MIERU_MUX_OK) {
         return rc;
     }
 
+    memset(&data_meta, 0, sizeof(data_meta));
     if (output->protocol >= MIERU_PROTOCOL_OPEN_SESSION_REQUEST &&
         output->protocol <= MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE) {
         mieru_session_meta_t meta;
         int prefer_ascii = mieru_fixed_int_v(
                                2, m->authenticated_user->name) == 0;
 
-        suffix_len = mieru_padding_generate(
-            suffix, sizeof(suffix), prefer_ascii);
+        suffix_len = mieru_padding_generate(suffix, max_end, prefer_ascii);
         memset(&meta, 0, sizeof(meta));
         meta.protocol = output->protocol;
         meta.timestamp_min = mux_now_min(m);
@@ -421,35 +433,47 @@ static int serialize_output(mieru_mux_t *m,
         mieru_session_meta_marshal(&meta, plain_meta);
     } else if (output->protocol >= MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER &&
                output->protocol <=
-                   MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT_LOW_ENTROPY) {
-        mieru_data_meta_t meta;
-
-        /* Session v1 emits ordinary server-to-client data and ACK metadata;
-         * low-entropy output requires traffic-pattern configuration outside
-         * this task and is never queued by mieru_session.c. */
-        if (output->protocol ==
-                MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT_LOW_ENTROPY ||
-            output->protocol ==
-                MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER_LOW_ENTROPY) {
-            return MIERU_MUX_ERR_OUTPUT;
-        }
+                   MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT_LOW_ENTROPY &&
+               output->protocol !=
+                   MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER_LOW_ENTROPY) {
         /* Go's stream data path uses asciiPaddingOpts with a zero minimum;
          * that produces uniformly sized random padding without a mandatory
          * printable run, matching the binary strategy here. */
-        prefix_len = mieru_padding_generate(prefix, sizeof(prefix), 0);
-        suffix_len = mieru_padding_generate(suffix, sizeof(suffix), 0);
-        memset(&meta, 0, sizeof(meta));
-        meta.protocol = output->protocol;
-        meta.timestamp_min = mux_now_min(m);
-        meta.session_id = output->session_id;
-        meta.seq = output->seq;
-        meta.unack_seq = output->unack_seq;
-        meta.window_size = output->window_size;
-        meta.fragment = output->fragment;
-        meta.prefix_len = (uint8_t)prefix_len;
-        meta.payload_len = (uint16_t)output->payload_len;
-        meta.suffix_len = (uint8_t)suffix_len;
-        mieru_data_meta_marshal(&meta, plain_meta);
+        prefix_len = mieru_padding_generate(prefix, max_mid, 0);
+        suffix_len = mieru_padding_generate(suffix, max_end, 0);
+        data_meta.protocol = output->protocol;
+        data_meta.timestamp_min = mux_now_min(m);
+        data_meta.session_id = output->session_id;
+        data_meta.seq = output->seq;
+        data_meta.unack_seq = output->unack_seq;
+        data_meta.window_size = output->window_size;
+        data_meta.fragment = output->fragment;
+        data_meta.prefix_len = (uint8_t)prefix_len;
+        data_meta.suffix_len = (uint8_t)suffix_len;
+        if (output->protocol ==
+            MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT_LOW_ENTROPY) {
+            if (output->payload_len == 0 ||
+                output->le_extracted_len != output->payload_len ||
+                !(output->low_entropy_mask_rotation <= 15 ||
+                  (output->low_entropy_mask_rotation <= 240 &&
+                   output->low_entropy_mask_rotation % 16 == 0)) ||
+                mieru_low_entropy_encoded_len(
+                    output->payload_len, output->low_entropy_mode,
+                    &encoded_body_len) != 0 ||
+                encoded_body_len > UINT16_MAX ||
+                mieru_low_entropy_new_mask(output->low_entropy_mode,
+                                           &data_meta.le_mask) != 0) {
+                return MIERU_MUX_ERR_INVALID;
+            }
+            is_le_data = 1;
+            data_meta.low_entropy_mode = output->low_entropy_mode;
+            data_meta.le_extracted_len = output->le_extracted_len;
+            data_meta.le_mask_rotation = output->low_entropy_mask_rotation;
+            data_meta.payload_len = (uint16_t)encoded_body_len;
+        } else {
+            data_meta.payload_len = (uint16_t)output->payload_len;
+        }
+        mieru_data_meta_marshal(&data_meta, plain_meta);
     } else {
         return MIERU_MUX_ERR_OUTPUT;
     }
@@ -458,9 +482,13 @@ static int serialize_output(mieru_mux_t *m,
     if (!m->send_cipher.has_implicit_nonce) {
         metadata_capacity += MIERU_NONCE_LEN;
     }
-    payload_capacity = output->payload_len == 0
-                           ? 0
-                           : output->payload_len + MIERU_TAG_LEN;
+    if (is_le_data) {
+        payload_capacity = encoded_body_len + MIERU_TAG_LEN;
+    } else {
+        payload_capacity = output->payload_len == 0
+                               ? 0
+                               : output->payload_len + MIERU_TAG_LEN;
+    }
     if (metadata_capacity > SIZE_MAX - prefix_len ||
         metadata_capacity + prefix_len > SIZE_MAX - payload_capacity ||
         metadata_capacity + prefix_len + payload_capacity >
@@ -486,7 +514,29 @@ static int serialize_output(mieru_mux_t *m,
         memcpy(wire + offset, prefix, prefix_len);
         offset += prefix_len;
     }
-    if (output->payload_len != 0) {
+    if (is_le_data) {
+        size_t ct_len = 0;
+        size_t enc_len = 0;
+        uint8_t pad_bit = (uint8_t)mieru_fixed_int_vh(2);
+
+        if (mieru_cipher_encrypt(&m->send_cipher, output->payload,
+                                 output->payload_len, ct, &ct_len) != 0 ||
+            ct_len != output->payload_len + MIERU_TAG_LEN ||
+            mieru_low_entropy_encode(data_meta.low_entropy_mode,
+                                     data_meta.le_mask,
+                                     data_meta.le_mask_rotation,
+                                     pad_bit, ct, output->payload_len,
+                                     wire + offset, &enc_len) != 0 ||
+            enc_len != encoded_body_len) {
+            mux_wipe(ct, sizeof(ct));
+            free(wire);
+            return MIERU_MUX_ERR_OUTPUT;
+        }
+        memcpy(wire + offset + enc_len, ct + output->payload_len,
+               MIERU_TAG_LEN);
+        mux_wipe(ct, sizeof(ct));
+        offset += enc_len + MIERU_TAG_LEN;
+    } else if (output->payload_len != 0) {
         if (mieru_cipher_encrypt(&m->send_cipher, output->payload,
                                  output->payload_len,
                                  wire + offset,
@@ -598,6 +648,15 @@ static mieru_mux_session_entry_t *new_session_entry(mieru_mux_t *m,
     }
     if (mieru_session_init(&entry->session, id, m->operation_now_ms,
                            NULL) != MIERU_SESSION_OK) {
+        free(entry);
+        return NULL;
+    }
+    if (m->tp.enabled && m->tp.low_entropy_enabled &&
+        mieru_session_set_low_entropy(&entry->session, 1,
+                                      m->tp.low_entropy_mode,
+                                      m->tp.low_entropy_mask_rotation) !=
+            MIERU_SESSION_OK) {
+        mieru_session_destroy(&entry->session);
         free(entry);
         return NULL;
     }
@@ -986,6 +1045,7 @@ mieru_mux_t *mieru_mux_new(mieru_user_table_t *users,
     m->users = users;
     m->hint_mandatory = hint_mandatory != 0;
     m->mtu = mtu;
+    mieru_traffic_pattern_init_default(&m->tp);
     parser_reset(m);
     /* Wall time drives protocol timestamps/key windows; replay/session
      * deadlines use an independently sampled CLOCK_MONOTONIC value. */
@@ -1026,6 +1086,28 @@ int mieru_mux_set_handler(mieru_mux_t *m,
     } else {
         m->handler = *handler;
     }
+    return MIERU_MUX_OK;
+}
+
+int mieru_mux_set_traffic_pattern(mieru_mux_t *m,
+                                  const mieru_traffic_pattern_t *tp) {
+    mieru_traffic_pattern_t next;
+
+    if (m == NULL) {
+        return MIERU_MUX_ERR_INVALID;
+    }
+    if (m->send_ready || m->session_count > 0 || m->dispatch_depth != 0) {
+        return MIERU_MUX_ERR_STATE;
+    }
+    if (tp == NULL) {
+        mieru_traffic_pattern_init_default(&next);
+    } else {
+        if (mieru_traffic_pattern_validate_effective(tp) != 0) {
+            return MIERU_MUX_ERR_INVALID;
+        }
+        next = *tp;
+    }
+    m->tp = next;
     return MIERU_MUX_OK;
 }
 
@@ -1287,7 +1369,7 @@ int mieru_mux_session_write(mieru_mux_t *m, uint32_t session_id,
     } else {
         if (len != 0) {
             session_rc = mieru_session_queue_upstream_data(
-                &entry->session, data, len, MIERU_MAX_PAYLOAD,
+                &entry->session, data, len, 0,
                 m->operation_now_ms);
         }
         if (session_rc == MIERU_SESSION_OK) {

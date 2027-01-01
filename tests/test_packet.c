@@ -1400,6 +1400,302 @@ static void test_close_response_replay(void)
     fixture_free(&f);
 }
 
+
+static void fixture_init_tp_sess(fixture_t *f,
+                                 const mieru_traffic_pattern_t *tp,
+                                 int s_le_on, int s_le_mode, int s_le_rot);
+
+static void fixture_init_with_tp(fixture_t *f,
+                                 const mieru_traffic_pattern_t *tp)
+{
+    fixture_init_tp_sess(f, tp, 0, 0, 0);
+}
+
+static void fixture_init_tp_sess(fixture_t *f,
+                                 const mieru_traffic_pattern_t *tp,
+                                 int s_le_on, int s_le_mode, int s_le_rot)
+{
+    memset(f, 0, sizeof(*f));
+    f->users = mieru_user_table_new(NULL, 0);
+    assert(f->users);
+    uint8_t salts[3][32];
+    mieru_time_salts(WALL, salts);
+    for (unsigned i = 0; i < 6; i++) {
+        char name[16];
+        uint8_t cred[32], key[32];
+        memset(cred, (int)i + 1, sizeof(cred));
+        snprintf(name, sizeof(name), "user%u", i);
+        assert(!mieru_user_table_add(f->users, name, cred));
+        mieru_derive_key(cred, salts[1], key);
+        assert(!mieru_cipher_init(&f->blocks[i], key, name));
+    }
+    mieru_packet_config_t cfg = {
+        .mtu = 1500, .users = f->users, .send = capture_send,
+        .ready = capture_ready, .ctx = &f->cap,
+        .session = { .low_entropy_enabled = s_le_on,
+                     .low_entropy_mode = (uint8_t)s_le_mode,
+                     .low_entropy_mask_rotation = (uint8_t)s_le_rot,
+                     .closed = capture_closed, .ctx = &f->cap },
+        .traffic_pattern = *tp
+    };
+    f->pk = mieru_packet_new(&cfg);
+    assert(f->pk != NULL);
+    mieru_packet_set_time(f->pk, 0, WALL);
+    trial_count = 0;
+}
+
+static void test_traffic_pattern_udp(void)
+{
+    static const uint8_t prefix12[12] = {
+        0x10, 0x32, 0x54, 0x76, 0x98, 0xba,
+        0xdc, 0xfe, 0x01, 0x23, 0x45, 0x67
+    };
+    mieru_traffic_pattern_t tp;
+
+    /* 1. Construction validation & low entropy session sync without mutating
+     * caller config. */
+    mieru_traffic_pattern_init_default(&tp);
+    tp.enabled = 1;
+    tp.max_middle_padding_len = 0;
+    tp.max_end_padding_len = 0;
+    tp.low_entropy_enabled = 1;
+    tp.low_entropy_mode = 1;
+    tp.low_entropy_mask_rotation = 16;
+    {
+        mieru_packet_config_t cfg = {0};
+        cfg.mtu = 1500;
+        cfg.traffic_pattern = tp;
+        mieru_packet_t *pk = mieru_packet_new(&cfg);
+        assert(pk != NULL);
+        assert(pk->tp.enabled == 1);
+        assert(pk->cfg.session.low_entropy_enabled == 1);
+        assert(pk->cfg.session.low_entropy_mode == 1);
+        assert(pk->cfg.session.low_entropy_mask_rotation == 16);
+        assert(cfg.session.low_entropy_enabled == 0); /* caller const untouched */
+        mieru_packet_free(pk);
+
+        mieru_packet_config_t bad = cfg;
+        bad.traffic_pattern.nonce_type = 9;
+        assert(mieru_packet_new(&bad) == NULL);
+        bad = cfg;
+        bad.traffic_pattern.nonce_min_len = 13;
+        assert(mieru_packet_new(&bad) == NULL);
+        bad = cfg;
+        bad.traffic_pattern.low_entropy_mask_rotation = 17;
+        assert(mieru_packet_new(&bad) == NULL);
+        bad = cfg;
+        bad.traffic_pattern.low_entropy_mode = 0; /* enabled with OFF mode */
+        assert(mieru_packet_new(&bad) == NULL);
+        bad = cfg;
+        bad.mtu = 92; /* too small for even one LE32 chunk */
+        assert(mieru_packet_new(&bad) == NULL);
+    }
+
+    /* 2. Padding caps (0/0 and 5/3) on session control and data segments. */
+    for (int variant = 0; variant < 2; variant++) {
+        mieru_traffic_pattern_init_default(&tp);
+        tp.enabled = 1;
+        tp.nonce_type = MIERU_NONCE_TYPE_FIXED;
+        tp.nonce_n_fixed = 1;
+        tp.nonce_fixed[0].len = 12;
+        memcpy(tp.nonce_fixed[0].bytes, prefix12, 12);
+        tp.max_middle_padding_len = variant == 0 ? 0 : 5;
+        tp.max_end_padding_len = variant == 0 ? 0 : 3;
+        fixture_t f;
+        fixture_init_with_tp(&f, &tp);
+
+        uint8_t bytes[200], wire[BUFSIZE], meta[32];
+        for (size_t i = 0; i < sizeof(bytes); i++) bytes[i] = (uint8_t)(i + 3);
+        for (int rep = 0; rep < 16; rep++) {
+            mieru_useg_node_t n = node(7, 0x4242, &f.blocks[0]);
+            payload(&n, bytes, 120);
+            size_t len = encode(&f, &n, wire), mlen = 0;
+            assert(!mieru_cipher_decrypt_with_nonce(f.blocks[0].key, wire, 72,
+                                                     meta, &mlen) && mlen == 32);
+            size_t p = meta[21], s = meta[24];
+            assert(p <= tp.max_middle_padding_len && s <= tp.max_end_padding_len);
+            assert(len == 72 + p + (120 + 16) + s);
+            mieru_useg_node_t decoded;
+            assert(!mieru_packet_decode_seg(&f.blocks[0], wire, len, MINUTE, &decoded));
+            assert(decoded.payload_len == 120 && !memcmp(decoded.payload, bytes, 120));
+            free(decoded.payload);
+
+            mieru_useg_node_t ctrl = node(3, 0x4242, &f.blocks[0]);
+            payload(&ctrl, bytes, 4);
+            size_t clen = encode(&f, &ctrl, wire);
+            assert(!mieru_cipher_decrypt_with_nonce(f.blocks[0].key, wire, 72,
+                                                    meta, &mlen) && mlen == 32);
+            assert(meta[17] <= tp.max_end_padding_len);
+            assert(clen == 72u + 4u + 16u + (size_t)meta[17]);
+            /* Session control segments carry no prefix; nonce prefix applies
+             * to stateless metadata nonce for non-session-specific blocks. */
+        }
+        fixture_free(&f);
+    }
+
+    /* 3. Session-level nonce_pattern_applied with apply_to_all_udp 0 and 1. */
+    for (int apply_all = 0; apply_all < 2; apply_all++) {
+        mieru_traffic_pattern_init_default(&tp);
+        tp.enabled = 1;
+        tp.nonce_type = MIERU_NONCE_TYPE_FIXED;
+        tp.nonce_n_fixed = 1;
+        tp.nonce_fixed[0].len = 12;
+        memcpy(tp.nonce_fixed[0].bytes, prefix12, 12);
+        tp.nonce_apply_to_all_udp = apply_all;
+        fixture_t f;
+        fixture_init_with_tp(&f, &tp);
+
+        mieru_packet_addr_t a = address(77, 5001);
+        mieru_useg_node_t open_n = node(2, 11, &f.blocks[0]);
+        assert(inject(&f, &open_n, a, 0) == 1);
+        packet_session_t *e = lookup(f.pk, 11);
+        assert(e != NULL);
+        e->nonce_pattern_applied = 0;
+
+        uint8_t msg[50], w1[BUFSIZE], w2[BUFSIZE], before_state;
+        for (size_t i = 0; i < sizeof(msg); i++) msg[i] = (uint8_t)(i ^ 0x5A);
+        mieru_useg_node_t seg = node(7, 11, NULL); /* seg.block NULL -> session block */
+        payload(&seg, msg, sizeof(msg));
+
+        /* Fault injection: metadata encryption succeeds into wire, then payload
+         * ciphertext malloc fails -> session nonce_pattern_applied unchanged. */
+        fail_alloc_after = 1;
+        before_state = e->nonce_pattern_applied;
+        assert(mieru_packet_encode_seg(f.pk, &seg, w1, sizeof(w1)) == -1);
+        assert(e->nonce_pattern_applied == before_state);
+        fail_alloc_after = 0;
+        assert(mieru_packet_encode_seg(f.pk, &seg, w1, sizeof(w1)) == -1);
+        assert(e->nonce_pattern_applied == before_state);
+        fail_alloc_after = -1;
+
+        ptrdiff_t l1 = mieru_packet_encode_seg(f.pk, &seg, w1, sizeof(w1));
+        ptrdiff_t l2 = mieru_packet_encode_seg(f.pk, &seg, w2, sizeof(w2));
+        assert(l1 >= 72 && l2 >= 72 && e->nonce_pattern_applied == 1);
+        assert(memcmp(w1, prefix12, 12) == 0);
+        if (!apply_all) {
+            assert(memcmp(w2, prefix12, 12) != 0);
+        } else {
+            assert(memcmp(w2, prefix12, 12) == 0);
+        }
+        assert(memcmp(w1, w2, 24) != 0);
+        mieru_useg_node_t dec;
+        assert(!mieru_packet_decode_seg(&e->block, w1, (size_t)l1, MINUTE, &dec));
+        assert(dec.payload_len == sizeof(msg) && !memcmp(dec.payload, msg, sizeof(msg)));
+        free(dec.payload);
+        assert(!mieru_packet_decode_seg(&e->block, w2, (size_t)l2, MINUTE, &dec));
+        assert(dec.payload_len == sizeof(msg) && !memcmp(dec.payload, msg, sizeof(msg)));
+        free(dec.payload);
+        fixture_free(&f);
+    }
+
+    /* 4. Low entropy enabled purely via cfg.traffic_pattern (session LE cfg 0). */
+    for (int mcase = 0; mcase < 2; mcase++) {
+        uint8_t mode = mcase == 0 ? 1 : 3;
+        uint8_t rot = mcase == 0 ? 16 : 32;
+        mieru_traffic_pattern_init_default(&tp);
+        tp.enabled = 1;
+        tp.max_middle_padding_len = 0;
+        tp.max_end_padding_len = 0;
+        tp.low_entropy_enabled = 1;
+        tp.low_entropy_mode = mode;
+        tp.low_entropy_mask_rotation = rot;
+        fixture_t f;
+        fixture_init_with_tp(&f, &tp);
+        assert(f.pk->cfg.session.low_entropy_enabled == 1);
+        assert(f.pk->cfg.session.low_entropy_mode == mode);
+        assert(f.pk->cfg.session.low_entropy_mask_rotation == rot);
+
+        uint8_t bytes[80], wire[BUFSIZE];
+        memset(bytes, 0x4D, sizeof(bytes));
+        mieru_packet_addr_t a = address(41, 4100);
+        mieru_useg_node_t n = node(2, 12, &f.blocks[0]);
+        assert(inject(&f, &n, a, 0) == 1);
+        mieru_packet_advance(f.pk, 0, WALL);
+        n = node(10, 12, &f.blocks[0]);
+        n.seq = 1; n.low_entropy_mode = 1;
+        payload(&n, bytes, sizeof(bytes));
+        assert(inject(&f, &n, a, 1000) == 1);
+        mieru_packet_advance(f.pk, 1000, WALL);
+        mieru_usession_t *s = mieru_packet_session(f.pk, 12);
+        assert(mieru_usession_write(s, bytes, sizeof(bytes), 2000) == sizeof(bytes));
+        mieru_packet_advance(f.pk, 2000, WALL);
+        mieru_useg_node_t decoded;
+        assert(!mieru_packet_decode_seg(&f.blocks[0], f.cap.wire, f.cap.len, MINUTE, &decoded));
+        assert(decoded.protocol == 11 && decoded.payload_len == sizeof(bytes));
+        assert(decoded.low_entropy_mode == mode && decoded.low_entropy_mask_rotation == rot);
+        assert(!memcmp(decoded.payload, bytes, sizeof(bytes)));
+        free(decoded.payload);
+
+        /* Also round-trip an encoded LE segment directly via encode_seg. */
+        mieru_useg_node_t direct = node(11, 12, &f.blocks[0]);
+        direct.seq = 9;
+        direct.low_entropy_mode = mode;
+        direct.low_entropy_mask_rotation = rot;
+        payload(&direct, bytes, 60);
+        size_t dlen = encode(&f, &direct, wire);
+        assert(dlen <= 1500); /* fits within MTU cap */
+        mieru_useg_node_t ddec;
+        assert(!mieru_packet_decode_seg(&f.blocks[0], wire, dlen, MINUTE, &ddec));
+        assert(ddec.protocol == 11 && ddec.low_entropy_mode == mode &&
+               ddec.low_entropy_mask_rotation == rot &&
+               ddec.payload_len == 60 && !memcmp(ddec.payload, bytes, 60));
+        free(ddec.payload);
+        fixture_free(&f);
+    }
+}
+
+
+static void test_packet_tp_le_override_and_validation(void)
+{
+    /* M2: tp.enabled=1, tp.low_entropy_enabled=0 overrides legacy session LE
+     * fields (both valid and invalid legacy values) and never sends proto 11. */
+    for (int bad_legacy = 0; bad_legacy < 2; bad_legacy++) {
+        mieru_traffic_pattern_t tp;
+        mieru_traffic_pattern_init_default(&tp);
+        tp.enabled = 1;
+        tp.low_entropy_enabled = 0;
+        tp.low_entropy_mode = 0;
+        tp.low_entropy_mask_rotation = 0;
+        fixture_t f;
+        fixture_init_tp_sess(&f, &tp, 1, bad_legacy ? 5 : 1, bad_legacy ? 17 : 16);
+        assert(f.pk->cfg.session.low_entropy_enabled == 0);
+        assert(f.pk->cfg.session.low_entropy_mode == 0);
+        assert(f.pk->cfg.session.low_entropy_mask_rotation == 0);
+
+        uint8_t bytes[80] = {0x21, 0x43, 0x65, 0x87};
+        mieru_packet_addr_t a = address(33, 3300 + bad_legacy);
+        mieru_useg_node_t n = node(2, 21, &f.blocks[0]);
+        assert(inject(&f, &n, a, 0) == 1);
+        mieru_packet_advance(f.pk, 0, WALL);
+        n = node(10, 21, &f.blocks[0]);
+        n.seq = 1; n.low_entropy_mode = 1;
+        payload(&n, bytes, 64);
+        assert(inject(&f, &n, a, 1000) == 1);
+        mieru_packet_advance(f.pk, 1000, WALL);
+        mieru_usession_t *s = mieru_packet_session(f.pk, 21);
+        assert(mieru_usession_write(s, bytes, 64, 2000) == 64);
+        mieru_packet_advance(f.pk, 2000, WALL);
+        mieru_useg_node_t decoded;
+        assert(!mieru_packet_decode_seg(&f.blocks[0], f.cap.wire, f.cap.len, MINUTE, &decoded));
+        assert(decoded.protocol == 7); /* NOT protocol 11 */
+        free(decoded.payload);
+        fixture_free(&f);
+    }
+
+    /* Un-normalized effective mode 4 and disabled-with-nonzero mode rejected. */
+    mieru_traffic_pattern_t tp;
+    mieru_traffic_pattern_init_default(&tp);
+    tp.enabled = 1;
+    tp.low_entropy_enabled = 1;
+    tp.low_entropy_mode = 4;
+    mieru_packet_config_t cfg = {.mtu = 1500, .traffic_pattern = tp};
+    assert(mieru_packet_new(&cfg) == NULL);
+    tp.low_entropy_enabled = 0;
+    tp.low_entropy_mode = 1;
+    cfg.traffic_pattern = tp;
+    assert(mieru_packet_new(&cfg) == NULL);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 4 && !strcmp(argv[1], "--identity-case")) {
@@ -1425,6 +1721,8 @@ int main(int argc, char **argv)
     test_allocation_failures();
     test_output_failure();
     test_close_response_replay();
+    test_traffic_pattern_udp();
+    test_packet_tp_le_override_and_validation();
     puts("packet: 13 suites passed (codec, padding, LE, dispatch, identity, replay, cache, migration, sweep, output)");
     return 0;
 }

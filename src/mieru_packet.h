@@ -6,6 +6,7 @@
 #include "mieru_user.h"
 #include "mieru_usession.h"
 #include "mieru_segment.h"
+#include "mieru_traffic_pattern.h"
 
 #define MIERU_PACKET_HEADER_LEN 72
 #define MIERU_PACKET_MAX_LEN 66000
@@ -40,6 +41,9 @@ typedef struct {
                 const uint8_t *, size_t);
     void (*ready)(void *ctx, uint32_t id, mieru_usession_t *, const char *user);
     void *ctx;
+    /* Resolved traffic pattern; zero-init leaves enabled == 0 (legacy).
+     * Value-copied by mieru_packet_new, so caller storage need not persist. */
+    mieru_traffic_pattern_t traffic_pattern;
 } mieru_packet_config_t;
 
 mieru_packet_t *mieru_packet_new(const mieru_packet_config_t *cfg);

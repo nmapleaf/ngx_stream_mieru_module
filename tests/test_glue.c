@@ -4969,6 +4969,1282 @@ static void test_egress_precheck(void) {
     }
 }
 
+/* ---------------- traffic pattern 配置与胶水透传 ---------------- */
+
+static ngx_command_t *tp_find_cmd(const char *name)
+{
+    ngx_command_t *cmd;
+    for (cmd = ngx_stream_mieru_module.commands; cmd->name.len != 0; cmd++) {
+        if (strcmp((const char *)cmd->name.data, name) == 0) {
+            return cmd;
+        }
+    }
+    return NULL;
+}
+
+static char *conf_tokens(conf_fxt_t *f, void *conf, const char *name,
+                         const char *const *tokens, size_t n)
+{
+    ngx_command_t *cmd = tp_find_cmd(name);
+    ngx_array_t *args;
+    ngx_str_t *v;
+    size_t i;
+
+    if (cmd == NULL) {
+        return "test bug: unknown tp directive";
+    }
+    args = ngx_array_create(f->pool, (ngx_uint_t)n + 1, sizeof(ngx_str_t));
+    if (args == NULL) {
+        return "test bug: array alloc";
+    }
+    for (i = 0; i <= n; i++) {
+        const char *src = i ? tokens[i - 1] : name;
+        size_t l = strlen(src);
+
+        v = ngx_array_push(args);
+        if (v == NULL) {
+            return "test bug: push";
+        }
+        v->data = ngx_pnalloc(f->pool, l + 1);
+        if (v->data == NULL) {
+            return "test bug: data alloc";
+        }
+        memcpy(v->data, src, l + 1);
+        v->len = l;
+    }
+    f->cf.args = args;
+    return cmd->set(&f->cf, cmd, conf);
+}
+
+static char *conf_t1(conf_fxt_t *f, void *conf, const char *name,
+                     const char *a1)
+{
+    const char *t[1] = {a1};
+    return conf_tokens(f, conf, name, t, 1);
+}
+
+static char *conf_t2(conf_fxt_t *f, void *conf, const char *name,
+                     const char *a1, const char *a2)
+{
+    const char *t[2] = {a1, a2};
+    return conf_tokens(f, conf, name, t, 2);
+}
+
+static void test_tp_directive_shapes_and_defaults(void)
+{
+    static const char *names[] = {
+        "mieru_traffic_pattern", "mieru_traffic_pattern_seed",
+        "mieru_traffic_pattern_unlock_all", "mieru_traffic_pattern_nonce",
+        "mieru_traffic_pattern_padding", "mieru_traffic_pattern_low_entropy",
+        "mieru_traffic_pattern_encoded"
+    };
+    size_t i;
+    conf_fxt_t f;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        ngx_command_t *cmd = tp_find_cmd(names[i]);
+
+        check_true("tp cmd present", cmd != NULL);
+        if (cmd == NULL) continue;
+        check_true("tp cmd stream+srv context",
+                   (cmd->type & NGX_STREAM_MAIN_CONF) != 0 &&
+                   (cmd->type & NGX_STREAM_SRV_CONF) != 0);
+        check_true("tp cmd srv conf offset",
+                   cmd->conf == NGX_STREAM_SRV_CONF_OFFSET);
+    }
+    check_true("mieru_traffic_pattern is NGX_CONF_FLAG",
+               (tp_find_cmd("mieru_traffic_pattern")->type & NGX_CONF_FLAG) != 0);
+    check_true("nonce is NGX_CONF_1MORE",
+               (tp_find_cmd("mieru_traffic_pattern_nonce")->type & NGX_CONF_1MORE) != 0);
+    check_true("padding is NGX_CONF_1MORE",
+               (tp_find_cmd("mieru_traffic_pattern_padding")->type & NGX_CONF_1MORE) != 0);
+    check_true("low_entropy is NGX_CONF_1MORE",
+               (tp_find_cmd("mieru_traffic_pattern_low_entropy")->type & NGX_CONF_1MORE) != 0);
+
+    conf_fxt_init(&f);
+    check_true("tp unconfigured merge ok", conf_merge(&f) == NGX_CONF_OK);
+    check_true("tp unconfigured disabled default",
+               f.conf->traffic_pattern.enabled == 0 &&
+               f.conf->traffic_pattern.nonce_type == MIERU_NONCE_TYPE_RANDOM &&
+               f.conf->traffic_pattern.max_middle_padding_len == 255 &&
+               f.conf->traffic_pattern.max_end_padding_len == 255 &&
+               f.conf->traffic_pattern.low_entropy_enabled == 0 &&
+               f.conf->traffic_pattern_enable == NGX_CONF_UNSET);
+    conf_fxt_destroy(&f);
+}
+
+static void test_tp_scalar_and_flag_directives(void)
+{
+    static const char *ok_seeds[] = {"-2147483648", "2147483647", "-42", "0"};
+    static const int32_t want_seeds[] = {INT32_MIN, INT32_MAX, -42, 0};
+    static const char *bad_seeds[] = {
+        "", "-", "+1", "- 1", " 1", "1 ", "2147483648", "-2147483649",
+        "0x10", "12abc", "abc", "--1"
+    };
+    conf_fxt_t f;
+    size_t i;
+
+    for (i = 0; i < 4; i++) {
+        conf_fxt_init(&f);
+        check_int("seed valid rc", (long)(intptr_t)(
+                  conf_t1(&f, f.conf, "mieru_traffic_pattern_seed", ok_seeds[i])), (long)(intptr_t)(
+                  NGX_CONF_OK));
+        check_true("seed raw stored", f.conf->traffic_pattern_raw.has_seed &&
+                   f.conf->traffic_pattern_raw.seed == want_seeds[i]);
+        check_int("seed duplicate rejected", (long)(intptr_t)(
+                  conf_t1(&f, f.conf, "mieru_traffic_pattern_seed", "1")), (long)(intptr_t)(
+                  NGX_CONF_ERROR));
+        check_true("seed duplicate preserves original",
+                   f.conf->traffic_pattern_raw.seed == want_seeds[i]);
+        conf_fxt_destroy(&f);
+    }
+    for (i = 0; i < sizeof(bad_seeds) / sizeof(bad_seeds[0]); i++) {
+        conf_fxt_init(&f);
+        check_int("seed invalid rejected", (long)(intptr_t)(
+                  conf_t1(&f, f.conf, "mieru_traffic_pattern_seed", bad_seeds[i])), (long)(intptr_t)(
+                  NGX_CONF_ERROR));
+        check_true("seed failure leaves has_seed=0",
+                   f.conf->traffic_pattern_raw.has_seed == 0 &&
+                   f.conf->tp_has_fine == 0);
+        conf_fxt_destroy(&f);
+    }
+
+    /* mieru_traffic_pattern flag slot: on activates implicit, off disables. */
+    conf_fxt_init(&f);
+    check_int("flag on parse", (long)(intptr_t)(
+              conf_directive(&f, f.conf, "mieru_traffic_pattern", "on", NULL)), (long)(intptr_t)(
+              NGX_CONF_OK));
+    check_true("flag on merge ok", conf_merge(&f) == NGX_CONF_OK);
+    check_true("flag on resolves enabled implicit",
+               f.conf->traffic_pattern.enabled == 1 &&
+               f.conf->traffic_pattern.nonce_type <= 2 &&
+               f.conf->traffic_pattern.nonce_min_len <= 12 &&
+               f.conf->traffic_pattern.nonce_min_len <=
+                   f.conf->traffic_pattern.nonce_max_len);
+    check_true("flag duplicate not OK",
+               conf_directive(&f, f.conf, "mieru_traffic_pattern", "off", NULL) !=
+               NGX_CONF_OK);
+    conf_fxt_destroy(&f);
+
+    conf_fxt_init(&f);
+    check_int("flag invalid value rejected", (long)(intptr_t)(
+              conf_directive(&f, f.conf, "mieru_traffic_pattern", "maybe", NULL)), (long)(intptr_t)(
+              NGX_CONF_ERROR));
+    conf_fxt_destroy(&f);
+
+    /* unlock_all on/off and duplicate. */
+    conf_fxt_init(&f);
+    check_int("unlock_all on ok", (long)(intptr_t)(
+              conf_t1(&f, f.conf, "mieru_traffic_pattern_unlock_all", "on")), (long)(intptr_t)(
+              NGX_CONF_OK));
+    check_true("unlock_all raw", f.conf->traffic_pattern_raw.has_unlock_all &&
+               f.conf->traffic_pattern_raw.unlock_all == 1);
+    check_int("unlock_all duplicate rejected", (long)(intptr_t)(
+              conf_t1(&f, f.conf, "mieru_traffic_pattern_unlock_all", "off")), (long)(intptr_t)(
+              NGX_CONF_ERROR));
+    check_true("unlock_all merge ok and preserved",
+               conf_merge(&f) == NGX_CONF_OK &&
+               f.conf->traffic_pattern.enabled == 1);
+    conf_fxt_destroy(&f);
+
+    conf_fxt_init(&f);
+    check_int("unlock_all off ok", (long)(intptr_t)(
+              conf_t1(&f, f.conf, "mieru_traffic_pattern_unlock_all", "off")), (long)(intptr_t)(
+              NGX_CONF_OK));
+    check_true("unlock_all off raw", f.conf->traffic_pattern_raw.unlock_all == 0);
+    conf_fxt_destroy(&f);
+
+    {
+        static const char *bad_ul[] = {"true", "false", "", "1", "ON"};
+        for (size_t bi = 0; bi < sizeof(bad_ul) / sizeof(bad_ul[0]); bi++) {
+            conf_fxt_init(&f);
+            ngx_stub_log_clear();
+            char *urc = conf_t1(&f, f.conf, "mieru_traffic_pattern_unlock_all", bad_ul[bi]);
+            check_int("unlock_all invalid value rejected on fresh conf (not duplicate branch)",
+                      (long)(intptr_t)urc, (long)(intptr_t)NGX_CONF_ERROR);
+            check_true("unlock_all invalid on fresh conf leaves has_unlock_all=0",
+                       f.conf->traffic_pattern_raw.has_unlock_all == 0);
+            check_true("unlock_all invalid value hits value check log, not duplicate",
+                       strstr(ngx_stub_last_log, "invalid value") != NULL);
+            conf_fxt_destroy(&f);
+        }
+    }
+}
+
+static void test_tp_kv_directives_and_encoded(void)
+{
+    static const char *nonce_ok[] = {
+        "type=fixed", "apply_to_all_udp=on", "min_len=0", "max_len=12",
+        "hex=00112233", "hex="
+    };
+    static const char *bad_nonce_one[] = {
+        "unknown=1", "type", "type=", "type=bogus", "apply_to_all_udp=true",
+        "min_len=13", "min_len=-1", "max_len=13", "hex=0x00", "hex=abc",
+        "hex=00112233445566778899aabbcc", "=5"
+    };
+    static const char *bad_pad[] = {
+        "max_middle=256", "max_middle=-1", "max_end=256", "max_end=-1",
+        "middle=1", "max_middle"
+    };
+    static const char *bad_le[] = {
+        "mode=64", "mode=7", "mode=", "mask_rotation=right_0",
+        "mask_rotation=right_16", "mask_rotation=left_0",
+        "mask_rotation=left_16", "mask_rotation=right_01",
+        "mask_rotation=left_00", "mask_rotation=mid_1", "mask_rotation=",
+        "mode=ascii"
+    };
+    conf_fxt_t f;
+    size_t i;
+    const char *enc_a = "CE0iBggBGAMgBSoECAQQCxoCCAE=";
+    const char *ascii_mode_b64 = "MgIIBQ==";
+
+    /* nonce full + cross-directive hex append. */
+    conf_fxt_init(&f);
+    check_int("nonce multi ok", (long)(intptr_t)(
+              conf_tokens(&f, f.conf, "mieru_traffic_pattern_nonce",
+                          nonce_ok, sizeof(nonce_ok) / sizeof(nonce_ok[0]))), (long)(intptr_t)(
+              NGX_CONF_OK));
+    check_int("nonce second hex append ok", (long)(intptr_t)(
+              conf_t1(&f, f.conf, "mieru_traffic_pattern_nonce", "hex=aabbcc")), (long)(intptr_t)(
+              NGX_CONF_OK));
+    check_true("nonce custom hex count 3 and values",
+               f.conf->traffic_pattern_raw.nonce.n_custom_prefixes == 3 &&
+               f.conf->traffic_pattern_raw.nonce.custom_prefixes[0].len == 4 &&
+               f.conf->traffic_pattern_raw.nonce.custom_prefixes[1].len == 0 &&
+               f.conf->traffic_pattern_raw.nonce.custom_prefixes[2].len == 3 &&
+               f.conf->traffic_pattern_raw.nonce.custom_prefixes[2].bytes[0] == 0xaa);
+    check_true("nonce merge ok and resolved fixed",
+               conf_merge(&f) == NGX_CONF_OK &&
+               f.conf->traffic_pattern.enabled == 1 &&
+               f.conf->traffic_pattern.nonce_type == MIERU_NONCE_TYPE_FIXED &&
+               f.conf->traffic_pattern.nonce_apply_to_all_udp == 1 &&
+               f.conf->traffic_pattern.nonce_n_fixed == 3);
+    conf_fxt_destroy(&f);
+
+    /* all four type names accepted. */
+    {
+        static const char *types[] = {
+            "type=random", "type=printable", "type=printable_subset", "type=fixed"
+        };
+        for (i = 0; i < 4; i++) {
+            conf_fxt_init(&f);
+            check_int("nonce type variant ok", (long)(intptr_t)(
+                      conf_t1(&f, f.conf, "mieru_traffic_pattern_nonce", types[i])), (long)(intptr_t)(
+                      NGX_CONF_OK));
+            conf_fxt_destroy(&f);
+        }
+    }
+
+    for (i = 0; i < sizeof(bad_nonce_one) / sizeof(bad_nonce_one[0]); i++) {
+        conf_fxt_init(&f);
+        check_int("nonce bad arg rejected", (long)(intptr_t)(
+                  conf_t1(&f, f.conf, "mieru_traffic_pattern_nonce", bad_nonce_one[i])), (long)(intptr_t)(
+                  NGX_CONF_ERROR));
+        check_true("nonce failure transactional", f.conf->tp_has_fine == 0);
+        conf_fxt_destroy(&f);
+    }
+
+    /* duplicate non-hex keys in one call and across calls; transactional hex. */
+    conf_fxt_init(&f);
+    check_int("nonce dup within call", (long)(intptr_t)(
+              conf_t2(&f, f.conf, "mieru_traffic_pattern_nonce",
+                      "type=random", "type=fixed")), (long)(intptr_t)( NGX_CONF_ERROR));
+    check_int("nonce dup cross call 1", (long)(intptr_t)(
+              conf_t1(&f, f.conf, "mieru_traffic_pattern_nonce", "min_len=3")), (long)(intptr_t)(
+              NGX_CONF_OK));
+    check_int("nonce dup cross call 2", (long)(intptr_t)(
+              conf_t1(&f, f.conf, "mieru_traffic_pattern_nonce", "min_len=4")), (long)(intptr_t)(
+              NGX_CONF_ERROR));
+    {
+        const char *batch[3] = {"hex=aabb", "type=bogus", "hex=ccdd"};
+        size_t before_hex = f.conf->traffic_pattern_raw.nonce.n_custom_prefixes;
+        check_int("nonce mixed failure rejected", (long)(intptr_t)(
+                  conf_tokens(&f, f.conf, "mieru_traffic_pattern_nonce", batch, 3)), (long)(intptr_t)(
+                  NGX_CONF_ERROR));
+        check_true("nonce failed batch did not append partial hex",
+                   f.conf->traffic_pattern_raw.nonce.n_custom_prefixes == before_hex);
+    }
+    /* 32 hex items fit, 33rd rejected. */
+    for (i = f.conf->traffic_pattern_raw.nonce.n_custom_prefixes; i < 32; i++) {
+        if (conf_t1(&f, f.conf, "mieru_traffic_pattern_nonce", "hex=aa") != NGX_CONF_OK) {
+            break;
+        }
+    }
+    check_int("32 hex items fit in directive", i, 32);
+    check_int("33rd hex item rejected", (long)(intptr_t)(
+              conf_t1(&f, f.conf, "mieru_traffic_pattern_nonce", "hex=aa")), (long)(intptr_t)(
+              NGX_CONF_ERROR));
+    conf_fxt_destroy(&f);
+
+    /* padding valid and invalid + merge-time min>max rejection. */
+    conf_fxt_init(&f);
+    check_int("padding ok", (long)(intptr_t)(
+              conf_t2(&f, f.conf, "mieru_traffic_pattern_padding",
+                      "max_middle=0", "max_end=255")), (long)(intptr_t)( NGX_CONF_OK));
+    check_int("padding dup same call", (long)(intptr_t)(
+              conf_t2(&f, f.conf, "mieru_traffic_pattern_padding",
+                      "max_end=1", "max_end=2")), (long)(intptr_t)( NGX_CONF_ERROR));
+    check_int("padding dup cross call", (long)(intptr_t)(
+              conf_t1(&f, f.conf, "mieru_traffic_pattern_padding", "max_end=1")), (long)(intptr_t)(
+              NGX_CONF_ERROR));
+    conf_fxt_destroy(&f);
+    for (i = 0; i < sizeof(bad_pad) / sizeof(bad_pad[0]); i++) {
+        conf_fxt_init(&f);
+        check_int("padding bad rejected", (long)(intptr_t)(
+                  conf_t1(&f, f.conf, "mieru_traffic_pattern_padding", bad_pad[i])), (long)(intptr_t)(
+                  NGX_CONF_ERROR));
+        conf_fxt_destroy(&f);
+    }
+    conf_fxt_init(&f);
+    check_int("nonce min>max individually parse ok", (long)(intptr_t)(
+              conf_t2(&f, f.conf, "mieru_traffic_pattern_nonce",
+                      "min_len=9", "max_len=4")), (long)(intptr_t)( NGX_CONF_OK));
+    ngx_stub_log_clear();
+    check_int("merge rejects min_len>max_len at config phase", (long)(intptr_t)(
+              conf_merge(&f)), (long)(intptr_t)( NGX_CONF_ERROR));
+    check_int("min>max merge logs EMERG", ngx_stub_last_log_level, NGX_LOG_EMERG);
+    conf_fxt_destroy(&f);
+
+    /* low_entropy modes and rotations. */
+    {
+        static const struct { const char *arg; int mode; int log_ok; } modes[] = {
+            {"mode=off", 0, 1}, {"mode=32", 1, 1}, {"mode=40", 2, 1},
+            {"mode=48", 3, 1}, {"mode=56", 4, 1}
+        };
+        for (i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+            conf_fxt_init(&f);
+            ngx_stub_log_clear();
+            check_int("le mode ok", (long)(intptr_t)( conf_t1(&f, f.conf, "mieru_traffic_pattern_low_entropy", modes[i].arg)), (long)(intptr_t)( NGX_CONF_OK));
+            check_true("le mode raw value", f.conf->traffic_pattern_raw.low_entropy.mode == modes[i].mode);
+            if (modes[i].mode == 4) {
+                check_int("mode=56 warns NGX_LOG_WARN", ngx_stub_last_log_level, NGX_LOG_WARN);
+                check_log_contains("mode=56 warn text", "deprecated");
+            }
+            check_true("le mode merge ok", conf_merge(&f) == NGX_CONF_OK);
+            if (modes[i].mode == 4) {
+                check_true("mode=56 resolved to 48 enum and enabled",
+                           f.conf->traffic_pattern.low_entropy_mode == MIERU_LOW_ENTROPY_MODE_48 &&
+                           f.conf->traffic_pattern.low_entropy_enabled == 1);
+            } else if (modes[i].mode == 0) {
+                check_true("mode=off resolves disabled",
+                           f.conf->traffic_pattern.low_entropy_enabled == 0 &&
+                           f.conf->traffic_pattern.low_entropy_mode == 0);
+            }
+            conf_fxt_destroy(&f);
+        }
+    }
+    {
+        static const struct { const char *arg; uint8_t rot; } rots[] = {
+            {"mask_rotation=none", 0}, {"mask_rotation=right_1", 1},
+            {"mask_rotation=right_15", 15}, {"mask_rotation=left_1", 16},
+            {"mask_rotation=left_2", 32}, {"mask_rotation=left_15", 240}
+        };
+        for (i = 0; i < sizeof(rots) / sizeof(rots[0]); i++) {
+            conf_fxt_init(&f);
+            check_int("rotation ok", (long)(intptr_t)( conf_t1(&f, f.conf, "mieru_traffic_pattern_low_entropy", rots[i].arg)), (long)(intptr_t)( NGX_CONF_OK));
+            check_true("rotation value stored",
+                       f.conf->traffic_pattern_raw.low_entropy.mask_rotation == rots[i].rot);
+            conf_fxt_destroy(&f);
+        }
+    }
+    for (i = 0; i < sizeof(bad_le) / sizeof(bad_le[0]); i++) {
+        conf_fxt_init(&f);
+        ngx_stub_log_clear();
+        check_int("le bad arg rejected", (long)(intptr_t)(
+                  conf_t1(&f, f.conf, "mieru_traffic_pattern_low_entropy", bad_le[i])), (long)(intptr_t)(
+                  NGX_CONF_ERROR));
+        if (strcmp(bad_le[i], "mode=ascii") == 0) {
+            check_int("mode=ascii EMERG level", ngx_stub_last_log_level, NGX_LOG_EMERG);
+            check_log_contains("mode=ascii message", "LOW_ENTROPY_MODE_ASCII");
+            check_log_contains("mode=ascii v3 message", "protocol v3");
+        }
+        conf_fxt_destroy(&f);
+    }
+    conf_fxt_init(&f);
+    check_int("le mode dup", (long)(intptr_t)(
+              conf_t2(&f, f.conf, "mieru_traffic_pattern_low_entropy",
+                      "mode=32", "mode=48")), (long)(intptr_t)( NGX_CONF_ERROR));
+    conf_fxt_destroy(&f);
+    conf_fxt_init(&f);
+    check_int("le rotation dup", (long)(intptr_t)(
+              conf_t2(&f, f.conf, "mieru_traffic_pattern_low_entropy",
+                      "mask_rotation=none", "mask_rotation=left_1")), (long)(intptr_t)( NGX_CONF_ERROR));
+    conf_fxt_destroy(&f);
+
+    /* encoded base64 + tcpFragment WARN + mutual exclusion. */
+    conf_fxt_init(&f);
+    ngx_stub_log_clear();
+    check_int("encoded A ok", (long)(intptr_t)( conf_t1(&f, f.conf, "mieru_traffic_pattern_encoded", enc_a)), (long)(intptr_t)( NGX_CONF_OK));
+    check_int("encoded tcpFragment WARN", ngx_stub_last_log_level, NGX_LOG_WARN);
+    check_int("encoded A duplicate rejected", (long)(intptr_t)(
+              conf_t1(&f, f.conf, "mieru_traffic_pattern_encoded", enc_a)), (long)(intptr_t)(
+              NGX_CONF_ERROR));
+    check_true("encoded merge ok",
+               conf_merge(&f) == NGX_CONF_OK &&
+               f.conf->traffic_pattern.enabled == 1 &&
+               f.conf->traffic_pattern.nonce_type == MIERU_NONCE_TYPE_PRINTABLE &&
+               f.conf->traffic_pattern.nonce_min_len == 3 &&
+               f.conf->traffic_pattern.nonce_max_len == 5 &&
+               f.conf->traffic_pattern.max_middle_padding_len == 4 &&
+               f.conf->traffic_pattern.max_end_padding_len == 11);
+    conf_fxt_destroy(&f);
+
+    /* encoded with wire-valid ASCII mode=5 decodes at directive but rejected at merge resolve. */
+    conf_fxt_init(&f);
+    check_int("encoded ascii wire decodes ok at directive", (long)(intptr_t)(
+              conf_t1(&f, f.conf, "mieru_traffic_pattern_encoded", ascii_mode_b64)), (long)(intptr_t)(
+              NGX_CONF_OK));
+    check_int("encoded ascii mode rejected at merge", (long)(intptr_t)(
+              conf_merge(&f)), (long)(intptr_t)( NGX_CONF_ERROR));
+    conf_fxt_destroy(&f);
+
+    {
+        static const char *bad_b64[] = {"!@#$%^&*", "AAA", "A===", "GgIIAQ"};
+        for (i = 0; i < 4; i++) {
+            conf_fxt_init(&f);
+            check_int("bad encoded rejected", (long)(intptr_t)(
+                      conf_t1(&f, f.conf, "mieru_traffic_pattern_encoded", bad_b64[i])), (long)(intptr_t)(
+                      NGX_CONF_ERROR));
+            check_true("bad encoded leaves flags clean",
+                       f.conf->tp_has_encoded == 0 &&
+                       f.conf->traffic_pattern_raw.has_seed == 0);
+            conf_fxt_destroy(&f);
+        }
+    }
+
+    /* fine then encoded (each fine kind) and encoded then fine: both orders fail. */
+    for (int order = 0; order < 2; order++) {
+        for (int kind = 0; kind < 5; kind++) {
+            char *rc1 = NGX_CONF_OK, *rc2 = NGX_CONF_OK;
+            conf_fxt_init(&f);
+            if (order == 0) {
+                switch (kind) {
+                case 0: rc1 = conf_t1(&f, f.conf, "mieru_traffic_pattern_seed", "7"); break;
+                case 1: rc1 = conf_t1(&f, f.conf, "mieru_traffic_pattern_unlock_all", "off"); break;
+                case 2: rc1 = conf_t1(&f, f.conf, "mieru_traffic_pattern_nonce", "min_len=2"); break;
+                case 3: rc1 = conf_t1(&f, f.conf, "mieru_traffic_pattern_padding", "max_end=4"); break;
+                default: rc1 = conf_t1(&f, f.conf, "mieru_traffic_pattern_low_entropy", "mode=off"); break;
+                }
+                rc2 = conf_t1(&f, f.conf, "mieru_traffic_pattern_encoded", enc_a);
+            } else {
+                rc1 = conf_t1(&f, f.conf, "mieru_traffic_pattern_encoded", enc_a);
+                switch (kind) {
+                case 0: rc2 = conf_t1(&f, f.conf, "mieru_traffic_pattern_seed", "7"); break;
+                case 1: rc2 = conf_t1(&f, f.conf, "mieru_traffic_pattern_unlock_all", "off"); break;
+                case 2: rc2 = conf_t1(&f, f.conf, "mieru_traffic_pattern_nonce", "min_len=2"); break;
+                case 3: rc2 = conf_t1(&f, f.conf, "mieru_traffic_pattern_padding", "max_end=4"); break;
+                default: rc2 = conf_t1(&f, f.conf, "mieru_traffic_pattern_low_entropy", "mode=off"); break;
+                }
+            }
+            check_true("first directive of pair accepted", rc1 == NGX_CONF_OK);
+            check_true("mutually exclusive pair rejected in both orders", rc2 == NGX_CONF_ERROR);
+            conf_fxt_destroy(&f);
+        }
+    }
+
+    /* mieru_traffic_pattern on is NOT fine-grained: allowed with encoded. */
+    conf_fxt_init(&f);
+    check_true("flag on + encoded allowed",
+               conf_directive(&f, f.conf, "mieru_traffic_pattern", "on", NULL) == NGX_CONF_OK &&
+               conf_t1(&f, f.conf, "mieru_traffic_pattern_encoded", enc_a) == NGX_CONF_OK &&
+               conf_merge(&f) == NGX_CONF_OK && f.conf->traffic_pattern.enabled == 1);
+    conf_fxt_destroy(&f);
+}
+
+
+static void test_tp_cross_level_merge_and_mutex_scope(void)
+{
+    conf_fxt_t f;
+    ngx_stream_mieru_srv_conf_t *sc, *c1, *c2, *c3;
+
+    /* Real nginx does NOT pre-merge stream-level prev. Never call merge_srv_conf
+     * on sc here; merge the unmerged stream conf directly into multiple servers. */
+    conf_fxt_init(&f);
+    sc = module_ctx()->create_srv_conf(&f.cf);
+    c1 = module_ctx()->create_srv_conf(&f.cf);
+    c2 = module_ctx()->create_srv_conf(&f.cf);
+    c3 = module_ctx()->create_srv_conf(&f.cf);
+    check_true("stream directives ok",
+               conf_t1(&f, sc, "mieru_traffic_pattern_seed", "42") == NGX_CONF_OK &&
+               conf_t2(&f, sc, "mieru_traffic_pattern_nonce", "min_len=4", "max_len=8") == NGX_CONF_OK &&
+               conf_t1(&f, sc, "mieru_traffic_pattern_nonce", "hex=aabb") == NGX_CONF_OK &&
+               conf_t2(&f, sc, "mieru_traffic_pattern_padding", "max_middle=10", "max_end=33") == NGX_CONF_OK);
+    check_true("parent stream raw never pre-merged", sc->traffic_pattern.enabled == 0);
+    check_true("server1 direct merge from unmerged stream prev",
+               module_ctx()->merge_srv_conf(&f.cf, sc, c1) == NGX_CONF_OK &&
+               c1->traffic_pattern.enabled == 1 &&
+               c1->traffic_pattern.nonce_min_len == 4 &&
+               c1->traffic_pattern.nonce_max_len == 8 &&
+               c1->traffic_pattern.max_middle_padding_len == 10 &&
+               c1->traffic_pattern.max_end_padding_len == 33 &&
+               c1->traffic_pattern.nonce_n_fixed == 1 &&
+               c1->traffic_pattern.nonce_fixed[0].bytes[0] == 0xaa);
+    check_true("server2 shares same unmerged parent and overrides fields",
+               conf_t1(&f, c2, "mieru_traffic_pattern_padding", "max_middle=20") == NGX_CONF_OK &&
+               conf_t1(&f, c2, "mieru_traffic_pattern_nonce", "hex=ccdd") == NGX_CONF_OK &&
+               module_ctx()->merge_srv_conf(&f.cf, sc, c2) == NGX_CONF_OK &&
+               c2->traffic_pattern.enabled == 1 &&
+               c2->traffic_pattern.nonce_min_len == 4 &&
+               c2->traffic_pattern.max_middle_padding_len == 20 &&
+               c2->traffic_pattern.max_end_padding_len == 33 &&
+               c2->traffic_pattern.nonce_n_fixed == 1 &&
+               c2->traffic_pattern.nonce_fixed[0].bytes[0] == 0xcc &&
+               c2->traffic_pattern.nonce_fixed[0].bytes[1] == 0xdd);
+    check_true("server3 explicit off disables without mutating parent",
+               conf_directive(&f, c3, "mieru_traffic_pattern", "off", NULL) == NGX_CONF_OK &&
+               module_ctx()->merge_srv_conf(&f.cf, sc, c3) == NGX_CONF_OK &&
+               c3->traffic_pattern.enabled == 0 &&
+               sc->traffic_pattern.enabled == 0);
+    conf_fxt_destroy(&f);
+
+    /* stream explicit `mieru_traffic_pattern on` with no sub-items inherited by
+     * an unmerged parent. */
+    conf_fxt_init(&f);
+    sc = module_ctx()->create_srv_conf(&f.cf);
+    c1 = module_ctx()->create_srv_conf(&f.cf);
+    conf_directive(&f, sc, "mieru_traffic_pattern", "on", NULL);
+    check_true("unmerged stream explicit on inherited by server",
+               module_ctx()->merge_srv_conf(&f.cf, sc, c1) == NGX_CONF_OK &&
+               c1->traffic_pattern.enabled == 1);
+    conf_fxt_destroy(&f);
+
+    /* Required case 2: parent min_len=8 + child max_len=4 fails at merge. */
+    conf_fxt_init(&f);
+    sc = module_ctx()->create_srv_conf(&f.cf);
+    c1 = module_ctx()->create_srv_conf(&f.cf);
+    conf_t1(&f, sc, "mieru_traffic_pattern_nonce", "min_len=8");
+    conf_t1(&f, c1, "mieru_traffic_pattern_nonce", "max_len=4");
+    ngx_stub_log_clear();
+    check_int("parent min_len=8 + child max_len=4 rejected at merge",
+              (long)(intptr_t)module_ctx()->merge_srv_conf(&f.cf, sc, c1),
+              (long)(intptr_t)NGX_CONF_ERROR);
+    check_int("min>max cross-level failure logs EMERG", ngx_stub_last_log_level, NGX_LOG_EMERG);
+    conf_fxt_destroy(&f);
+
+    /* Required case 3: parent explicit off + parent raw values must NOT leak
+     * into child that activates via fine-grained directive alone. */
+    conf_fxt_init(&f);
+    sc = module_ctx()->create_srv_conf(&f.cf);
+    c1 = module_ctx()->create_srv_conf(&f.cf);
+    conf_directive(&f, sc, "mieru_traffic_pattern", "off", NULL);
+    conf_t1(&f, sc, "mieru_traffic_pattern_seed", "42");
+    conf_t2(&f, sc, "mieru_traffic_pattern_nonce", "type=fixed", "hex=aabb");
+    conf_t1(&f, sc, "mieru_traffic_pattern_padding", "max_end=77");
+    conf_t1(&f, c1, "mieru_traffic_pattern_low_entropy", "mode=32");
+    check_true("parent off + child fine directive enables child",
+               module_ctx()->merge_srv_conf(&f.cf, sc, c1) == NGX_CONF_OK &&
+               c1->traffic_pattern.enabled == 1 &&
+               c1->traffic_pattern.low_entropy_enabled == 1 &&
+               c1->traffic_pattern.low_entropy_mode == 1);
+    check_true("parent off suppressed raw not leaked into child",
+               c1->traffic_pattern.max_end_padding_len == 255 &&
+               c1->traffic_pattern.nonce_n_fixed == 0);
+    conf_fxt_destroy(&f);
+
+    /* Parent explicit off + child unconfigured stays off. */
+    conf_fxt_init(&f);
+    sc = module_ctx()->create_srv_conf(&f.cf);
+    c1 = module_ctx()->create_srv_conf(&f.cf);
+    conf_directive(&f, sc, "mieru_traffic_pattern", "off", NULL);
+    conf_t1(&f, sc, "mieru_traffic_pattern_seed", "42");
+    check_true("parent off + child unconfigured stays off",
+               module_ctx()->merge_srv_conf(&f.cf, sc, c1) == NGX_CONF_OK &&
+               c1->traffic_pattern.enabled == 0);
+    conf_fxt_destroy(&f);
+
+    /* server encoded wholly overrides unmerged stream fine-grained (no mixing). */
+    conf_fxt_init(&f);
+    sc = module_ctx()->create_srv_conf(&f.cf);
+    c1 = module_ctx()->create_srv_conf(&f.cf);
+    conf_t1(&f, sc, "mieru_traffic_pattern_seed", "42");
+    conf_t2(&f, sc, "mieru_traffic_pattern_nonce", "min_len=2", "max_len=2");
+    conf_t2(&f, sc, "mieru_traffic_pattern_padding", "max_middle=99", "max_end=88");
+    conf_t1(&f, c1, "mieru_traffic_pattern_encoded", "CPv//////////wEiAggAKgQIABAAMgQIAhAg");
+    check_true("server encoded overrides unmerged stream fine-grained",
+               module_ctx()->merge_srv_conf(&f.cf, sc, c1) == NGX_CONF_OK &&
+               c1->traffic_pattern.enabled == 1 &&
+               c1->traffic_pattern.max_middle_padding_len == 0 &&
+               c1->traffic_pattern.max_end_padding_len == 0 &&
+               c1->traffic_pattern.nonce_type == MIERU_NONCE_TYPE_RANDOM &&
+               c1->traffic_pattern.nonce_min_len >= 6 &&
+               c1->traffic_pattern.low_entropy_mode == MIERU_LOW_ENTROPY_MODE_40 &&
+               c1->traffic_pattern.low_entropy_mask_rotation == 32);
+    conf_fxt_destroy(&f);
+}
+
+static void test_tp_udp_gate_and_reload(void)
+{
+    conf_fxt_t f;
+    int i;
+
+    /* udp_gate rejects low MTU + low entropy traffic pattern at config phase. */
+    conf_fxt_init(&f);
+    conf_directive(&f, f.conf, "mieru", "on", NULL);
+    conf_directive(&f, f.conf, "mieru_user", "name=a", "password=b");
+    conf_directive(&f, f.conf, "mieru_mtu", "92", NULL);
+    check_true("gate tp low entropy config ok",
+               conf_t1(&f, f.conf, "mieru_traffic_pattern_low_entropy", "mode=32") == NGX_CONF_OK &&
+               conf_merge(&f) == NGX_CONF_OK);
+    udp_config_listen(&f, SOCK_DGRAM);
+    ngx_stub_log_clear();
+    check_int("udp_gate rejects mtu 92 + LE32", ngx_stream_mieru_udp_gate(&f.cf), NGX_ERROR);
+    check_int("gate marked udp listen before rejecting MTU", f.conf->udp_listen, 1);
+    check_int("udp_gate MTU failure is EMERG", ngx_stub_last_log_level, NGX_LOG_EMERG);
+    conf_fxt_destroy(&f);
+
+    /* Same MTU without enabled traffic-pattern low entropy passes gate. */
+    conf_fxt_init(&f);
+    conf_directive(&f, f.conf, "mieru", "on", NULL);
+    conf_directive(&f, f.conf, "mieru_user", "name=a", "password=b");
+    conf_directive(&f, f.conf, "mieru_mtu", "92", NULL);
+    check_true("gate disabled tp merge ok", conf_merge(&f) == NGX_CONF_OK);
+    udp_config_listen(&f, SOCK_DGRAM);
+    check_int("udp_gate allows low MTU without LE pattern", ngx_stream_mieru_udp_gate(&f.cf), NGX_OK);
+    conf_fxt_destroy(&f);
+
+    /* Gate also accepts via full postconfiguration on normal MTU with LE. */
+    conf_fxt_init(&f);
+    conf_directive(&f, f.conf, "mieru", "on", NULL);
+    conf_directive(&f, f.conf, "mieru_user", "name=a", "password=b");
+    conf_directive(&f, f.main_conf, "mieru_replay_shm_size", "1m", NULL);
+    conf_t1(&f, f.conf, "mieru_traffic_pattern_low_entropy", "mode=32");
+    check_true("gate LE32 normal MTU merge ok", conf_merge(&f) == NGX_CONF_OK);
+    udp_config_listen(&f, SOCK_DGRAM);
+    check_int("udp_gate accepts normal MTU + LE32", ngx_stream_mieru_udp_gate(&f.cf), NGX_OK);
+    conf_fxt_destroy(&f);
+
+    /* Reload cycles with traffic pattern (fine and encoded variants) and
+     * stream->server merges: pure value struct, LSan checks zero leaks. */
+    int ok = 1;
+    for (i = 0; i < 30; i++) {
+        ngx_stream_mieru_srv_conf_t *sc, *cc;
+        conf_fxt_init(&f);
+        conf_directive(&f, f.conf, "mieru", "on", NULL);
+        conf_directive(&f, f.conf, "mieru_user", "name=alice", "password=pw1");
+        sc = module_ctx()->create_srv_conf(&f.cf);
+        cc = module_ctx()->create_srv_conf(&f.cf);
+        if (i % 2 == 0) {
+            /* Unmerged stream f.prev carries seed; sc and cc merge it directly. */
+            if (conf_t1(&f, f.prev, "mieru_traffic_pattern_seed", "99") != NGX_CONF_OK ||
+                conf_t1(&f, cc, "mieru_traffic_pattern_low_entropy", "mode=32") != NGX_CONF_OK) {
+                ok = 0;
+            }
+        } else {
+            if (conf_t1(&f, cc, "mieru_traffic_pattern_encoded", "CE0iBggBGAMgBSoECAQQCxoCCAE=") != NGX_CONF_OK) {
+                ok = 0;
+            }
+        }
+        if (module_ctx()->merge_srv_conf(&f.cf, f.prev, sc) != NGX_CONF_OK ||
+            module_ctx()->merge_srv_conf(&f.cf, f.prev, cc) != NGX_CONF_OK ||
+            conf_merge(&f) != NGX_CONF_OK ||
+            cc->traffic_pattern.enabled != 1) {
+            ok = 0;
+        }
+        conf_fxt_destroy(&f);
+    }
+    check_true("traffic pattern 30 reload merge/destroy cycles clean", ok);
+}
+
+/* Decode one server stream segment (control or ordinary/LE data), advancing
+ * implicit cipher nonce state identically to sender. */
+static int tp_read_server_seg(mieru_cipher_t *dec, const uint8_t *wire,
+                              size_t wire_len, size_t *offset,
+                              uint8_t *out_pt, size_t *out_pt_len,
+                              mieru_session_meta_t *out_sm,
+                              mieru_data_meta_t *out_dm)
+{
+    size_t meta_wire_len = dec->has_implicit_nonce
+                               ? MIERU_MUX_METADATA_WIRE_LEN
+                               : MIERU_MUX_FIRST_METADATA_WIRE_LEN;
+    uint8_t plain_meta[MIERU_METADATA_LEN];
+    size_t plain_meta_len = 0, wire_body, body_len;
+    uint32_t now_min = (uint32_t)(goldvec_stream_vector.unix_sec / 60U);
+    int is_le;
+
+    if (*offset > wire_len || meta_wire_len > wire_len - *offset) return -1;
+    if (mieru_cipher_decrypt(dec, wire + *offset, meta_wire_len,
+                             plain_meta, &plain_meta_len) != 0 ||
+        plain_meta_len != MIERU_METADATA_LEN) return -1;
+    *offset += meta_wire_len;
+    memset(out_sm, 0, sizeof(*out_sm));
+    memset(out_dm, 0, sizeof(*out_dm));
+
+    if (plain_meta[0] >= MIERU_PROTOCOL_OPEN_SESSION_REQUEST &&
+        plain_meta[0] <= MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE)
+    {
+        if (mieru_session_meta_unmarshal(plain_meta, now_min, out_sm) != 0) return -1;
+        body_len = out_sm->payload_len;
+        wire_body = body_len ? body_len + MIERU_TAG_LEN : 0;
+        if (wire_body + out_sm->suffix_len > wire_len - *offset) return -1;
+        if (body_len) {
+            if (mieru_cipher_decrypt(dec, wire + *offset, wire_body, out_pt, out_pt_len) != 0) return -1;
+        } else {
+            *out_pt_len = 0;
+        }
+        *offset += wire_body + out_sm->suffix_len;
+        return 0;
+    }
+    if (plain_meta[0] < MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER ||
+        plain_meta[0] > MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT_LOW_ENTROPY)
+    {
+        return -1;
+    }
+    if (mieru_data_meta_unmarshal(plain_meta, now_min, out_dm) != 0) return -1;
+    wire_body = out_dm->payload_len ? (size_t)out_dm->payload_len + MIERU_TAG_LEN : 0;
+    if ((size_t)out_dm->prefix_len + wire_body + out_dm->suffix_len > wire_len - *offset) return -1;
+    *offset += out_dm->prefix_len;
+    is_le = out_dm->protocol == MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT_LOW_ENTROPY ||
+            out_dm->protocol == MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER_LOW_ENTROPY;
+    if (out_dm->payload_len) {
+        if (is_le) {
+            size_t decoded_len = 0, pt_len = 0;
+            size_t alloc_len = (size_t)out_dm->le_extracted_len + MIERU_TAG_LEN;
+            uint8_t *recon = malloc(alloc_len);
+            int rc;
+            if (!recon) return -1;
+            if (mieru_low_entropy_decode(out_dm, wire + *offset, out_dm->payload_len,
+                                         recon, &decoded_len) != 0 ||
+                decoded_len != out_dm->le_extracted_len)
+            {
+                free(recon);
+                return -1;
+            }
+            memcpy(recon + decoded_len, wire + *offset + out_dm->payload_len, MIERU_TAG_LEN);
+            rc = mieru_cipher_decrypt(dec, recon, alloc_len, out_pt, &pt_len);
+            free(recon);
+            if (rc != 0) return -1;
+            *out_pt_len = pt_len;
+        } else {
+            if (mieru_cipher_decrypt(dec, wire + *offset, wire_body, out_pt, out_pt_len) != 0) return -1;
+        }
+    } else {
+        *out_pt_len = 0;
+    }
+    *offset += wire_body + out_dm->suffix_len;
+    return 0;
+}
+
+static int tp_append_client_le_seg(mieru_cipher_t *cipher, uint64_t unix_sec,
+                                   uint32_t sid, uint32_t seq, uint8_t mode,
+                                   uint32_t mask, uint8_t rotation,
+                                   const uint8_t *payload, size_t payload_len,
+                                   uint8_t *wire, size_t capacity,
+                                   size_t *wire_len)
+{
+    mieru_data_meta_t meta;
+    uint8_t plain_meta[MIERU_METADATA_LEN];
+    uint8_t ct[512];
+    size_t ct_len = 0, enc_len = 0, encoded_len = 0;
+
+    if (payload_len == 0 || payload_len > 200 ||
+        mieru_low_entropy_encoded_len(payload_len, mode, &encoded_len) != 0)
+    {
+        return -1;
+    }
+    memset(&meta, 0, sizeof(meta));
+    meta.protocol = MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER_LOW_ENTROPY;
+    meta.low_entropy_mode = mode;
+    meta.timestamp_min = (uint32_t)(unix_sec / 60U);
+    meta.session_id = sid;
+    meta.seq = seq;
+    meta.window_size = 4096;
+    meta.payload_len = (uint16_t)encoded_len;
+    meta.le_mask = mask;
+    meta.le_extracted_len = (uint16_t)payload_len;
+    meta.le_mask_rotation = rotation;
+    mieru_data_meta_marshal(&meta, plain_meta);
+    if (glue_append_encrypted(cipher, plain_meta, sizeof(plain_meta),
+                              wire, capacity, wire_len) != 0 ||
+        mieru_cipher_encrypt(cipher, payload, payload_len, ct, &ct_len) != 0 ||
+        ct_len != payload_len + MIERU_TAG_LEN ||
+        mieru_low_entropy_encode(mode, mask, rotation, 1, ct, payload_len,
+                                 wire + *wire_len, &enc_len) != 0 ||
+        enc_len != encoded_len)
+    {
+        return -1;
+    }
+    if (*wire_len + encoded_len + MIERU_TAG_LEN > capacity) return -1;
+    memcpy(wire + *wire_len + encoded_len, ct + payload_len, MIERU_TAG_LEN);
+    *wire_len += encoded_len + MIERU_TAG_LEN;
+    return 0;
+}
+
+static void test_tp_tcp_glue_e2e(void)
+{
+    static const uint32_t sid = UINT32_C(0x55667788);
+    static const uint8_t prefix12[12] = {
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+        0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc
+    };
+    static const uint8_t socks_v4[10] = {5,1,0,1,127,0,0,1,0,80};
+    static const uint8_t client_msg[] = "client-le-payload";
+    dp_fxt_t f;
+    ngx_stream_handler_pt *handlers;
+    mieru_cipher_t client_send, server_recv;
+    uint8_t *wire = malloc(512 * 1024);
+    uint8_t *seg_pt = malloc(MIERU_MAX_PAYLOAD + 64);
+    uint8_t *big = malloc(70000);
+    uint8_t *joined = malloc(70000);
+    char hex_arg[32];
+    size_t wire_len = 0, offset, seg_pt_len, total, n_le = 0, down_mark;
+
+    check_true("tcp tp e2e bufs", wire && seg_pt && big && joined);
+    if (!wire || !seg_pt || !big || !joined) {
+        free(wire); free(seg_pt); free(big); free(joined);
+        return;
+    }
+    for (size_t i = 0; i < 70000; i++) big[i] = (uint8_t)(i * 29u + 5u);
+
+    memset(&f, 0, sizeof(f));
+    conf_fxt_init(&f.cf);
+    conf_directive(&f.cf, f.cf.main_conf, "mieru_replay_shm_size", "1m", NULL);
+    conf_directive(&f.cf, f.cf.conf, "mieru", "on", NULL);
+    {
+        char user[100], pass[180];
+        snprintf(user, sizeof(user), "name=%s", goldvec_stream_vector.username);
+        snprintf(pass, sizeof(pass), "password=%s", goldvec_stream_vector.password);
+        conf_fixture_user(&f.cf, user, pass, 0);
+    }
+    for (int i = 0; i < 12; i++) sprintf(hex_arg + i * 2, "%02x", prefix12[i]);
+    hex_arg[24] = '\0';
+    {
+        const char *nt2[2];
+        char hex_kv[36];
+        snprintf(hex_kv, sizeof(hex_kv), "hex=%s", hex_arg);
+        nt2[0] = "type=fixed"; nt2[1] = hex_kv;
+        check_true("tcp tp nonce directive",
+                   conf_tokens(&f.cf, f.cf.conf, "mieru_traffic_pattern_nonce",
+                               nt2, 2) == NGX_CONF_OK);
+    }
+    check_true("tcp tp padding directive",
+               conf_t2(&f.cf, f.cf.conf, "mieru_traffic_pattern_padding", "max_middle=0", "max_end=0") == NGX_CONF_OK);
+    check_true("tcp tp le directive",
+               conf_t2(&f.cf, f.cf.conf, "mieru_traffic_pattern_low_entropy", "mode=32", "mask_rotation=left_1") == NGX_CONF_OK);
+    check_true("tcp tp merge ok", conf_merge(&f.cf) == NGX_CONF_OK);
+    check_true("tcp tp merged values",
+               f.cf.conf->traffic_pattern.enabled == 1 &&
+               f.cf.conf->traffic_pattern.max_middle_padding_len == 0 &&
+               f.cf.conf->traffic_pattern.max_end_padding_len == 0 &&
+               f.cf.conf->traffic_pattern.low_entropy_mode == 1 &&
+               f.cf.conf->traffic_pattern.low_entropy_mask_rotation == 16);
+    check_int("tcp tp postconfiguration", conf_postconfiguration(&f.cf, NULL), NGX_OK);
+    handlers = f.cf.cmcf->phases[NGX_STREAM_PREREAD_PHASE].handlers.elts;
+    f.content = handlers[0];
+    set_fake_clocks(goldvec_stream_vector.unix_sec, 123456789000ULL);
+    check_int("tcp tp init_process", ngx_stream_mieru_module.init_process(&f.cf.cycle), NGX_OK);
+    f.resolver = NULL;
+    f.cscf.resolver = NULL;
+    f.down = ngx_stub_conn_new();
+    f.s.connection = &f.down->c;
+    f.s.ctx = f.sess_ctx;
+    f.s.srv_conf = f.sess_srv_conf;
+    f.down->c.data = &f.s;
+    f.sess_srv_conf[MOD_IDX] = f.cf.conf;
+    f.sess_srv_conf[CORE_IDX] = &f.cscf;
+    ngx_stub_finalize_reset();
+    ngx_stub_connect_reset();
+    f.takeover_rc = f.content(&f.s);
+    check_int("tcp tp takeover NGX_DONE", f.takeover_rc, NGX_DONE);
+    check_true("tcp tp mux exists", dp_conn(&f) != NULL && dp_conn(&f)->mux != NULL);
+
+    check_int("tp client send cipher", glue_init_client_cipher(goldvec_stream_vector.unix_sec, &client_send), 0);
+    check_int("tp server recv cipher", glue_init_client_cipher(goldvec_stream_vector.unix_sec, &server_recv), 0);
+    check_int("tp build open",
+              glue_append_session_segment(&client_send, goldvec_stream_vector.unix_sec,
+                                          MIERU_PROTOCOL_OPEN_SESSION_REQUEST, sid,
+                                          0, 0, socks_v4, sizeof(socks_v4),
+                                          wire, 512 * 1024, &wire_len), 0);
+    dp_feed(&f, wire, wire_len);
+    check_true("tp connect attempted", ngx_stub_connect_count >= 1);
+    dp_complete_connect(&f);
+
+    /* Verify open response: FIXED nonce prefix + zero suffix padding. */
+    check_true("tp downstream wire present", f.down->send_len >= 72);
+    check_mem("tp TCP first nonce has FIXED prefix", f.down->send_q, prefix12, 12);
+    {
+        uint8_t want_hint[4];
+        mieru_cipher_nonce_user_hint(goldvec_stream_vector.username, f.down->send_q, want_hint);
+        check_mem("tp TCP hint computed after prefix", f.down->send_q + 20, want_hint, 4);
+    }
+    offset = 0;
+    {
+        mieru_session_meta_t sm;
+        mieru_data_meta_t dm;
+        check_int("tp decrypt open response",
+                  tp_read_server_seg(&server_recv, f.down->send_q, f.down->send_len,
+                                     &offset, seg_pt, &seg_pt_len, &sm, &dm), 0);
+        check_int("tp open resp protocol", sm.protocol, MIERU_PROTOCOL_OPEN_SESSION_RESPONSE);
+        check_int("tp open resp suffix_len 0", sm.suffix_len, 0);
+        /* Remaining pre-LE data (e.g. socks5 reply) must be ordinary protocol 7
+         * with zero prefix/suffix. */
+        while (offset < f.down->send_len) {
+            size_t before_off = offset;
+            int lrc = tp_read_server_seg(&server_recv, f.down->send_q, f.down->send_len,
+                                         &offset, seg_pt, &seg_pt_len, &sm, &dm);
+            check_int("tp pre-LE segment decrypt", lrc, 0);
+            if (lrc != 0) break;
+            check_true("tp pre-LE offset strictly increasing within wire",
+                       offset > before_off && offset <= f.down->send_len);
+            if (offset <= before_off || offset > f.down->send_len) break;
+            if (dm.protocol != 0) {
+                check_int("tp pre-LE data protocol 7", dm.protocol, MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT);
+                check_int("tp pre-LE prefix 0", dm.prefix_len, 0);
+                check_int("tp pre-LE suffix 0", dm.suffix_len, 0);
+            }
+        }
+    }
+    down_mark = offset;
+
+    /* Feed client protocol 10 -> switch server to protocol 11. */
+    wire_len = 0;
+    check_int("tp build client LE data",
+              tp_append_client_le_seg(&client_send, goldvec_stream_vector.unix_sec,
+                                      sid, 2, 1, UINT32_C(0x0f0f0f0f), 1,
+                                      client_msg, sizeof(client_msg) - 1,
+                                      wire, 512 * 1024, &wire_len), 0);
+    {
+        size_t up_before = 0;
+        ngx_stub_conn_t *up = ngx_stub_last_upstream();
+        check_true("tp upstream exists", up != NULL);
+        up_before = up->send_len;
+        dp_feed(&f, wire, wire_len);
+        check_int("tp client LE plaintext delivered to upstream",
+                   (long) up->send_len - (long) up_before, (long)(sizeof(client_msg) - 1));
+        if (up->send_len >= sizeof(client_msg) - 1) {
+            check_mem("tp client LE bytes match", up->send_q + up_before,
+                      client_msg, sizeof(client_msg) - 1);
+        }
+        /* Pump upstream -> downstream in chunks, collecting protocol 11 wire. */
+        total = 0;
+        for (size_t sent = 0; sent < 70000; ) {
+            size_t chunk = 70000 - sent > 8000 ? 8000 : 70000 - sent;
+            ngx_stub_conn_feed(up, big + sent, chunk);
+            up->c.read->handler(up->c.read);
+            ngx_stub_drain_posted();
+            sent += chunk;
+        }
+        /* Decrypt any segments queued between down_mark and current send_len
+         * (none expected from protocol 10, but drain if any non-data). */
+        size_t end_wire = f.down->send_len;
+        offset = down_mark;
+        while (offset < end_wire) {
+            mieru_session_meta_t sm;
+            mieru_data_meta_t dm;
+            size_t before_off = offset;
+            if (tp_read_server_seg(&server_recv, f.down->send_q, end_wire,
+                                   &offset, seg_pt, &seg_pt_len, &sm, &dm) != 0) {
+                check_true("tp LE segment decrypt failed", 0);
+                break;
+            }
+            if (dm.protocol == MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT_LOW_ENTROPY) {
+                check_int("tp LE mode 32 enum", dm.low_entropy_mode, 1);
+                check_int("tp LE rotation 16", dm.le_mask_rotation, 16);
+                check_int("tp LE prefix 0", dm.prefix_len, 0);
+                check_int("tp LE suffix 0", dm.suffix_len, 0);
+                check_true("tp LE part <= 32764 and encoded len match",
+                           seg_pt_len > 0 && seg_pt_len <= MIERU_MAX_PAYLOAD_LE32 &&
+                           dm.le_extracted_len == seg_pt_len &&
+                           dm.payload_len == (seg_pt_len + 3) / 4 * 8);
+                if (total + seg_pt_len <= 70000) memcpy(joined + total, seg_pt, seg_pt_len);
+                total += seg_pt_len;
+                n_le++;
+            } else if (dm.protocol == 0) {
+                /* control segment (close etc.) — should not appear here */
+                check_true("unexpected control segment in LE data phase", 0);
+            } else {
+                check_true("unexpected non-LE data segment after protocol 10", 0);
+            }
+            check_true("tp LE parser advanced offset", offset > before_off && offset <= end_wire);
+            if (offset <= before_off || offset > end_wire) break;
+        }
+        check_int("tp LE wire fully consumed", offset, f.down->send_len);
+        check_int("tp LE reassembled total", total, 70000);
+        check_true("tp LE multiple fragments produced", n_le >= 3);
+        check_true("tp LE reassembled bytes match", memcmp(joined, big, 70000) == 0);
+    }
+
+    mieru_cipher_clean(&client_send);
+    mieru_cipher_clean(&server_recv);
+    free(wire); free(seg_pt); free(big); free(joined);
+    dp_fxt_destroy(&f);
+}
+
+
+static size_t tp_udp_client_wire(dp_fxt_t *f, uint32_t sid, uint8_t proto,
+                                 uint32_t seq, uint8_t le_mode, uint8_t rot,
+                                 const uint8_t *data, size_t len,
+                                 uint8_t *out)
+{
+    mieru_packet_config_t cfg;
+    mieru_packet_t *pk;
+    mieru_cipher_t cipher;
+    mieru_useg_node_t seg;
+    ptrdiff_t n;
+    size_t enc_len = 0;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.mtu = 1400;
+    cfg.users = f->cf.conf->user_table;
+    pk = mieru_packet_new(&cfg);
+    check_true("tp udp client encoder pk", pk != NULL);
+    check_int("tp udp client cipher",
+              glue_init_client_cipher((uint64_t)fake_wall_sec, &cipher), 0);
+    memset(&seg, 0, sizeof(seg));
+    seg.protocol = proto;
+    seg.session_id = sid;
+    seg.seq = seq;
+    seg.window_size = 16;
+    seg.low_entropy_mode = le_mode;
+    seg.low_entropy_mask_rotation = rot;
+    seg.payload = (uint8_t *)data;
+    seg.payload_len = (uint32_t)len;
+    seg.wire_payload_len = (uint16_t)len;
+    seg.extracted_payload_len = (uint16_t)len;
+    if (proto == 10 || proto == 11) {
+        check_int("tp udp client LE encoded len calc",
+                  mieru_low_entropy_encoded_len(len, le_mode, &enc_len), 0);
+        seg.wire_payload_len = (uint16_t)enc_len;
+    }
+    seg.block = &cipher;
+    mieru_packet_set_time(pk, 0, (uint64_t)fake_wall_sec);
+    n = mieru_packet_encode_seg(pk, &seg, out, 1400);
+    mieru_packet_free(pk);
+    mieru_cipher_clean(&cipher);
+    check_true("tp udp client wire encoded", n > 0);
+    return n > 0 ? (size_t)n : 0;
+}
+
+static int tp_udp_datagram_meta(ngx_stub_conn_t *down, size_t idx,
+                                const uint8_t key[32], uint8_t meta[32])
+{
+    size_t got = 0;
+    int rc = mieru_cipher_decrypt_with_nonce(key,
+        down->send_q + down->datagram_offset[idx], 72, meta, &got);
+    return (rc == 0 && got == 32) ? 0 : -1;
+}
+
+static void test_tp_udp_glue_e2e(void)
+{
+    static const uint8_t prefix12[12] = {
+        0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        0x00, 0x99, 0x88, 0x77, 0x66, 0x55
+    };
+    static const uint8_t socks[] = {5,1,0,1,127,0,0,1,0,80};
+    static const uint8_t le_in[] = "client-le-udp-20byte";
+    uint8_t expected_body[300];
+
+    for (size_t i = 0; i < sizeof(expected_body); i++) {
+        expected_body[i] = (uint8_t)(i * 13u + 17u);
+    }
+
+    for (int a = 0; a < 2; a++) {
+        dp_fxt_t f;
+        ngx_stream_handler_pt *handlers;
+        mieru_cipher_t key_cipher;
+        uint8_t wire[4096], meta[32];
+        uint8_t *collected = malloc(4096);
+        size_t len, before, total_le = 0, le_segments = 0;
+        ngx_stub_conn_t *up;
+        mieru_useg_node_t seg;
+        char hex_kv[36], apply_kv[32];
+        const char *nt[3] = {"type=fixed", hex_kv, apply_kv};
+
+        check_true("udp tp collected buffer", collected != NULL);
+        if (collected == NULL) return;
+
+        memset(&f, 0, sizeof(f));
+        conf_fxt_init(&f.cf);
+        conf_directive(&f.cf, f.cf.conf, "mieru", "on", NULL);
+        {
+            char user[100], pass[180];
+            snprintf(user, sizeof(user), "name=%s", goldvec_stream_vector.username);
+            snprintf(pass, sizeof(pass), "password=%s",
+                     goldvec_stream_vector.password);
+            conf_fixture_user(&f.cf, user, pass, 0);
+        }
+        conf_directive(&f.cf, f.cf.main_conf, "mieru_replay_shm_size", "1m", NULL);
+        for (int i = 0; i < 12; i++) sprintf(hex_kv + 4 + i * 2, "%02x", prefix12[i]);
+        memcpy(hex_kv, "hex=", 4);
+        hex_kv[28] = '\0';
+        snprintf(apply_kv, sizeof(apply_kv), "apply_to_all_udp=%s", a ? "on" : "off");
+
+        check_true("udp tp nonce directive ok",
+                   conf_tokens(&f.cf, f.cf.conf, "mieru_traffic_pattern_nonce",
+                               nt, 3) == NGX_CONF_OK);
+        check_true("udp tp padding directive ok",
+                   conf_t2(&f.cf, f.cf.conf, "mieru_traffic_pattern_padding",
+                           "max_middle=0", "max_end=0") == NGX_CONF_OK);
+        check_true("udp tp le directive ok",
+                   conf_t2(&f.cf, f.cf.conf, "mieru_traffic_pattern_low_entropy",
+                           "mode=32", "mask_rotation=left_1") == NGX_CONF_OK);
+        check_true("udp tp merge ok",
+                   conf_merge(&f.cf) == NGX_CONF_OK &&
+                   f.cf.conf->traffic_pattern.enabled == 1 &&
+                   f.cf.conf->traffic_pattern.nonce_apply_to_all_udp == (a ? 1 : 0) &&
+                   f.cf.conf->traffic_pattern.low_entropy_enabled == 1);
+
+        udp_config_listen(&f.cf, SOCK_DGRAM);
+        check_int("udp tp postconfiguration", conf_postconfiguration(&f.cf, NULL), NGX_OK);
+        set_fake_clocks(goldvec_stream_vector.unix_sec, 123456789000ULL);
+        check_int("udp tp init_process (runs udp_init)",
+                  ngx_stream_mieru_module.init_process(&f.cf.cycle), NGX_OK);
+        check_true("udp tp ngx_stream_mieru_udp_init attached runtime",
+                   f.cf.conf->udp != NULL);
+
+        handlers = f.cf.cmcf->phases[NGX_STREAM_PREREAD_PHASE].handlers.elts;
+        f.content = handlers[0];
+        f.down = ngx_stub_conn_new();
+        ngx_stub_udp_set_peer(f.down, "127.0.0.2", 40123);
+        f.s.connection = &f.down->c;
+        f.s.ctx = f.sess_ctx;
+        f.s.srv_conf = f.sess_srv_conf;
+        f.down->c.data = &f.s;
+        f.sess_srv_conf[MOD_IDX] = f.cf.conf;
+        f.sess_srv_conf[CORE_IDX] = &f.cscf;
+        ngx_stub_connect_reset();
+        ngx_stub_finalize_reset();
+        udp_input_calls = 0;
+        check_int("udp tp client key cipher",
+                  glue_init_client_cipher((uint64_t)fake_wall_sec, &key_cipher), 0);
+
+        /* First client datagram: openSessionRequest via ngx_stream_mieru_udp_content. */
+        len = tp_udp_client_wire(&f, 71, 2, 0, 0, 0, NULL, 0, wire);
+        ngx_stub_udp_first(f.down, wire, len);
+        check_int("udp tp content handler NGX_DONE", f.content(&f.s), NGX_DONE);
+        check_true("udp tp datagram 0 emitted", f.down->datagram_count >= 1);
+        memset(&seg, 0, sizeof(seg));
+        check_int("udp tp datagram 0 decodes", udp_decode(f.down, 0, &seg), 0);
+        check_int("udp tp open response protocol", seg.protocol, 3);
+        free(seg.payload);
+        check_int("udp tp datagram 0 metadata decrypt",
+                  tp_udp_datagram_meta(f.down, 0, key_cipher.key, meta), 0);
+        check_int("udp tp open response suffix_len=0", meta[17], 0);
+        check_mem("udp tp first packet FIXED nonce prefix (apply off/on)",
+                  f.down->send_q + f.down->datagram_offset[0], prefix12, 12);
+
+        /* Client SOCKS request -> dial upstream. */
+        len = tp_udp_client_wire(&f, 71, 6, 1, 0, 0, socks, 3, wire);
+        fake_mono_ms += 17;
+        ngx_stub_udp_deliver(f.down, wire, len);
+        len = tp_udp_client_wire(&f, 71, 6, 2, 0, 0, socks + 3, sizeof(socks) - 3, wire);
+        fake_mono_ms += 17;
+        ngx_stub_udp_deliver(f.down, wire, len);
+        check_int("udp tp connect dialed", ngx_stub_connect_count, 1);
+        up = ngx_stub_last_upstream();
+        check_true("udp tp upstream exists", up != NULL);
+        dp_complete_connect(&f);
+
+        /* Client protocol 10 enables server low-entropy replies. */
+        size_t up_before = up->send_len;
+        len = tp_udp_client_wire(&f, 71, 10, 3, 1, 1, le_in, (sizeof(le_in) - 1), wire);
+        fake_mono_ms += 17;
+        ngx_stub_udp_deliver(f.down, wire, len);
+        check_int("udp tp client LE input forwarded plaintext",
+                   (long)up->send_len - (long)up_before, (long)(sizeof(le_in) - 1));
+        if (up->send_len >= up_before + (sizeof(le_in) - 1)) {
+            check_mem("udp tp client LE input content matches",
+                      up->send_q + up_before, le_in, (sizeof(le_in) - 1));
+        }
+
+        /* Upstream -> client low-entropy protocol 11 datagrams. */
+        before = f.down->datagram_count;
+        ngx_stub_conn_feed(up, expected_body, sizeof(expected_body));
+        up->rev.handler(&up->rev);
+        ngx_stub_drain_posted();
+        check_true("udp tp server emitted datagrams after upstream data",
+                   f.down->datagram_count > before);
+        for (size_t idx = before; idx < f.down->datagram_count; idx++) {
+            memset(&seg, 0, sizeof(seg));
+            if (udp_decode(f.down, idx, &seg) != 0) {
+                check_true("udp tp decode emitted datagram failed", 0);
+                continue;
+            }
+            if (seg.protocol == 11) {
+                const uint8_t *raw = f.down->send_q + f.down->datagram_offset[idx];
+                check_int("udp tp protocol 11 LE mode", seg.low_entropy_mode, 1);
+                check_int("udp tp protocol 11 rotation", seg.low_entropy_mask_rotation, 16);
+                check_int("udp tp protocol 11 meta decrypt",
+                          tp_udp_datagram_meta(f.down, idx, key_cipher.key, meta), 0);
+                check_int("udp tp protocol 11 prefix_len=0", meta[21], 0);
+                check_int("udp tp protocol 11 suffix_len=0", meta[24], 0);
+                if (a == 1) {
+                    check_mem("udp tp apply_to_all_udp=on applies prefix to later packet",
+                              raw, prefix12, 12);
+                } else {
+                    check_true("udp tp apply_to_all_udp=off leaves later nonce random",
+                               memcmp(raw, prefix12, 12) != 0);
+                }
+                if (total_le + seg.payload_len <= 4096) {
+                    memcpy(collected + total_le, seg.payload, seg.payload_len);
+                }
+                total_le += seg.payload_len;
+                le_segments++;
+            }
+            free(seg.payload);
+        }
+        check_true("udp tp received protocol 11 data segments", le_segments >= 1);
+        check_int("udp tp reassembled LE bytes equal upstream body",
+                   total_le, sizeof(expected_body));
+        if (total_le == sizeof(expected_body)) {
+            check_mem("udp tp reassembled LE payload matches upstream body",
+                      collected, expected_body, sizeof(expected_body));
+        }
+
+        mieru_cipher_clean(&key_cipher);
+        free(collected);
+        dp_fxt_destroy(&f);
+    }
+}
+
+
+static void test_tp_udp_mtu_boundaries_consistency(void)
+{
+    static const struct {
+        int mtu;
+        int le_on;
+        int expected_ok;
+    } cases[] = {
+        {88, 0, 0}, {88, 1, 0},
+        {89, 0, 1}, {89, 1, 0},
+        {95, 0, 1}, {95, 1, 0},
+        {96, 0, 1}, {96, 1, 1}
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        conf_fxt_t f;
+        char mtu_str[16];
+        conf_fxt_init(&f);
+        conf_directive(&f, f.conf, "mieru", "on", NULL);
+        conf_directive(&f, f.conf, "mieru_user", "name=a", "password=b");
+        conf_directive(&f, f.main_conf, "mieru_replay_shm_size", "1m", NULL);
+        snprintf(mtu_str, sizeof(mtu_str), "%d", cases[i].mtu);
+        conf_directive(&f, f.conf, "mieru_mtu", mtu_str, NULL);
+        if (cases[i].le_on) {
+            conf_t1(&f, f.conf, "mieru_traffic_pattern_low_entropy", "mode=32");
+        }
+        check_true("mtu boundary merge ok", conf_merge(&f) == NGX_CONF_OK);
+        udp_config_listen(&f, SOCK_DGRAM);
+        ngx_stub_log_clear();
+        if (cases[i].expected_ok) {
+            check_int("mtu boundary config phase accepts",
+                      conf_postconfiguration(&f, NULL), NGX_OK);
+            ngx_stub_log_clear();
+            check_int("mtu boundary init_process agrees OK",
+                      ngx_stream_mieru_module.init_process(&f.cycle), NGX_OK);
+            ngx_stream_mieru_module.exit_process(&f.cycle);
+        } else {
+            check_int("mtu boundary config phase rejects via gate",
+                      conf_postconfiguration(&f, NULL), NGX_ERROR);
+            check_int("mtu boundary gate rejection is EMERG",
+                      ngx_stub_last_log_level, NGX_LOG_EMERG);
+            check_true("mtu boundary rejected before worker init (udp worker absent)",
+                       ((ngx_stream_mieru_main_conf_t *)f.main_conf)->udp_worker == NULL);
+        }
+        conf_fxt_destroy(&f);
+    }
+}
+
 int main(void) {
     test_quota_rejected_socks_tail();
     test_egress_config();
@@ -4982,6 +6258,14 @@ int main(void) {
     test_udp_gate_order();
     test_udp_gate();
     test_udp_data_and_timers();
+    test_tp_directive_shapes_and_defaults();
+    test_tp_scalar_and_flag_directives();
+    test_tp_kv_directives_and_encoded();
+    test_tp_cross_level_merge_and_mutex_scope();
+    test_tp_udp_gate_and_reload();
+    test_tp_udp_mtu_boundaries_consistency();
+    test_tp_tcp_glue_e2e();
+    test_tp_udp_glue_e2e();
     test_udp_off_and_errors();
     test_udp_backpressure_and_cleanup();
     test_udp_binding_and_multiple_sessions();

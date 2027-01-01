@@ -32,9 +32,7 @@ static uint32_t load_u32be(const uint8_t *p) {
            ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
-int mieru_fixed_int_v(int n, const char *hint) {
-    static const uint8_t separator = (uint8_t)' ';
-    static const char version[] = MIERU_FIXED_INT_VERSION;
+int mieru_fixed_int(int n, const char *hint) {
     mieru_sha256_ctx_t ctx;
     uint8_t digest[MIERU_SHA256_LEN];
     uint32_t value;
@@ -47,21 +45,54 @@ int mieru_fixed_int_v(int n, const char *hint) {
     }
     mieru_sha256_init(&ctx);
     mieru_sha256_update(&ctx, (const uint8_t *)hint, strlen(hint));
+    mieru_sha256_final(&ctx, digest);
+    digest[0] &= UINT8_C(0x7f);
+    value = load_u32be(digest);
+    memset(digest, 0, sizeof(digest));
+    return (int)(value % (uint32_t)n);
+}
+
+int mieru_fixed_int_v_ver(int n, const char *hint, const char *version) {
+    static const uint8_t separator = (uint8_t)' ';
+    mieru_sha256_ctx_t ctx;
+    uint8_t digest[MIERU_SHA256_LEN];
+    uint32_t value;
+
+    if (n <= 0) {
+        return 0;
+    }
+    if (hint == NULL) {
+        hint = "";
+    }
+    if (version == NULL) {
+        version = "";
+    }
+    mieru_sha256_init(&ctx);
+    mieru_sha256_update(&ctx, (const uint8_t *)hint, strlen(hint));
     mieru_sha256_update(&ctx, &separator, 1);
     mieru_sha256_update(&ctx, (const uint8_t *)version, strlen(version));
     mieru_sha256_final(&ctx, digest);
     digest[0] &= UINT8_C(0x7f);
     value = load_u32be(digest);
+    memset(digest, 0, sizeof(digest));
     return (int)(value % (uint32_t)n);
 }
 
-int mieru_fixed_int_vh(int n) {
+int mieru_fixed_int_v(int n, const char *hint) {
+    return mieru_fixed_int_v_ver(n, hint, MIERU_FIXED_INT_VERSION);
+}
+
+int mieru_fixed_int_vh_ver(int n, const char *version) {
     char hostname[MIERU_HOSTNAME_BUFFER_LEN] = {0};
 
     if (gethostname(hostname, sizeof(hostname)) != 0) {
         hostname[0] = '\0';
     }
-    return mieru_fixed_int_v(n, hostname);
+    return mieru_fixed_int_v_ver(n, hostname, version);
+}
+
+int mieru_fixed_int_vh(int n) {
+    return mieru_fixed_int_vh_ver(n, MIERU_FIXED_INT_VERSION);
 }
 
 static uint64_t load_u64be(const uint8_t *p) {

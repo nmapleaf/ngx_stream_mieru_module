@@ -89,6 +89,7 @@ ngx_stream_mieru_udp_gate(ngx_conf_t *cf)
     ngx_stream_conf_addr_t *addrs;
     ngx_stream_core_srv_conf_t **servers;
     ngx_stream_mieru_main_conf_t *main;
+    ngx_stream_mieru_srv_conf_t *conf;
     ngx_uint_t i, j, k;
     int enabled = 0;
 
@@ -130,6 +131,32 @@ ngx_stream_mieru_udp_gate(ngx_conf_t *cf)
         {
             ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
                           "mieru UDP with multiple workers requires listen ... udp reuseport");
+            return NGX_ERROR;
+        }
+    }
+
+    /* 配置期拦截低熵模式无法装入 MTU 的组合，避免 -t 通过而 worker 启动失败。 */
+    servers = cmcf->servers.elts;
+    for (i = 0; i < cmcf->servers.nelts; i++) {
+        if (servers[i] == NULL || servers[i]->ctx == NULL) {
+            continue;
+        }
+        conf = servers[i]->ctx->srv_conf[ngx_stream_mieru_module.ctx_index];
+        if (conf == NULL || !conf->enable || !conf->udp_listen) {
+            continue;
+        }
+        if (conf->mtu <= MIERU_PACKET_HEADER_LEN + MIERU_TAG_LEN) {
+            ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                          "mieru UDP MTU must be greater than packet overhead (88)");
+            return NGX_ERROR;
+        }
+        if (conf->traffic_pattern.enabled &&
+            conf->traffic_pattern.low_entropy_enabled &&
+            mieru_low_entropy_fragment_size((int) conf->mtu,
+                conf->traffic_pattern.low_entropy_mode) < 0)
+        {
+            ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
+                          "mieru low entropy traffic pattern mode cannot fit in MTU");
             return NGX_ERROR;
         }
     }
@@ -685,6 +712,16 @@ ngx_stream_mieru_udp_init(ngx_cycle_t *cycle)
         cfg.session.closed = ngx_stream_mieru_udp_closed;
         cfg.session.jitter_ms = ngx_stream_mieru_udp_jitter;
         cfg.session.ctx = rt;
+        cfg.traffic_pattern = conf->traffic_pattern;
+        if (conf->traffic_pattern.enabled &&
+            conf->traffic_pattern.low_entropy_enabled)
+        {
+            cfg.session.low_entropy_enabled = 1;
+            cfg.session.low_entropy_mode =
+                conf->traffic_pattern.low_entropy_mode;
+            cfg.session.low_entropy_mask_rotation =
+                conf->traffic_pattern.low_entropy_mask_rotation;
+        }
         rt->packet = mieru_packet_new(&cfg);
         if (rt->packet == NULL) {
             goto failed;

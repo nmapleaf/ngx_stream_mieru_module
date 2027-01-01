@@ -24,10 +24,12 @@ typedef struct packet_session {
     mieru_packet_addr_t remote;
     mieru_cipher_t block;
     int64_t last_rx_us;
+    uint8_t nonce_pattern_applied;
 } packet_session_t;
 
 struct mieru_packet {
     mieru_packet_config_t cfg;
+    mieru_traffic_pattern_t tp;
     packet_session_t *sessions[ID_BUCKETS];
     source_bucket_t cache[CACHE_BUCKETS];
     size_t count;
@@ -249,10 +251,14 @@ int mieru_packet_decode_seg(const mieru_cipher_t *block,
     return parse_segment(block, plain, wire, len, now_min, out);
 }
 
-static size_t max_padding(const mieru_packet_t *pk, size_t body, size_t existing)
+static size_t max_padding(const mieru_packet_t *pk, size_t body,
+                          size_t existing, size_t configured_max)
 {
     int64_t available = (int64_t)pk->cfg.mtu - (int64_t)body - 88 - (int64_t)existing;
-    return available <= 0 ? 0 : available > 255 ? 255 : (size_t)available;
+    size_t lim = available <= 0 ? 0 : available > 255 ? 255 : (size_t)available;
+    size_t cap = configured_max > MIERU_MAX_PADDING_LEN
+                     ? MIERU_MAX_PADDING_LEN : configured_max;
+    return lim < cap ? lim : cap;
 }
 
 ptrdiff_t mieru_packet_encode_seg(mieru_packet_t *pk,
@@ -261,18 +267,20 @@ ptrdiff_t mieru_packet_encode_seg(mieru_packet_t *pk,
     if (!pk || !seg || !out || (!seg->payload && seg->payload_len) ||
         seg->payload_len > MIERU_MAX_PAYLOAD ||
         (!low_entropy(seg->protocol) && seg->wire_payload_len != seg->payload_len)) return -1;
-    const mieru_cipher_t *block = seg->block;
-    if (!block) {
-        packet_session_t *e = lookup(pk, seg->session_id);
-        if (!e) return -1; /* R6: no retry queue; output failure closes session. */
-        block = &e->block;
-    }
+    packet_session_t *e = lookup(pk, seg->session_id);
+    const mieru_cipher_t *block = seg->block ? seg->block :
+                                  (e ? &e->block : NULL);
+    if (!block) return -1; /* R6: no retry queue; output failure closes session. */
+    size_t mid_max = pk->tp.enabled ? pk->tp.max_middle_padding_len :
+                                     MIERU_MAX_PADDING_LEN;
+    size_t end_max = pk->tp.enabled ? pk->tp.max_end_padding_len :
+                                     MIERU_MAX_PADDING_LEN;
     uint8_t meta[32], prefix[255], suffix[255];
     size_t p = 0, s, body = seg->payload_len;
     mieru_data_meta_t dm = {0};
     if (session_protocol(seg->protocol)) {
         if (body > MIERU_MAX_SESSION_OPEN_PAYLOAD) return -1;
-        s = mieru_padding_generate(suffix, max_padding(pk, body, 0),
+        s = mieru_padding_generate(suffix, max_padding(pk, body, 0, end_max),
                                   mieru_fixed_int_v(2, block->username) == 0);
         mieru_session_meta_t sm = {0};
         sm.protocol = seg->protocol;
@@ -303,8 +311,8 @@ ptrdiff_t mieru_packet_encode_seg(mieru_packet_t *pk,
             if (mieru_low_entropy_new_mask(dm.low_entropy_mode, &dm.le_mask)) return -1;
         }
         /* asciiPaddingOpts{} has no mandatory printable run: same v1 mapping. */
-        p = mieru_padding_generate(prefix, max_padding(pk, body, 0), 0);
-        s = mieru_padding_generate(suffix, max_padding(pk, body, p), 0);
+        p = mieru_padding_generate(prefix, max_padding(pk, body, 0, mid_max), 0);
+        s = mieru_padding_generate(suffix, max_padding(pk, body, p, end_max), 0);
         dm.prefix_len = (uint8_t)p;
         dm.suffix_len = (uint8_t)s;
         dm.payload_len = (uint16_t)body;
@@ -317,8 +325,12 @@ ptrdiff_t mieru_packet_encode_seg(mieru_packet_t *pk,
     if (!wire) return -1;
     mieru_cipher_t fresh = *block;
     fresh.has_implicit_nonce = 0; /* Encrypt emits a new random nonce every packet. */
+    fresh.stateless_nonce = 1;
+    fresh.traffic_pattern = &pk->tp;
+    fresh.nonce_pattern_applied = (e != NULL) ? e->nonce_pattern_applied : 0;
     size_t got = 0;
     int rc = mieru_cipher_encrypt(&fresh, meta, sizeof(meta), wire, &got);
+    uint8_t next_nonce_applied = fresh.nonce_pattern_applied;
     mieru_cipher_clean(&fresh);
     if (rc || got != 72) { free(wire); return -1; }
     memcpy(wire + 72, prefix, p);
@@ -340,6 +352,8 @@ ptrdiff_t mieru_packet_encode_seg(mieru_packet_t *pk,
     memcpy(wire + total - s, suffix, s);
     memcpy(out, wire, total);
     free(wire);
+    /* Commit session nonce-pattern state only after the whole packet succeeded. */
+    if (e != NULL) e->nonce_pattern_applied = next_nonce_applied;
     return (ptrdiff_t)total;
 }
 
@@ -379,12 +393,28 @@ mieru_packet_t *mieru_packet_new(const mieru_packet_config_t *cfg)
 {
     if (!cfg || cfg->mtu <= 88 || cfg->mtu > 65535 ||
         (cfg->users && cfg->users->n && !cfg->users->users)) return NULL;
-    if (cfg->session.low_entropy_enabled &&
+    if (cfg->traffic_pattern.enabled) {
+        if (mieru_traffic_pattern_validate_effective(&cfg->traffic_pattern)) return NULL;
+        if (cfg->traffic_pattern.low_entropy_enabled &&
+            mieru_low_entropy_fragment_size(cfg->mtu, cfg->traffic_pattern.low_entropy_mode) < 0)
+            return NULL;
+    } else if (cfg->session.low_entropy_enabled &&
         (mieru_low_entropy_fragment_size(cfg->mtu, cfg->session.low_entropy_mode) < 0 ||
          !(cfg->session.low_entropy_mask_rotation <= 15 ||
            cfg->session.low_entropy_mask_rotation % 16 == 0))) return NULL;
     mieru_packet_t *pk = calloc(1, sizeof(*pk));
-    if (pk) pk->cfg = *cfg;
+    if (!pk) return NULL;
+    pk->cfg = *cfg;
+    if (cfg->traffic_pattern.enabled) {
+        pk->tp = cfg->traffic_pattern;
+        /* traffic_pattern 是权威配置：无条件覆盖 session.low_entropy_*，
+         * 包括显式关闭低熵的分支，彻底屏蔽调用方旧字段残留。 */
+        pk->cfg.session.low_entropy_enabled = pk->tp.low_entropy_enabled;
+        pk->cfg.session.low_entropy_mode = pk->tp.low_entropy_mode;
+        pk->cfg.session.low_entropy_mask_rotation = pk->tp.low_entropy_mask_rotation;
+    } else {
+        mieru_traffic_pattern_init_default(&pk->tp);
+    }
     return pk;
 }
 

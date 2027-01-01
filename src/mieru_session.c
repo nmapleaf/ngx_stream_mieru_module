@@ -1,5 +1,6 @@
 /* Event-driven server session state for mieru v3.36 StreamTransport. */
 #include "mieru_session.h"
+#include "mieru_traffic_pattern.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -540,6 +541,34 @@ int mieru_session_upstream_result(mieru_session_t *s, uint8_t status_code,
     return MIERU_SESSION_OK;
 }
 
+int mieru_session_set_low_entropy(mieru_session_t *s, uint8_t enabled,
+                                  uint8_t mode, uint8_t mask_rotation) {
+    if (s == NULL) {
+        return MIERU_SESSION_ERR_INVALID;
+    }
+    if (enabled == 0) {
+        s->low_entropy_enabled = 0;
+        s->low_entropy_mode = 0;
+        s->low_entropy_mask_rotation = 0;
+        return MIERU_SESSION_OK;
+    }
+    if (mode == MIERU_LOW_ENTROPY_MODE_56) {
+        mode = MIERU_LOW_ENTROPY_MODE_48;
+    }
+    if (mode < MIERU_LOW_ENTROPY_MODE_32 ||
+        mode > MIERU_LOW_ENTROPY_MODE_48) {
+        return MIERU_SESSION_ERR_INVALID;
+    }
+    if (!(mask_rotation <= 15 ||
+          (mask_rotation <= 240 && mask_rotation % 16 == 0))) {
+        return MIERU_SESSION_ERR_INVALID;
+    }
+    s->low_entropy_enabled = 1;
+    s->low_entropy_mode = mode;
+    s->low_entropy_mask_rotation = mask_rotation;
+    return MIERU_SESSION_OK;
+}
+
 int mieru_session_handle_data(mieru_session_t *s,
                               const mieru_data_meta_t *meta,
                               const uint8_t *payload, size_t payload_len,
@@ -566,6 +595,9 @@ int mieru_session_handle_data(mieru_session_t *s,
     }
     if (s->state != MIERU_SESSION_ESTABLISHED || !s->open_received) {
         return session_fail(s, MIERU_SESSION_ERR_STATE);
+    }
+    if (low_entropy) {
+        s->client_use_low_entropy = 1;
     }
     return consume_client_bytes(s, payload, payload_len);
 }
@@ -645,6 +677,9 @@ int mieru_session_queue_upstream_data(mieru_session_t *s,
     size_t offset;
     uint32_t seq;
     uint16_t window_size;
+    int low_entropy;
+    size_t pdu_max;
+    size_t fragment_cap;
 
     (void)now_ms;
     if (s == NULL || (len != 0 && data == NULL)) {
@@ -659,15 +694,20 @@ int mieru_session_queue_upstream_data(mieru_session_t *s,
     if (len == 0) {
         return MIERU_SESSION_OK;
     }
-    if (max_fragment_payload == 0 ||
-        max_fragment_payload > MIERU_MAX_PAYLOAD) {
-        max_fragment_payload = MIERU_MAX_PAYLOAD;
+    low_entropy = s->low_entropy_enabled && s->client_use_low_entropy;
+    fragment_cap = (low_entropy &&
+                    s->low_entropy_mode == MIERU_LOW_ENTROPY_MODE_32)
+                       ? MIERU_MAX_PAYLOAD_LE32
+                       : MIERU_MAX_PAYLOAD;
+    pdu_max = fragment_cap;
+    if (max_fragment_payload == 0 || max_fragment_payload > fragment_cap) {
+        max_fragment_payload = fragment_cap;
     }
 
     remaining = len;
     while (remaining != 0) {
-        size_t pdu_len = remaining > MIERU_MAX_PAYLOAD
-                             ? MIERU_MAX_PAYLOAD
+        size_t pdu_len = remaining > pdu_max
+                             ? pdu_max
                              : remaining;
         size_t fragments = (pdu_len - 1) / max_fragment_payload + 1;
         if (fragments > UINT8_MAX + 1U ||
@@ -693,8 +733,8 @@ int mieru_session_queue_upstream_data(mieru_session_t *s,
         size_t fragments;
         size_t i;
 
-        if (pdu_len > MIERU_MAX_PAYLOAD) {
-            pdu_len = MIERU_MAX_PAYLOAD;
+        if (pdu_len > pdu_max) {
+            pdu_len = pdu_max;
         }
         fragments = (pdu_len - 1) / max_fragment_payload + 1;
         for (i = 0; i < fragments; i++) {
@@ -707,11 +747,19 @@ int mieru_session_queue_upstream_data(mieru_session_t *s,
             }
             fragment = (uint8_t)(fragments - i - 1);
             node = output_node_new(
-                MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT, s->id, seq,
-                0, fragment, data + offset + pdu_offset, part_len);
+                low_entropy
+                    ? MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT_LOW_ENTROPY
+                    : MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT,
+                s->id, seq, 0, fragment, data + offset + pdu_offset, part_len);
             if (node == NULL) {
                 output_chain_free(head);
                 return MIERU_SESSION_ERR_NOMEM;
+            }
+            if (low_entropy) {
+                node->value.low_entropy_mode = s->low_entropy_mode;
+                node->value.le_extracted_len = (uint16_t)part_len;
+                node->value.low_entropy_mask_rotation =
+                    s->low_entropy_mask_rotation;
             }
             node->value.unack_seq = 0;
             node->value.window_size = window_size;

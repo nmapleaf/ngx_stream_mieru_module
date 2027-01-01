@@ -69,6 +69,14 @@ typedef struct {
     mieru_egress_t *egress;
     ngx_flag_t udp_listen;
     ngx_stream_mieru_udp_t *udp;
+
+    /* mieru_traffic_pattern* 配置：raw 保存本级指令值（pool 分配、纯值无堆
+     * 指针），traffic_pattern 在 merge_srv_conf 中 resolve 为纯值生效结构。 */
+    ngx_flag_t traffic_pattern_enable; /* NGX_CONF_UNSET 默认；0=显式 off，1=显式 on */
+    ngx_uint_t tp_has_encoded;         /* 本级配置了 mieru_traffic_pattern_encoded */
+    ngx_uint_t tp_has_fine;            /* 本级配置了任一细粒度指令 */
+    mieru_traffic_pattern_raw_t traffic_pattern_raw;
+    mieru_traffic_pattern_t traffic_pattern;
 } ngx_stream_mieru_srv_conf_t;
 
 /* mieru_user 指令的一个用户：name 为用户名，password 为口令的

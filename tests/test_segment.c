@@ -764,6 +764,53 @@ static void test_padding_distribution(void) {
                    MIERU_MAX_PADDING_LEN);
 }
 
+
+static void test_fixed_int_and_zero_padding(void) {
+    /* Expected values cross-checked with Go rng.FixedInt. */
+    check_long("fixed_int abc (bit31 masked: 671 not 319)",
+               mieru_fixed_int(1000, "abc"), 671);
+    check_long("fixed_int empty hint", mieru_fixed_int(1000, ""), 962);
+    check_long("fixed_int NULL hint equals empty",
+               mieru_fixed_int(1000, NULL), 962);
+    check_long("fixed_int nonce.type hint",
+               mieru_fixed_int(1000, "42:nonce.type"), 856);
+    check_long("fixed_int nonce.minLen hint",
+               mieru_fixed_int(1000, "42:nonce.minLen"), 389);
+    check_long("fixed_int rotation hint",
+               mieru_fixed_int(1000, "42:lowEntropy.maskRotation"), 84);
+    check_long("fixed_int n=0 returns 0", mieru_fixed_int(0, "abc"), 0);
+    check_long("fixed_int n<0 returns 0", mieru_fixed_int(-7, "abc"), 0);
+    check_long("fixed_int n=1 always 0", mieru_fixed_int(1, "42:nonce.type"), 0);
+
+    int bounds_ok = 1;
+    for (int i = 0; i < 500; i++) {
+        char hint[32];
+        snprintf(hint, sizeof(hint), "hint-%d", i);
+        int v1 = mieru_fixed_int(31, hint);
+        int v2 = mieru_fixed_int(31, hint);
+        if (v1 < 0 || v1 >= 31 || v1 != v2) bounds_ok = 0;
+    }
+    check_true("fixed_int range [0,n) and deterministic", bounds_ok);
+
+    struct {
+        uint8_t pre[16];
+        uint8_t body[8];
+        uint8_t post[16];
+    } guard;
+    memset(&guard, 0xCC, sizeof(guard));
+    check_size("padding maxlen=0 prefer_ascii=0 returns 0",
+               mieru_padding_generate(guard.body, 0, 0), 0);
+    check_size("padding maxlen=0 prefer_ascii=1 returns 0",
+               mieru_padding_generate(guard.body, 0, 1), 0);
+    check_size("padding NULL maxlen=0 prefer_ascii=1",
+               mieru_padding_generate(NULL, 0, 1), 0);
+    int untouched = 1;
+    for (size_t i = 0; i < sizeof(guard); i++) {
+        if (((const uint8_t *)&guard)[i] != 0xCC) untouched = 0;
+    }
+    check_true("padding maxlen=0 writes zero bytes into canary buffer", untouched);
+}
+
 int main(void) {
     check_true("goldvec has at least 25 segment scenarios",
                goldvec_segment_scenario_count >= 25);
@@ -777,6 +824,7 @@ int main(void) {
     test_low_entropy_rejections();
     test_fixed_rng_vectors();
     test_padding_distribution();
+    test_fixed_int_and_zero_padding();
 
     if (failures != 0) {
         printf("%d segment test(s) failed\n", failures);

@@ -10,6 +10,7 @@
 
 #include "mieru_replay_shm.h"
 #include "mieru_session.h"
+#include "mieru_traffic_pattern.h"
 #include "mieru_user.h"
 
 #define MIERU_MUX_METADATA_WIRE_LEN       48U
@@ -68,6 +69,11 @@ mieru_mux_t *mieru_mux_new(mieru_user_table_t *users,
 void mieru_mux_free(mieru_mux_t *m);
 int mieru_mux_set_handler(mieru_mux_t *m,
                           const mieru_mux_handler_t *handler);
+/* Configure traffic pattern before any output has been serialized (i.e.
+ * before the send cipher is initialized). tp == NULL restores legacy default.
+ * Returns MIERU_MUX_ERR_STATE once output serialization has started. */
+int mieru_mux_set_traffic_pattern(mieru_mux_t *m,
+                                  const mieru_traffic_pattern_t *tp);
 
 /* Test/vector two-clock override. unix_sec is TIME_UTC wall time and is used
  * only for protocol timestamps/key windows. now_ms is monotonic time for
@@ -116,7 +122,8 @@ int mieru_mux_session_upstream_result(mieru_mux_t *m,
                                       uint32_t session_id,
                                       uint8_t status_code);
 
-/* Queue upstream plaintext, split it into <=32768-byte data segments, serialize
+/* Queue upstream plaintext, split into <=32768-byte data segments (<=32764
+ * when low-entropy mode 32 is active), serialize
  * all currently eligible output, then drain at most the input *outlen bytes.
  * data==NULL is valid only when len==0 and can be used as a drain operation. */
 int mieru_mux_session_write(mieru_mux_t *m, uint32_t session_id,

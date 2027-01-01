@@ -24,6 +24,7 @@ ngx_module_srcs="$ngx_addon_dir/src/ngx_stream_mieru_module.c \
                  $ngx_addon_dir/src/mieru_quota.c \
                  $ngx_addon_dir/src/mieru_quota_ngx.c \
                  $ngx_addon_dir/src/mieru_segment.c \
+                 $ngx_addon_dir/src/mieru_traffic_pattern.c \
                  $ngx_addon_dir/src/mieru_session.c \
                  $ngx_addon_dir/src/mieru_sha256.c \
                  $ngx_addon_dir/src/mieru_socks.c \

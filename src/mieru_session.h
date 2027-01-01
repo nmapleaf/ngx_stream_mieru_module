@@ -88,6 +88,10 @@ typedef struct {
     uint8_t status_code;
     uint8_t *payload;
     size_t payload_len;
+    /* Populated only for MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT_LOW_ENTROPY. */
+    uint8_t low_entropy_mode;
+    uint16_t le_extracted_len;
+    uint8_t low_entropy_mask_rotation;
 } mieru_session_output_t;
 
 /* One FIFO plaintext chunk.  Stream input does not reconstruct PDUs and does
@@ -135,7 +139,19 @@ struct mieru_session {
     int close_request_sent;
     int remote_close_seen;
     int upstream_close_notified;
+
+    uint8_t low_entropy_enabled;
+    uint8_t low_entropy_mode;
+    uint8_t low_entropy_mask_rotation;
+    int client_use_low_entropy;
 };
+
+/* Configure outbound low entropy. enabled == 0 disables and clears the send
+ * config. enabled != 0 requires mode in {1,2,3} (4 is normalized to 3) and a
+ * valid mask_rotation (<=15 or a multiple of 16 up to 240). On failure returns
+ * MIERU_SESSION_ERR_INVALID and leaves the session unchanged. */
+int mieru_session_set_low_entropy(mieru_session_t *s, uint8_t enabled,
+                                  uint8_t mode, uint8_t mask_rotation);
 
 /* id 0 is reserved by the protocol.  On success the state is OPENING and the
  * urgent-output, control-output, data-output, and receive FIFO queues are
@@ -180,7 +196,8 @@ int mieru_session_handle_close(mieru_session_t *s,
                                uint64_t now_ms);
 
 /* Queue plaintext read from the upstream.  Input is split into max-PDU chunks
- * (32768) and then into max_fragment_payload pieces; 0 selects 32768.  Sending
+ * (32768) and then into max_fragment_payload pieces; 0 selects 32768, or 32764
+ * per piece when low-entropy mode 32 is active and peer uses low entropy.  Sending
  * retains Go writeChunk's n-1..0 fragment countdown and snapshots the current
  * receive FIFO capacity into each data segment's window_size. */
 int mieru_session_queue_upstream_data(mieru_session_t *s,

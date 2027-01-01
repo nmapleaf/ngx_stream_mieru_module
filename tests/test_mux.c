@@ -1432,6 +1432,441 @@ static void test_invalid_socks_accounting(void) {
     }
 }
 
+
+static int read_server_segment(mieru_cipher_t *dec, const uint8_t *wire,
+                               size_t wire_len, size_t *offset,
+                               uint8_t *out_pt, size_t *out_pt_len,
+                               mieru_session_meta_t *out_sm,
+                               mieru_data_meta_t *out_dm) {
+    size_t meta_wire_len = dec->has_implicit_nonce
+                               ? MIERU_MUX_METADATA_WIRE_LEN
+                               : MIERU_MUX_FIRST_METADATA_WIRE_LEN;
+    uint8_t plain_meta[MIERU_METADATA_LEN];
+    size_t plain_meta_len = 0;
+    size_t wire_body, body_len;
+    uint32_t now_min = (uint32_t)(goldvec_stream_vector.unix_sec / 60U);
+    int is_le;
+
+    if (*offset > wire_len || meta_wire_len > wire_len - *offset) return -1;
+    if (mieru_cipher_decrypt(dec, wire + *offset, meta_wire_len,
+                             plain_meta, &plain_meta_len) != 0 ||
+        plain_meta_len != MIERU_METADATA_LEN) return -1;
+    *offset += meta_wire_len;
+
+    memset(out_sm, 0, sizeof(*out_sm));
+    memset(out_dm, 0, sizeof(*out_dm));
+    if (plain_meta[0] >= MIERU_PROTOCOL_OPEN_SESSION_REQUEST &&
+        plain_meta[0] <= MIERU_PROTOCOL_CLOSE_SESSION_RESPONSE) {
+        if (mieru_session_meta_unmarshal(plain_meta, now_min, out_sm) != 0)
+            return -1;
+        body_len = out_sm->payload_len;
+        wire_body = body_len ? body_len + MIERU_TAG_LEN : 0;
+        if (wire_body + out_sm->suffix_len > wire_len - *offset) return -1;
+        if (body_len) {
+            if (mieru_cipher_decrypt(dec, wire + *offset, wire_body,
+                                     out_pt, out_pt_len) != 0) return -1;
+        } else {
+            *out_pt_len = 0;
+        }
+        *offset += wire_body + out_sm->suffix_len;
+        return 0;
+    }
+    if (plain_meta[0] < MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER ||
+        plain_meta[0] > MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT_LOW_ENTROPY)
+        return -1;
+    if (mieru_data_meta_unmarshal(plain_meta, now_min, out_dm) != 0) return -1;
+    wire_body = out_dm->payload_len
+                    ? (size_t)out_dm->payload_len + MIERU_TAG_LEN
+                    : 0;
+    if ((size_t)out_dm->prefix_len + wire_body + out_dm->suffix_len >
+        wire_len - *offset) return -1;
+    *offset += out_dm->prefix_len;
+    is_le = out_dm->protocol == MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT_LOW_ENTROPY ||
+            out_dm->protocol == MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER_LOW_ENTROPY;
+    if (out_dm->payload_len) {
+        if (is_le) {
+            size_t decoded_len = 0, pt_len = 0;
+            size_t alloc_len = (size_t)out_dm->le_extracted_len + MIERU_TAG_LEN;
+            uint8_t *reconstructed = malloc(alloc_len);
+            int rc;
+            if (!reconstructed) return -1;
+            if (mieru_low_entropy_decode(out_dm, wire + *offset,
+                                         out_dm->payload_len, reconstructed,
+                                         &decoded_len) != 0 ||
+                decoded_len != out_dm->le_extracted_len) {
+                free(reconstructed);
+                return -1;
+            }
+            memcpy(reconstructed + decoded_len,
+                   wire + *offset + out_dm->payload_len, MIERU_TAG_LEN);
+            rc = mieru_cipher_decrypt(dec, reconstructed, alloc_len,
+                                      out_pt, &pt_len);
+            free(reconstructed);
+            if (rc != 0) return -1;
+            *out_pt_len = pt_len;
+        } else {
+            if (mieru_cipher_decrypt(dec, wire + *offset, wire_body,
+                                     out_pt, out_pt_len) != 0) return -1;
+        }
+    } else {
+        *out_pt_len = 0;
+    }
+    *offset += wire_body + out_dm->suffix_len;
+    return 0;
+}
+
+static void test_mux_traffic_pattern(void) {
+    static const uint32_t sid = UINT32_C(0x44556677);
+    static const uint8_t prefix12[12] = {
+        0xca, 0xfe, 0xba, 0xbe, 0x13, 0x37,
+        0x42, 0x99, 0x88, 0x77, 0x66, 0x55
+    };
+    static const uint8_t le_client_payload[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    fixture_t f;
+    mieru_traffic_pattern_t tp;
+    mieru_cipher_t client_send, server_recv;
+    uint8_t *in_wire = malloc(512 * 1024);
+    uint8_t *out_wire = malloc(1024 * 1024);
+    uint8_t *out_cap = malloc(1024 * 1024);
+    uint8_t *big = malloc(70000);
+    uint8_t *joined = malloc(70000);
+    uint8_t *seg_pt = malloc(MIERU_MAX_PAYLOAD + 64);
+    char label[96];
+    size_t in_len = 0, open_len = 0, drain_len, offset, total, seg_count;
+
+    check_true("tp mux buffers allocated",
+               in_wire && out_wire && out_cap && big && joined && seg_pt);
+    if (!in_wire || !out_wire || !out_cap || !big || !joined || !seg_pt) {
+        free(in_wire); free(out_wire); free(out_cap);
+        free(big); free(joined); free(seg_pt);
+        return;
+    }
+    for (size_t i = 0; i < 70000; i++) big[i] = (uint8_t)(i * 73u + 11u);
+
+    /* Sub-scenario 1: FIXED nonce + zero padding + LE mode 32 switch. */
+    check_long("tp mux fixture init", fixture_init(&f, 71), 0);
+    mieru_traffic_pattern_init_default(&tp);
+    tp.enabled = 1;
+    tp.nonce_type = MIERU_NONCE_TYPE_FIXED;
+    tp.nonce_n_fixed = 1;
+    tp.nonce_fixed[0].len = 12;
+    memcpy(tp.nonce_fixed[0].bytes, prefix12, 12);
+    tp.nonce_min_len = 12;
+    tp.nonce_max_len = 12;
+    tp.max_middle_padding_len = 0;
+    tp.max_end_padding_len = 0;
+    tp.low_entropy_enabled = 1;
+    tp.low_entropy_mode = 1;
+    tp.low_entropy_mask_rotation = 16;
+
+    check_long("mux_set_traffic_pattern NULL mux invalid",
+               mieru_mux_set_traffic_pattern(NULL, &tp), MIERU_MUX_ERR_INVALID);
+    tp.nonce_type = 9;
+    check_long("mux_set_traffic_pattern invalid nonce type rejected",
+               mieru_mux_set_traffic_pattern(f.mux, &tp), MIERU_MUX_ERR_INVALID);
+    tp.nonce_type = MIERU_NONCE_TYPE_FIXED;
+    check_long("mux_set_traffic_pattern valid",
+               mieru_mux_set_traffic_pattern(f.mux, &tp), MIERU_MUX_OK);
+    check_long("mux_set_traffic_pattern NULL restores default",
+               mieru_mux_set_traffic_pattern(f.mux, NULL), MIERU_MUX_OK);
+    check_long("mux_set_traffic_pattern reapply before send",
+               mieru_mux_set_traffic_pattern(f.mux, &tp), MIERU_MUX_OK);
+
+    check_long("tp client cipher init",
+               init_client_cipher(goldvec_stream_vector.unix_sec, &client_send), 0);
+    check_long("tp server recv cipher init",
+               init_client_cipher(goldvec_stream_vector.unix_sec, &server_recv), 0);
+    check_long("tp append client open",
+               append_session_segment(&client_send, goldvec_stream_vector.unix_sec,
+                                      MIERU_PROTOCOL_OPEN_SESSION_REQUEST, sid,
+                                      0, 0, goldvec_stream_vector.socks_request,
+                                      goldvec_stream_vector.socks_request_len,
+                                      in_wire, 512 * 1024, &in_len), 0);
+    open_len = in_len;
+    check_long("tp feed open", mieru_mux_input(f.mux, in_wire, open_len),
+               MIERU_MUX_OK);
+
+    drain_len = 1024 * 1024;
+    check_long("tp drain open response", mieru_mux_drain_output(f.mux, out_wire, &drain_len),
+               MIERU_MUX_OK);
+    offset = 0;
+    {
+        mieru_session_meta_t sm;
+        mieru_data_meta_t dm;
+        size_t pt_len = 0;
+        uint8_t want_hint[4];
+        check_long("tp decrypt open response",
+                   read_server_segment(&server_recv, out_wire, drain_len, &offset,
+                                       seg_pt, &pt_len, &sm, &dm), 0);
+        check_long("tp open response protocol", sm.protocol,
+                   MIERU_PROTOCOL_OPEN_SESSION_RESPONSE);
+        check_long("tp open response suffix_len==0 with end padding 0",
+                   sm.suffix_len, 0);
+        check_size("tp open response consumed entire wire", offset, drain_len);
+        check_bytes("tp server first nonce starts with FIXED prefix",
+                    out_wire, prefix12, 12);
+        mieru_cipher_nonce_user_hint(goldvec_stream_vector.username, out_wire, want_hint);
+        check_bytes("tp server first nonce hint after pattern",
+                    out_wire + MIERU_NONCE_LEN - 4, want_hint, 4);
+    }
+    check_long("tp dial result ok",
+               mieru_mux_session_upstream_result(f.mux, sid, MIERU_SESSION_STATUS_OK),
+               MIERU_MUX_OK);
+
+    /* Before client protocol 10: ordinary protocol 7 segments. */
+    {
+        size_t write_cap = 1024 * 1024;
+        check_long("tp pre-LE session_write",
+                   mieru_mux_session_write(f.mux, sid, big, 40000, out_cap, &write_cap),
+                   MIERU_MUX_OK);
+        offset = 0; total = 0; seg_count = 0;
+        while (offset < write_cap) {
+            mieru_session_meta_t sm;
+            mieru_data_meta_t dm;
+            size_t pt_len = 0, before_off = offset;
+            snprintf(label, sizeof(label), "tp pre-LE read seg %zu", seg_count);
+            if (read_server_segment(&server_recv, out_cap, write_cap, &offset,
+                                    seg_pt, &pt_len, &sm, &dm) != 0) {
+                check_long("tp pre-LE read_server_segment failed", 0, 1);
+                break;
+            }
+            if (offset <= before_off || offset > write_cap) {
+                check_long("tp pre-LE offset failed to advance strictly", 0, 1);
+                break;
+            }
+            check_long("tp pre-LE protocol is 7", dm.protocol, 7);
+            check_long("tp pre-LE prefix_len==0", dm.prefix_len, 0);
+            check_long("tp pre-LE suffix_len==0", dm.suffix_len, 0);
+            memcpy(joined + total, seg_pt, pt_len);
+            total += pt_len;
+            seg_count++;
+        }
+        check_long("tp pre-LE reassembled bytes", total, 40000);
+        check_true("tp pre-LE reassembled content", memcmp(joined, big, 40000) == 0);
+        check_long("mux_set_traffic_pattern after output is MIERU_MUX_ERR_STATE",
+                   mieru_mux_set_traffic_pattern(f.mux, &tp), MIERU_MUX_ERR_STATE);
+    }
+
+    /* Client sends protocol 10 -> server switches to protocol 11. */
+    in_len = 0;
+    check_long("tp append client LE protocol 10",
+               append_low_entropy_data_segment(&client_send,
+                                               goldvec_stream_vector.unix_sec,
+                                               sid, 1, le_client_payload,
+                                               sizeof(le_client_payload),
+                                               in_wire, 512 * 1024, &in_len), 0);
+    check_long("tp feed client protocol 10",
+               mieru_mux_input(f.mux, in_wire, in_len), MIERU_MUX_OK);
+    if (mieru_mux_pending_output_size(f.mux) > 0) {
+        size_t extra = 1024 * 1024;
+        check_long("drain any output after client LE",
+                   mieru_mux_drain_output(f.mux, out_wire, &extra), MIERU_MUX_OK);
+        offset = 0;
+        while (offset < extra) {
+            mieru_session_meta_t sm;
+            mieru_data_meta_t dm;
+            size_t pt_len = 0, before_off = offset;
+            if (read_server_segment(&server_recv, out_wire, extra, &offset,
+                                    seg_pt, &pt_len, &sm, &dm) != 0) {
+                check_long("unexpected non-decryptable extra output", 0, 1);
+                break;
+            }
+            if (offset <= before_off || offset > extra) {
+                check_long("extra output offset did not advance strictly", 0, 1);
+                break;
+            }
+        }
+    }
+
+    {
+        size_t write_cap = 1024 * 1024;
+        size_t le_count = 0;
+        check_long("tp post-LE session_write 70000",
+                   mieru_mux_session_write(f.mux, sid, big, 70000, out_cap, &write_cap),
+                   MIERU_MUX_OK);
+        offset = 0; total = 0;
+        while (offset < write_cap) {
+            mieru_session_meta_t sm;
+            mieru_data_meta_t dm;
+            size_t pt_len = 0, before_off = offset;
+            snprintf(label, sizeof(label), "tp LE32 read seg %zu", le_count);
+            if (read_server_segment(&server_recv, out_cap, write_cap, &offset,
+                                    seg_pt, &pt_len, &sm, &dm) != 0) {
+                check_long("tp LE32 read_server_segment failed", 0, 1);
+                break;
+            }
+            if (offset <= before_off || offset > write_cap) {
+                check_long("tp LE32 offset failed to advance strictly", 0, 1);
+                break;
+            }
+            check_long("tp post-LE protocol is 11", dm.protocol,
+                       MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT_LOW_ENTROPY);
+            check_long("tp LE32 mode is 1", dm.low_entropy_mode, 1);
+            check_long("tp LE32 rotation is 16", dm.le_mask_rotation, 16);
+            check_long("tp LE32 wire body len is 8-aligned multiple",
+                       dm.payload_len % 8, 0);
+            check_true("tp LE32 pt_len <= 32764 and dm.payload_len matches encode",
+                       pt_len > 0 && pt_len <= MIERU_MAX_PAYLOAD_LE32 &&
+                       dm.le_extracted_len == pt_len &&
+                       dm.payload_len == (pt_len + 3) / 4 * 8);
+            check_long("tp LE32 prefix_len==0", dm.prefix_len, 0);
+            check_long("tp LE32 suffix_len==0", dm.suffix_len, 0);
+            if (total + pt_len <= 70000) memcpy(joined + total, seg_pt, pt_len);
+            total += pt_len;
+            le_count++;
+        }
+        check_size("tp LE32 consumed all wire bytes", offset, write_cap);
+        check_long("tp LE32 reassembled total 70000", total, 70000);
+        check_long("tp LE32 70000 in mode 32 -> 3 wire segments", le_count, 3);
+        check_true("tp LE32 reassembled payload matches 70000 input",
+                   memcmp(joined, big, 70000) == 0);
+        check_size("tp LE32 no leftover pending wire",
+                   mieru_mux_pending_output_size(f.mux), 0);
+    }
+
+    mieru_cipher_clean(&client_send);
+    mieru_cipher_clean(&server_recv);
+    fixture_destroy(&f, 1);
+
+    /* Sub-scenario 2: non-LE PRINTABLE nonce + middle padding cap 5, end 0. */
+    check_long("tp3 fixture init", fixture_init(&f, 73), 0);
+    mieru_traffic_pattern_init_default(&tp);
+    tp.enabled = 1;
+    tp.nonce_type = MIERU_NONCE_TYPE_PRINTABLE;
+    tp.nonce_min_len = 10;
+    tp.nonce_max_len = 10;
+    tp.max_middle_padding_len = 5;
+    tp.max_end_padding_len = 0;
+    check_long("tp3 set traffic pattern",
+               mieru_mux_set_traffic_pattern(f.mux, &tp), MIERU_MUX_OK);
+    check_long("tp3 feed goldvec open",
+               mieru_mux_input(f.mux, goldvec_stream_vector.client_wire,
+                               goldvec_stream_vector.segment_lengths[0]),
+               MIERU_MUX_OK);
+    drain_len = 1024 * 1024;
+    check_long("tp3 drain open response",
+               mieru_mux_drain_output(f.mux, out_wire, &drain_len), MIERU_MUX_OK);
+    {
+        int printable3 = 1;
+        for (int i = 0; i < 10; i++)
+            if (out_wire[i] < 0x20 || out_wire[i] > 0x7E) printable3 = 0;
+        check_true("tp3 server first nonce 10-byte PRINTABLE prefix", printable3);
+    }
+    init_client_cipher(goldvec_stream_vector.unix_sec, &server_recv);
+    {
+        mieru_session_meta_t sm;
+        mieru_data_meta_t dm;
+        size_t off = 0, pt_len = 0;
+        check_long("tp3 decrypt open response",
+                   read_server_segment(&server_recv, out_wire, drain_len, &off,
+                                       seg_pt, &pt_len, &sm, &dm), 0);
+    }
+    check_long("tp3 dial result",
+               mieru_mux_session_upstream_result(
+                   f.mux, goldvec_stream_vector.session_id,
+                   MIERU_SESSION_STATUS_OK), MIERU_MUX_OK);
+    {
+        size_t write_cap = 1024 * 1024;
+        check_long("tp3 session_write 20000",
+                   mieru_mux_session_write(f.mux, goldvec_stream_vector.session_id,
+                                           big, 20000, out_cap, &write_cap),
+                   MIERU_MUX_OK);
+        size_t off = 0, total = 0, nseg = 0;
+        int padding_ok = 1;
+        while (off < write_cap) {
+            mieru_session_meta_t sm;
+            mieru_data_meta_t dm;
+            size_t pt_len = 0, before_off = off;
+            if (read_server_segment(&server_recv, out_cap, write_cap, &off,
+                                    seg_pt, &pt_len, &sm, &dm) != 0) {
+                padding_ok = 0;
+                break;
+            }
+            if (off <= before_off || off > write_cap) {
+                padding_ok = 0;
+                break;
+            }
+            if (dm.protocol != 7 || dm.prefix_len > 5 || dm.suffix_len != 0) {
+                padding_ok = 0;
+            }
+            memcpy(joined + total, seg_pt, pt_len);
+            total += pt_len;
+            nseg++;
+        }
+        check_true("tp3 all data segments have prefix<=5, suffix==0 and decrypt",
+                   padding_ok && nseg > 0 && off == write_cap);
+        check_long("tp3 reassembled 20000 bytes", total, 20000);
+        check_true("tp3 reassembled matches input",
+                   memcmp(joined, big, 20000) == 0);
+    }
+    mieru_cipher_clean(&server_recv);
+    fixture_destroy(&f, 1);
+
+    free(in_wire); free(out_wire); free(out_cap);
+    free(big); free(joined); free(seg_pt);
+}
+
+
+typedef struct {
+    callback_log_t log; /* first member so make_handler callbacks see log */
+    mieru_traffic_pattern_t tp;
+    int rc;
+    int calls;
+} l1_ctx_t;
+
+static int l1_admit_reenter_tp(mieru_mux_t *m, uint32_t sid, void *ctx)
+{
+    l1_ctx_t *c = ctx;
+    (void)sid;
+    c->calls++;
+    c->rc = mieru_mux_set_traffic_pattern(m, &c->tp);
+    return 0;
+}
+
+static void test_mux_tp_set_state_guards(void)
+{
+    fixture_t f;
+    mieru_mux_handler_t h;
+    l1_ctx_t ctx;
+    mieru_traffic_pattern_t tp;
+    mieru_cipher_t cipher;
+    uint8_t wire[512];
+    size_t wire_len = 0;
+    const uint32_t sid = UINT32_C(0x10203040);
+
+    mieru_traffic_pattern_init_default(&tp);
+    tp.enabled = 1;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.tp = tp;
+    ctx.rc = 999;
+
+    check_long("L1 fixture init", fixture_init(&f, 101), 0);
+    ctx.log = f.log;
+    h = make_handler(&ctx.log);
+    h.on_admit_session = l1_admit_reenter_tp;
+    h.ctx = &ctx;
+    check_long("L1 set handler with on_admit_session",
+               mieru_mux_set_handler(f.mux, &h), MIERU_MUX_OK);
+
+    check_long("L1 client cipher init",
+               init_client_cipher(goldvec_stream_vector.unix_sec, &cipher), 0);
+    check_long("L1 append open",
+               append_session_segment(&cipher, goldvec_stream_vector.unix_sec,
+                                      MIERU_PROTOCOL_OPEN_SESSION_REQUEST, sid,
+                                      0, 0, goldvec_stream_vector.socks_request,
+                                      goldvec_stream_vector.socks_request_len,
+                                      wire, sizeof(wire), &wire_len), 0);
+    mieru_cipher_clean(&cipher);
+    check_long("L1 input open with admission callback",
+               mieru_mux_input(f.mux, wire, wire_len), MIERU_MUX_OK);
+    check_long("L1 on_admit_session called once", ctx.calls, 1);
+    check_long("L1 reentrant set_traffic_pattern in on_admit_session returns ERR_STATE",
+               ctx.rc, MIERU_MUX_ERR_STATE);
+    check_long("L1 set_traffic_pattern after session exists returns ERR_STATE",
+               mieru_mux_set_traffic_pattern(f.mux, &tp), MIERU_MUX_ERR_STATE);
+    fixture_destroy(&f, 1);
+}
+
 int main(int argc, char **argv) {
     test_invalid_socks_accounting();
     if (argc == 3 && strcmp(argv[1], "--emit-server-wire") == 0) {
@@ -1450,6 +1885,8 @@ int main(int argc, char **argv) {
     test_payload_limit_and_unknown_session_close();
     test_connection_output_nonce_and_fifo_order();
     test_open_response_dial_order_and_silent_error();
+    test_mux_traffic_pattern();
+    test_mux_tp_set_state_guards();
 
     if (failures != 0) {
         printf("%d mux test(s) failed\n", failures);

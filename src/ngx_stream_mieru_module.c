@@ -53,6 +53,18 @@ static char *ngx_stream_mieru_egress_deny(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_stream_mieru_egress_default(ngx_conf_t *cf,
     ngx_command_t *cmd, void *conf);
+static char *ngx_stream_mieru_tp_seed(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
+static char *ngx_stream_mieru_tp_unlock_all(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
+static char *ngx_stream_mieru_tp_nonce(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
+static char *ngx_stream_mieru_tp_padding(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
+static char *ngx_stream_mieru_tp_low_entropy(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
+static char *ngx_stream_mieru_tp_encoded(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
 static void ngx_stream_mieru_srv_conf_cleanup(void *data);
 static ngx_int_t ngx_stream_mieru_postconfiguration(ngx_conf_t *cf);
 static ngx_int_t ngx_stream_mieru_replay_zone_init(ngx_shm_zone_t *zone,
@@ -147,6 +159,55 @@ static ngx_command_t ngx_stream_mieru_commands[] = {
     { ngx_string("mieru_egress_default"),
       NGX_STREAM_SRV_CONF|NGX_CONF_TAKE1,
       ngx_stream_mieru_egress_default,
+      NGX_STREAM_SRV_CONF_OFFSET,
+      0,
+      NULL },
+
+    { ngx_string("mieru_traffic_pattern"),
+      NGX_STREAM_MAIN_CONF|NGX_STREAM_SRV_CONF|NGX_CONF_FLAG,
+      ngx_conf_set_flag_slot,
+      NGX_STREAM_SRV_CONF_OFFSET,
+      offsetof(ngx_stream_mieru_srv_conf_t, traffic_pattern_enable),
+      NULL },
+
+    { ngx_string("mieru_traffic_pattern_seed"),
+      NGX_STREAM_MAIN_CONF|NGX_STREAM_SRV_CONF|NGX_CONF_TAKE1,
+      ngx_stream_mieru_tp_seed,
+      NGX_STREAM_SRV_CONF_OFFSET,
+      0,
+      NULL },
+
+    { ngx_string("mieru_traffic_pattern_unlock_all"),
+      NGX_STREAM_MAIN_CONF|NGX_STREAM_SRV_CONF|NGX_CONF_TAKE1,
+      ngx_stream_mieru_tp_unlock_all,
+      NGX_STREAM_SRV_CONF_OFFSET,
+      0,
+      NULL },
+
+    { ngx_string("mieru_traffic_pattern_nonce"),
+      NGX_STREAM_MAIN_CONF|NGX_STREAM_SRV_CONF|NGX_CONF_1MORE,
+      ngx_stream_mieru_tp_nonce,
+      NGX_STREAM_SRV_CONF_OFFSET,
+      0,
+      NULL },
+
+    { ngx_string("mieru_traffic_pattern_padding"),
+      NGX_STREAM_MAIN_CONF|NGX_STREAM_SRV_CONF|NGX_CONF_1MORE,
+      ngx_stream_mieru_tp_padding,
+      NGX_STREAM_SRV_CONF_OFFSET,
+      0,
+      NULL },
+
+    { ngx_string("mieru_traffic_pattern_low_entropy"),
+      NGX_STREAM_MAIN_CONF|NGX_STREAM_SRV_CONF|NGX_CONF_1MORE,
+      ngx_stream_mieru_tp_low_entropy,
+      NGX_STREAM_SRV_CONF_OFFSET,
+      0,
+      NULL },
+
+    { ngx_string("mieru_traffic_pattern_encoded"),
+      NGX_STREAM_MAIN_CONF|NGX_STREAM_SRV_CONF|NGX_CONF_TAKE1,
+      ngx_stream_mieru_tp_encoded,
       NGX_STREAM_SRV_CONF_OFFSET,
       0,
       NULL },
@@ -246,6 +307,8 @@ ngx_stream_mieru_create_srv_conf(ngx_conf_t *cf)
     conf->egress_deny = NULL;
     conf->user_table = NULL;
     conf->egress = NULL;
+    conf->traffic_pattern_enable = NGX_CONF_UNSET;
+    mieru_traffic_pattern_init_default(&conf->traffic_pattern);
     return conf;
 }
 
@@ -509,6 +572,522 @@ ngx_stream_mieru_egress_default(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     return NGX_CONF_OK;
 }
 
+/* mieru_traffic_pattern* 参数解析辅助：严格按长度匹配，不依赖 NUL 结尾。 */
+static int
+ngx_stream_mieru_tp_str_eq(const ngx_str_t *s, const char *lit)
+{
+    size_t n = strlen(lit);
+    return s != NULL && s->len == n && memcmp(s->data, lit, n) == 0;
+}
+
+/* arg 形如 "key=value" 时返回 1 并输出 value 切片（允许空 value，由调用方按
+ * 键决定空值是否合法）；无 "=" 或不匹配 key 返回 0。 */
+static int
+ngx_stream_mieru_tp_kv(const ngx_str_t *arg, const char *key, ngx_str_t *val)
+{
+    size_t klen = strlen(key);
+
+    if (arg == NULL || arg->data == NULL || arg->len <= klen ||
+        memcmp(arg->data, key, klen) != 0 || arg->data[klen] != '=')
+    {
+        return 0;
+    }
+    val->data = arg->data + klen + 1;
+    val->len = arg->len - klen - 1;
+    return 1;
+}
+
+/* 严格十进制 int32（允许 '-' 负号，拒绝 '+'、空白、前导/尾随非数字及越界）。 */
+static int
+ngx_stream_mieru_tp_parse_i32(const ngx_str_t *s, int32_t *out)
+{
+    uint32_t acc = 0, limit;
+    int neg = 0;
+    size_t i = 0;
+
+    if (s == NULL || s->data == NULL || s->len == 0) {
+        return -1;
+    }
+    if (s->data[0] == '-') {
+        neg = 1;
+        i = 1;
+        if (i == s->len) {
+            return -1;
+        }
+    }
+    limit = neg ? UINT32_C(2147483648) : UINT32_C(2147483647);
+    for (; i < s->len; i++) {
+        uint8_t c = s->data[i];
+        if (c < '0' || c > '9') {
+            return -1;
+        }
+        if (acc > (limit - (uint32_t)(c - '0')) / 10u) {
+            return -1;
+        }
+        acc = acc * 10u + (uint32_t)(c - '0');
+    }
+    if (acc > limit) {
+        return -1;
+    }
+    *out = neg ? (int32_t)(-(int64_t)acc) : (int32_t)acc;
+    return 0;
+}
+
+/* 非负十进制整数，范围 [0, max_val]。 */
+static int
+ngx_stream_mieru_tp_parse_range(const ngx_str_t *s, int max_val, int *out)
+{
+    uint32_t acc = 0, limit = (uint32_t)max_val;
+    size_t i;
+
+    if (s == NULL || s->data == NULL || s->len == 0) {
+        return -1;
+    }
+    for (i = 0; i < s->len; i++) {
+        uint8_t c = s->data[i];
+        if (c < '0' || c > '9') {
+            return -1;
+        }
+        if (acc > (limit - (uint32_t)(c - '0')) / 10u) {
+            return -1;
+        }
+        acc = acc * 10u + (uint32_t)(c - '0');
+    }
+    if (acc > limit) {
+        return -1;
+    }
+    *out = (int)acc;
+    return 0;
+}
+
+static int
+ngx_stream_mieru_tp_fine_blocked(ngx_conf_t *cf,
+    ngx_stream_mieru_srv_conf_t *mscf)
+{
+    (void) cf; /* stub 日志宏不求值 cf */
+    if (mscf->tp_has_encoded) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "fine-grained mieru_traffic_pattern_* directives "
+                           "cannot be combined with "
+                           "mieru_traffic_pattern_encoded in the same context");
+        return 1;
+    }
+    return 0;
+}
+
+static char *
+ngx_stream_mieru_tp_seed(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_stream_mieru_srv_conf_t *mscf = conf;
+    ngx_str_t *value = cf->args->elts;
+    int32_t seed;
+
+    (void) cmd;
+    if (ngx_stream_mieru_tp_fine_blocked(cf, mscf)) {
+        return NGX_CONF_ERROR;
+    }
+    if (mscf->traffic_pattern_raw.has_seed) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "mieru_traffic_pattern_seed is duplicate");
+        return NGX_CONF_ERROR;
+    }
+    if (ngx_stream_mieru_tp_parse_i32(&value[1], &seed) != 0) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "mieru_traffic_pattern_seed: invalid int32 seed "
+                           "\"%V\"", &value[1]);
+        return NGX_CONF_ERROR;
+    }
+    mscf->traffic_pattern_raw.has_seed = 1;
+    mscf->traffic_pattern_raw.seed = seed;
+    mscf->tp_has_fine = 1;
+    return NGX_CONF_OK;
+}
+
+static char *
+ngx_stream_mieru_tp_unlock_all(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_stream_mieru_srv_conf_t *mscf = conf;
+    ngx_str_t *value = cf->args->elts;
+    int unlock;
+
+    (void) cmd;
+    if (ngx_stream_mieru_tp_fine_blocked(cf, mscf)) {
+        return NGX_CONF_ERROR;
+    }
+    if (mscf->traffic_pattern_raw.has_unlock_all) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "mieru_traffic_pattern_unlock_all is duplicate");
+        return NGX_CONF_ERROR;
+    }
+    if (ngx_stream_mieru_tp_str_eq(&value[1], "on")) {
+        unlock = 1;
+    } else if (ngx_stream_mieru_tp_str_eq(&value[1], "off")) {
+        unlock = 0;
+    } else {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "mieru_traffic_pattern_unlock_all: invalid value "
+                           "\"%V\", expect \"on\" or \"off\"", &value[1]);
+        return NGX_CONF_ERROR;
+    }
+    mscf->traffic_pattern_raw.has_unlock_all = 1;
+    mscf->traffic_pattern_raw.unlock_all = unlock;
+    mscf->tp_has_fine = 1;
+    return NGX_CONF_OK;
+}
+
+static char *
+ngx_stream_mieru_tp_nonce(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_stream_mieru_srv_conf_t *mscf = conf;
+    ngx_str_t *args = cf->args->elts;
+    ngx_uint_t i, nelts = cf->args->nelts;
+    mieru_traffic_pattern_raw_t tmp = mscf->traffic_pattern_raw;
+
+    (void) cmd;
+    if (ngx_stream_mieru_tp_fine_blocked(cf, mscf)) {
+        return NGX_CONF_ERROR;
+    }
+    for (i = 1; i < nelts; i++) {
+        ngx_str_t val;
+        int iv;
+
+        if (ngx_stream_mieru_tp_kv(&args[i], "type", &val)) {
+            if (tmp.nonce.has_type) {
+                goto duplicate;
+            }
+            if (ngx_stream_mieru_tp_str_eq(&val, "random")) {
+                tmp.nonce.type = MIERU_NONCE_TYPE_RANDOM;
+            } else if (ngx_stream_mieru_tp_str_eq(&val, "printable")) {
+                tmp.nonce.type = MIERU_NONCE_TYPE_PRINTABLE;
+            } else if (ngx_stream_mieru_tp_str_eq(&val, "printable_subset")) {
+                tmp.nonce.type = MIERU_NONCE_TYPE_PRINTABLE_SUBSET;
+            } else if (ngx_stream_mieru_tp_str_eq(&val, "fixed")) {
+                tmp.nonce.type = MIERU_NONCE_TYPE_FIXED;
+            } else {
+                goto bad_arg;
+            }
+            tmp.nonce.has_type = 1;
+        } else if (ngx_stream_mieru_tp_kv(&args[i], "apply_to_all_udp", &val)) {
+            if (tmp.nonce.has_apply_to_all_udp) {
+                goto duplicate;
+            }
+            if (ngx_stream_mieru_tp_str_eq(&val, "on")) {
+                tmp.nonce.apply_to_all_udp = 1;
+            } else if (ngx_stream_mieru_tp_str_eq(&val, "off")) {
+                tmp.nonce.apply_to_all_udp = 0;
+            } else {
+                goto bad_arg;
+            }
+            tmp.nonce.has_apply_to_all_udp = 1;
+        } else if (ngx_stream_mieru_tp_kv(&args[i], "min_len", &val)) {
+            if (tmp.nonce.has_min_len) {
+                goto duplicate;
+            }
+            if (ngx_stream_mieru_tp_parse_range(&val, 12, &iv) != 0) {
+                goto bad_arg;
+            }
+            tmp.nonce.has_min_len = 1;
+            tmp.nonce.min_len = iv;
+        } else if (ngx_stream_mieru_tp_kv(&args[i], "max_len", &val)) {
+            if (tmp.nonce.has_max_len) {
+                goto duplicate;
+            }
+            if (ngx_stream_mieru_tp_parse_range(&val, 12, &iv) != 0) {
+                goto bad_arg;
+            }
+            tmp.nonce.has_max_len = 1;
+            tmp.nonce.max_len = iv;
+        } else if (ngx_stream_mieru_tp_kv(&args[i], "hex", &val)) {
+            mieru_nonce_prefix_t prefix;
+
+            if (tmp.nonce.n_custom_prefixes >=
+                MIERU_TP_MAX_CUSTOM_HEX_ITEMS ||
+                mieru_nonce_pattern_decode_hex((const char *)val.data,
+                                               val.len, &prefix) != 0)
+            {
+                goto bad_arg;
+            }
+            tmp.nonce.custom_prefixes[tmp.nonce.n_custom_prefixes++] = prefix;
+        } else {
+            goto bad_arg;
+        }
+    }
+    mscf->traffic_pattern_raw = tmp;
+    mscf->tp_has_fine = 1;
+    return NGX_CONF_OK;
+
+duplicate:
+    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                       "mieru_traffic_pattern_nonce: duplicate parameter "
+                       "\"%V\"", &args[i]);
+    return NGX_CONF_ERROR;
+
+bad_arg:
+    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                       "mieru_traffic_pattern_nonce: invalid parameter "
+                       "\"%V\"", &args[i]);
+    return NGX_CONF_ERROR;
+}
+
+static char *
+ngx_stream_mieru_tp_padding(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_stream_mieru_srv_conf_t *mscf = conf;
+    ngx_str_t *args = cf->args->elts;
+    ngx_uint_t i, nelts = cf->args->nelts;
+    mieru_traffic_pattern_raw_t tmp = mscf->traffic_pattern_raw;
+
+    (void) cmd;
+    if (ngx_stream_mieru_tp_fine_blocked(cf, mscf)) {
+        return NGX_CONF_ERROR;
+    }
+    for (i = 1; i < nelts; i++) {
+        ngx_str_t val;
+        int iv;
+
+        if (ngx_stream_mieru_tp_kv(&args[i], "max_middle", &val)) {
+            if (tmp.padding.has_max_middle_len) {
+                goto duplicate;
+            }
+            if (ngx_stream_mieru_tp_parse_range(&val, 255, &iv) != 0) {
+                goto bad_arg;
+            }
+            tmp.padding.has_max_middle_len = 1;
+            tmp.padding.max_middle_len = iv;
+        } else if (ngx_stream_mieru_tp_kv(&args[i], "max_end", &val)) {
+            if (tmp.padding.has_max_end_len) {
+                goto duplicate;
+            }
+            if (ngx_stream_mieru_tp_parse_range(&val, 255, &iv) != 0) {
+                goto bad_arg;
+            }
+            tmp.padding.has_max_end_len = 1;
+            tmp.padding.max_end_len = iv;
+        } else {
+            goto bad_arg;
+        }
+    }
+    mscf->traffic_pattern_raw = tmp;
+    mscf->tp_has_fine = 1;
+    return NGX_CONF_OK;
+
+duplicate:
+    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                       "mieru_traffic_pattern_padding: duplicate parameter "
+                       "\"%V\"", &args[i]);
+    return NGX_CONF_ERROR;
+
+bad_arg:
+    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                       "mieru_traffic_pattern_padding: invalid parameter "
+                       "\"%V\"", &args[i]);
+    return NGX_CONF_ERROR;
+}
+
+static int
+ngx_stream_mieru_tp_parse_rotation(const ngx_str_t *val, uint8_t *out)
+{
+    ngx_str_t sub;
+    int n;
+
+    if (ngx_stream_mieru_tp_str_eq(val, "none")) {
+        *out = 0;
+        return 0;
+    }
+    if (val->len > 6 && memcmp(val->data, "right_", 6) == 0 &&
+        val->data[6] != '0')
+    {
+        sub.data = val->data + 6;
+        sub.len = val->len - 6;
+        if (ngx_stream_mieru_tp_parse_range(&sub, 15, &n) != 0 || n < 1) {
+            return -1;
+        }
+        *out = (uint8_t)n;
+        return 0;
+    }
+    if (val->len > 5 && memcmp(val->data, "left_", 5) == 0 &&
+        val->data[5] != '0')
+    {
+        sub.data = val->data + 5;
+        sub.len = val->len - 5;
+        if (ngx_stream_mieru_tp_parse_range(&sub, 15, &n) != 0 || n < 1) {
+            return -1;
+        }
+        *out = (uint8_t)(n * 16);
+        return 0;
+    }
+    return -1;
+}
+
+static char *
+ngx_stream_mieru_tp_low_entropy(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_stream_mieru_srv_conf_t *mscf = conf;
+    ngx_str_t *args = cf->args->elts;
+    ngx_uint_t i, nelts = cf->args->nelts;
+    mieru_traffic_pattern_raw_t tmp = mscf->traffic_pattern_raw;
+
+    (void) cmd;
+    if (ngx_stream_mieru_tp_fine_blocked(cf, mscf)) {
+        return NGX_CONF_ERROR;
+    }
+    for (i = 1; i < nelts; i++) {
+        ngx_str_t val;
+
+        if (ngx_stream_mieru_tp_kv(&args[i], "mode", &val)) {
+            if (tmp.low_entropy.has_mode) {
+                goto duplicate;
+            }
+            if (ngx_stream_mieru_tp_str_eq(&val, "off")) {
+                tmp.low_entropy.mode = MIERU_LOW_ENTROPY_MODE_OFF;
+            } else if (ngx_stream_mieru_tp_str_eq(&val, "32")) {
+                tmp.low_entropy.mode = MIERU_LOW_ENTROPY_MODE_32;
+            } else if (ngx_stream_mieru_tp_str_eq(&val, "40")) {
+                tmp.low_entropy.mode = MIERU_LOW_ENTROPY_MODE_40;
+            } else if (ngx_stream_mieru_tp_str_eq(&val, "48")) {
+                tmp.low_entropy.mode = MIERU_LOW_ENTROPY_MODE_48;
+            } else if (ngx_stream_mieru_tp_str_eq(&val, "56")) {
+                ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                                   "mieru_traffic_pattern_low_entropy: mode=56 "
+                                   "is deprecated and maps to mode=48");
+                tmp.low_entropy.mode = MIERU_LOW_ENTROPY_MODE_56;
+            } else if (ngx_stream_mieru_tp_str_eq(&val, "ascii")) {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                   "mieru_traffic_pattern_low_entropy: "
+                                   "LOW_ENTROPY_MODE_ASCII is not supported "
+                                   "in protocol v3");
+                return NGX_CONF_ERROR;
+            } else {
+                goto bad_arg;
+            }
+            tmp.low_entropy.has_mode = 1;
+        } else if (ngx_stream_mieru_tp_kv(&args[i], "mask_rotation", &val)) {
+            uint8_t rot;
+
+            if (tmp.low_entropy.has_mask_rotation) {
+                goto duplicate;
+            }
+            if (ngx_stream_mieru_tp_parse_rotation(&val, &rot) != 0) {
+                goto bad_arg;
+            }
+            tmp.low_entropy.has_mask_rotation = 1;
+            tmp.low_entropy.mask_rotation = rot;
+        } else {
+            goto bad_arg;
+        }
+    }
+    mscf->traffic_pattern_raw = tmp;
+    mscf->tp_has_fine = 1;
+    return NGX_CONF_OK;
+
+duplicate:
+    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                       "mieru_traffic_pattern_low_entropy: duplicate parameter "
+                       "\"%V\"", &args[i]);
+    return NGX_CONF_ERROR;
+
+bad_arg:
+    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                       "mieru_traffic_pattern_low_entropy: invalid parameter "
+                       "\"%V\"", &args[i]);
+    return NGX_CONF_ERROR;
+}
+
+static char *
+ngx_stream_mieru_tp_encoded(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_stream_mieru_srv_conf_t *mscf = conf;
+    ngx_str_t *value = cf->args->elts;
+    mieru_traffic_pattern_raw_t raw;
+    int tcp_frag_enabled = 0;
+    char errbuf[256];
+
+    (void) cmd;
+    if (mscf->tp_has_encoded) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "mieru_traffic_pattern_encoded is duplicate");
+        return NGX_CONF_ERROR;
+    }
+    if (mscf->tp_has_fine) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "mieru_traffic_pattern_encoded cannot be combined "
+                           "with fine-grained mieru_traffic_pattern_* "
+                           "directives in the same context");
+        return NGX_CONF_ERROR;
+    }
+    ngx_memzero(errbuf, sizeof(errbuf));
+    if (mieru_traffic_pattern_decode_base64((const char *)value[1].data,
+                                            value[1].len, &raw,
+                                            &tcp_frag_enabled, errbuf,
+                                            sizeof(errbuf)) != 0)
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "mieru_traffic_pattern_encoded: decode failed: %s",
+                           errbuf);
+        return NGX_CONF_ERROR;
+    }
+    if (tcp_frag_enabled) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0,
+                           "mieru_traffic_pattern_encoded: tcpFragment is not "
+                           "supported in this version and will be ignored");
+    }
+    mscf->traffic_pattern_raw = raw;
+    mscf->tp_has_encoded = 1;
+    return NGX_CONF_OK;
+}
+
+static void
+ngx_stream_mieru_tp_overlay_raw(mieru_traffic_pattern_raw_t *dst,
+    const mieru_traffic_pattern_raw_t *src)
+{
+    if (src->has_seed) {
+        dst->has_seed = 1;
+        dst->seed = src->seed;
+    }
+    if (src->has_unlock_all) {
+        dst->has_unlock_all = 1;
+        dst->unlock_all = src->unlock_all;
+    }
+    if (src->nonce.has_type) {
+        dst->nonce.has_type = 1;
+        dst->nonce.type = src->nonce.type;
+    }
+    if (src->nonce.has_apply_to_all_udp) {
+        dst->nonce.has_apply_to_all_udp = 1;
+        dst->nonce.apply_to_all_udp = src->nonce.apply_to_all_udp;
+    }
+    if (src->nonce.has_min_len) {
+        dst->nonce.has_min_len = 1;
+        dst->nonce.min_len = src->nonce.min_len;
+    }
+    if (src->nonce.has_max_len) {
+        dst->nonce.has_max_len = 1;
+        dst->nonce.max_len = src->nonce.max_len;
+    }
+    if (src->nonce.n_custom_prefixes > 0) {
+        dst->nonce.n_custom_prefixes = src->nonce.n_custom_prefixes;
+        ngx_memcpy(dst->nonce.custom_prefixes, src->nonce.custom_prefixes,
+                   src->nonce.n_custom_prefixes *
+                       sizeof(dst->nonce.custom_prefixes[0]));
+    }
+    if (src->padding.has_max_middle_len) {
+        dst->padding.has_max_middle_len = 1;
+        dst->padding.max_middle_len = src->padding.max_middle_len;
+    }
+    if (src->padding.has_max_end_len) {
+        dst->padding.has_max_end_len = 1;
+        dst->padding.max_end_len = src->padding.max_end_len;
+    }
+    if (src->low_entropy.has_mode) {
+        dst->low_entropy.has_mode = 1;
+        dst->low_entropy.mode = src->low_entropy.mode;
+    }
+    if (src->low_entropy.has_mask_rotation) {
+        dst->low_entropy.has_mask_rotation = 1;
+        dst->low_entropy.mask_rotation = src->low_entropy.mask_rotation;
+    }
+}
+
 /* merge 期构建的用户表/出口策略随配置周期销毁（reload 无泄漏）。 */
 static void
 ngx_stream_mieru_srv_conf_cleanup(void *data)
@@ -565,6 +1144,53 @@ ngx_stream_mieru_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                            "mieru_tcp_idle_timeout must be 0 or at least 60s");
         return NGX_CONF_ERROR;
+    }
+
+    /* traffic pattern：真实 nginx 只对 server 子级调用 merge_srv_conf，
+     * 不会预先 merge stream 级 prev，故必须直接按 prev 的原始指令标志判定
+     * 父级状态（prev->traffic_pattern.enabled 此时恒为默认 0）。 */
+    {
+        int parent_has_cfg = (prev->tp_has_encoded || prev->tp_has_fine);
+        int parent_enabled =
+            (prev->traffic_pattern_enable == 1) ||
+            (prev->traffic_pattern_enable == NGX_CONF_UNSET && parent_has_cfg);
+        int child_has_cfg = (conf->tp_has_encoded || conf->tp_has_fine);
+        int final_enabled;
+
+        if (conf->traffic_pattern_enable == 0) {
+            mieru_traffic_pattern_init_default(&conf->traffic_pattern);
+        } else {
+            final_enabled = (conf->traffic_pattern_enable == 1) ||
+                            child_has_cfg || parent_enabled;
+            if (!final_enabled) {
+                mieru_traffic_pattern_init_default(&conf->traffic_pattern);
+            } else {
+                mieru_traffic_pattern_raw_t merged_raw;
+                char tp_err[256];
+
+                ngx_memzero(&merged_raw, sizeof(merged_raw));
+                ngx_memzero(&tp_err, sizeof(tp_err));
+                if (conf->tp_has_encoded) {
+                    merged_raw = conf->traffic_pattern_raw;
+                } else {
+                    if (parent_enabled) {
+                        ngx_stream_mieru_tp_overlay_raw(
+                            &merged_raw, &prev->traffic_pattern_raw);
+                    }
+                    ngx_stream_mieru_tp_overlay_raw(
+                        &merged_raw, &conf->traffic_pattern_raw);
+                }
+                if (mieru_traffic_pattern_resolve(&merged_raw,
+                                                  &conf->traffic_pattern,
+                                                  tp_err, sizeof(tp_err)) != 0)
+                {
+                    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                                       "mieru traffic pattern invalid: %s",
+                                       tp_err);
+                    return NGX_CONF_ERROR;
+                }
+            }
+        }
     }
 
     if (conf->enable &&
@@ -1015,6 +1641,17 @@ ngx_stream_mieru_content_handler(ngx_stream_session_t *s)
     conn->mux = mieru_mux_new(mscf->user_table,
                               mscf->user_hint_mandatory, (uint16_t) mscf->mtu);
     if (conn->mux == NULL) {
+        free(conn->down_buf);
+        free(conn);
+        return NGX_ERROR;
+    }
+    if (mscf->traffic_pattern.enabled &&
+        mieru_mux_set_traffic_pattern(conn->mux,
+                                      &mscf->traffic_pattern) != MIERU_MUX_OK)
+    {
+        ngx_log_error(NGX_LOG_ERR, c->log, 0,
+                      "mieru: failed to apply traffic pattern to mux");
+        mieru_mux_free(conn->mux);
         free(conn->down_buf);
         free(conn);
         return NGX_ERROR;

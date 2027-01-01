@@ -13,6 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "mieru_key.h" /* MIERU_KEY_LEN */
+#include "mieru_traffic_pattern.h"
 
 #define MIERU_NONCE_LEN 24
 #define MIERU_TAG_LEN 16
@@ -25,6 +26,9 @@ typedef struct {
     uint8_t  implicit_nonce[MIERU_NONCE_LEN];
     int      has_implicit_nonce;   /* 0 = 下次加/解密先从数据里读 nonce */
     char     username[MIERU_MAX_USERNAME_LEN + 1];  /* 空串 = 不加 hint */
+    const mieru_traffic_pattern_t *traffic_pattern; /* 只读借用，默认 NULL */
+    uint8_t  stateless_nonce;       /* 1 = 每次加密生成并写出新随机 nonce */
+    uint8_t  nonce_pattern_applied; /* 是否已应用过一次 nonce 前缀改写 */
 } mieru_cipher_t;
 
 /* 初始化。返回 0 成功；-1：sodium_init() 失败，或 username 超过
@@ -61,5 +65,9 @@ void mieru_cipher_nonce_user_hint(const char *username, const uint8_t nonce_pref
                                   uint8_t hint[4]);
 /* 用后清零 key/nonce/username 等敏感材料（volatile，防编译器消除）。 */
 void mieru_cipher_clean(mieru_cipher_t *c);
+/* 设置出站 nonce 前缀改写配置（只读借用 tp，不拷贝；NULL 表示不改写）并
+ * 重置 nonce_pattern_applied = 0。c == NULL 时为空操作。 */
+void mieru_cipher_set_nonce_pattern(mieru_cipher_t *c,
+                                    const mieru_traffic_pattern_t *tp);
 
 #endif /* MIERU_CIPHER_H */

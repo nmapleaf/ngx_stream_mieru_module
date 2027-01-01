@@ -99,6 +99,14 @@ int mieru_low_entropy_new_mask(uint8_t mode, uint32_t *mask);
  * AppVersion 3.36.0. NULL hint is treated as the empty string. */
 int mieru_fixed_int_v(int n, const char *hint);
 int mieru_fixed_int_vh(int n);
+/* FixedIntV / FixedIntVH with an explicit AppVersion string instead of the
+ * compiled-in legacy MIERU_FIXED_INT_VERSION (traffic pattern uses 3.41.0). */
+int mieru_fixed_int_v_ver(int n, const char *hint, const char *version);
+int mieru_fixed_int_vh_ver(int n, const char *version);
+/* Upstream pkg/rng.FixedInt: SHA256(hint) (no version separator), first byte
+ * masked with 0x7F, big-endian uint32 mod n. n <= 0 returns 0; NULL hint is
+ * the empty string. */
+int mieru_fixed_int(int n, const char *hint);
 
 /* Generate 0..min(maxlen,255) bytes. prefer_ascii selects the upstream-style
  * ASCII strategy. Its minimum printable run is host/version-stable at

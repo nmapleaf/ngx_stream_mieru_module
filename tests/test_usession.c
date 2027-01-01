@@ -448,6 +448,123 @@ static void test_low_entropy(void)
     c.low_entropy_mode = 1; c.low_entropy_mask_rotation = 17;
     assert(!mieru_usession_new(42,1400,&c,0));
 }
+
+/* H2: small MTU (96/103) mode 32 with fragment=4 used to build 8192-fragment PDUs
+ * (uint8_t truncation and 8192 > 4096 permanent EAGAIN). Verify 256-fragment PDU
+ * cap, fragment countdown 0..255, full stream integrity, reordering receiver
+ * reassembly, and queue-drain retry after EAGAIN. */
+static void test_low_entropy_small_mtu_write(void)
+{
+    const int mtus[3] = {96, 103, 104};
+    const size_t total = 40000;
+    uint8_t *src = malloc(total), *rxbuf = malloc(total + 64);
+    assert(src && rxbuf);
+    for (size_t i = 0; i < total; i++) src[i] = (uint8_t)((i * 37u + 11u) & 0xFF);
+
+    for (int m = 0; m < 3; m++) {
+        int mtu = mtus[m];
+        int frag_bytes = mieru_low_entropy_fragment_size(mtu, 1);
+        assert(frag_bytes == (mtu == 104 ? 8 : 4));
+        mieru_usession_t *s = session(mtu, 0);
+        mieru_usession_t *r = session(mtu, 0);
+        s->config.low_entropy_enabled = 1;
+        s->config.low_entropy_mode = 1;
+        s->config.low_entropy_mask_rotation = 16;
+        r->config.low_entropy_enabled = 1;
+        r->config.low_entropy_mode = 1;
+        r->config.low_entropy_mask_rotation = 16;
+        input(s, incoming(10, 0, 1, 16, "x"), 1);
+        assert(s->client_use_low_entropy == 1);
+
+        size_t written = 0, popped_total = 0, rx_total = 0;
+        int next_expected_frag = -1;
+        int now = 10;
+
+        for (int iter = 0; iter < 2000 &&
+             (written < total || mieru_useg_len(s->send_queue) > 0); iter++) {
+            now += 1;
+            if (written < total) {
+                ptrdiff_t w = mieru_usession_write(s, src + written,
+                                                   total - written, now);
+                assert(w == MIERU_USESSION_EAGAIN || w > 0);
+                if (w > 0) written += (size_t)w;
+            }
+            /* Drain up to 512 fragments in seq order; check fragment run
+             * countdown and byte integrity. */
+            mieru_useg_node_t *batch[512];
+            size_t nb = 0;
+            while (nb < 512 && mieru_useg_len(s->send_queue) > 0) {
+                mieru_useg_node_t *n = mieru_useg_delete_min(s->send_queue);
+                assert(n != NULL);
+                assert(n->protocol == 11);
+                assert(n->payload_len > 0 && n->payload_len <= (size_t)frag_bytes);
+                assert(n->fragment <= 255);
+                if (next_expected_frag != -1) {
+                    assert(n->fragment == (uint8_t)next_expected_frag);
+                }
+                if (n->fragment == 0) next_expected_frag = -1;
+                else next_expected_frag = (int)n->fragment - 1;
+                assert(popped_total + n->payload_len <= total);
+                assert(memcmp(n->payload, src + popped_total, n->payload_len) == 0);
+                popped_total += n->payload_len;
+                batch[nb++] = n;
+            }
+            /* Feed receiver in reverse seq order (intra-batch reorder). */
+            for (size_t k = nb; k > 0; k--) {
+                mieru_useg_node_t view = *batch[k - 1];
+                view.protocol = MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER_LOW_ENTROPY;
+                assert(mieru_usession_input(r, &view, now) == 0);
+                mieru_useg_node_free(batch[k - 1]);
+            }
+            /* Read reassembled bytes from receiver. */
+            while (rx_total < total) {
+                ptrdiff_t rd = mieru_usession_read(r, rxbuf + rx_total,
+                                                   total - rx_total);
+                if (rd == MIERU_USESSION_EAGAIN) break;
+                assert(rd > 0);
+                rx_total += (size_t)rd;
+            }
+            if (mieru_useg_len(s->send_queue) == 0 && rx_total < total) {
+                /* Flush any remaining queued receiver nodes via read. */
+            }
+        }
+        /* Drain any receiver nodes still waiting if loop exited on guard. */
+        assert(written == total);
+        assert(popped_total == total);
+        assert(mieru_useg_len(s->send_queue) == 0);
+        assert(next_expected_frag == -1); /* last fragment of stream has fragment==0 */
+        assert(rx_total == total);
+        assert(memcmp(rxbuf, src, total) == 0);
+        assert(mieru_usession_state(s) != MIERU_USESSION_CLOSED);
+
+        /* Explicit EAGAIN on full queue then retry after partial drain. */
+        int saw_eagain = 0;
+        for (int k = 0; k < 200; k++) {
+            ptrdiff_t w = mieru_usession_write(s, src, total, 5000 + k);
+            if (w == MIERU_USESSION_EAGAIN) { saw_eagain = 1; break; }
+            assert(w > 0);
+        }
+        assert(saw_eagain);
+        assert(mieru_usession_state(s) != MIERU_USESSION_CLOSED);
+        size_t q_before = mieru_useg_len(s->send_queue);
+        assert(q_before > 0);
+        for (size_t d = 0; d < 256 && mieru_useg_len(s->send_queue) > 0; d++) {
+            mieru_useg_node_t *n = mieru_useg_delete_min(s->send_queue);
+            assert(n);
+            mieru_useg_node_free(n);
+        }
+        size_t max_chunk = (size_t)frag_bytes * 256U;
+        if (max_chunk > MIERU_MAX_PAYLOAD) max_chunk = MIERU_MAX_PAYLOAD;
+        ptrdiff_t retry_w = mieru_usession_write(s, src, max_chunk, 9999);
+        assert(retry_w == (ptrdiff_t)max_chunk);
+
+        mieru_usession_free(r);
+        mieru_usession_free(s);
+    }
+    free(src);
+    free(rxbuf);
+}
+
 static void test_mixed_loss_and_refresh(void)
 {
     mieru_usession_t *s = session(216,0);
@@ -862,7 +979,7 @@ int main(void)
     test_send(); test_retransmission(); test_early();
     test_negative_clock_early(); test_ack(); test_receive();
     test_full(); test_heartbeat(); test_lifecycle(); test_cubic_trace(); test_idle();
-    test_close_and_errors(); test_low_entropy(); test_mixed_loss_and_refresh();
+    test_close_and_errors(); test_low_entropy(); test_low_entropy_small_mtu_write(); test_mixed_loss_and_refresh();
     test_boundaries(); test_backoff_and_karn(); test_graceful_close_loss();
     test_close_stalls_and_retry_limit(); test_remote_close_disorder();
     test_remote_close_grace(); test_remote_close_full_queue();

@@ -18,7 +18,10 @@ shared replay protection, per-user traffic quotas, and egress policy control.
 - Per-user daily traffic quotas with shared-memory accounting.
 - Egress policy: private/loopback destination precheck, per-user overrides.
 - CIDR and domain-based egress deny rules with configurable default action.
-- Low-entropy payload decoding (client-to-server).
+- Low-entropy payload encoding and decoding in both directions (server
+  replies in low-entropy mode after the client sends low-entropy data).
+- Traffic pattern configuration (`nonce`, `padding`, `lowEntropy`) with
+  deterministic implicit generation from a seed or explicit base64 config.
 - User authentication with hashed credentials and optional user hint.
 - Nginx `reload` preserves replay cache and quota state.
 
@@ -84,6 +87,39 @@ stream {
 | `mieru_egress_default allow\|deny` | server | `allow` | Default egress action |
 | `mieru_allow_loopback_destination on\|off` | server | `off` | Allow loopback targets through precheck |
 | `mieru_tcp_idle_timeout <time>` | stream, server | `0` | Close idle TCP downstream connections; `0` disables, nonzero minimum `60s` |
+| `mieru_traffic_pattern on\|off` | stream, server | unset (`off`) | Enable or disable traffic pattern; `on` activates implicit generation from seed |
+| `mieru_traffic_pattern_seed <int32>` | stream, server | host-derived | Seed for deterministic implicit traffic pattern generation |
+| `mieru_traffic_pattern_unlock_all on\|off` | stream, server | `off` | Allow implicit generation to choose from the full option set |
+| `mieru_traffic_pattern_nonce type=random\|printable\|printable_subset\|fixed [apply_to_all_udp=on\|off] [min_len=N] [max_len=N] [hex=...]` | stream, server | — | Nonce prefix rewriting; `min_len`/`max_len` in `[0,12]`; `hex=` is repeatable up to 32 prefixes of at most 12 bytes |
+| `mieru_traffic_pattern_padding max_middle=N max_end=N` | stream, server | — | Middle and end padding length caps in `[0,255]` (`0` disables padding) |
+| `mieru_traffic_pattern_low_entropy mode=off\|32\|40\|48\|56 [mask_rotation=none\|right_1..15\|left_1..15]` | stream, server | — | Low-entropy mode and mask rotation (`mode=56` is deprecated and mapped to `48`; `mode=ascii` is rejected) |
+| `mieru_traffic_pattern_encoded <base64>` | stream, server | — | Base64-encoded `TrafficPattern` protobuf; overrides inherited fine-grained settings |
+
+All seven `mieru_traffic_pattern*` directives can appear in `stream` or
+`server` context. In a `server` block, fine-grained directives inherit from
+`stream` field by field, a server `encoded` directive replaces the parent
+configuration as a whole, and `mieru_traffic_pattern off` disables an
+inherited pattern. Within one scope, `mieru_traffic_pattern_encoded` and any
+fine-grained `mieru_traffic_pattern_{seed,unlock_all,nonce,padding,low_entropy}`
+directive are mutually exclusive.
+
+Traffic pattern example:
+
+```nginx
+stream {
+    server {
+        listen 9000;
+        mieru on;
+        mieru_user name=alice password=s3cret;
+        mieru_traffic_pattern on;
+        mieru_traffic_pattern_seed 42;
+        mieru_traffic_pattern_nonce type=printable min_len=4 max_len=8;
+        mieru_traffic_pattern_padding max_middle=0 max_end=16;
+        mieru_traffic_pattern_low_entropy mode=32 mask_rotation=left_2;
+        proxy_pass 127.0.0.1:8080;
+    }
+}
+```
 
 ## Client Configuration
 
@@ -109,7 +145,12 @@ Use the official Mieru client. For UDP underlay, add a UDP port binding:
 ## Limitations
 
 - SOCKS5 `CONNECT` only; no `UDP ASSOCIATE` or `BIND`.
-- Low-entropy encoding is supported for inbound (client-to-server) traffic only.
+- Traffic pattern `tcpFragment` (TCP packet fragmentation with sleeps) is not
+  supported yet: it is not exposed by the fine-grained directives, and a
+  `TrafficPattern` supplied via `mieru_traffic_pattern_encoded` with
+  `tcpFragment.enable=true` ignores it with a warning.
+- Low-entropy traffic pattern applies to `stream` data segments and low-entropy
+  UDP data after the client sends low-entropy data.
 - Quota counters are not persisted across process restarts (reload preserves them).
 - UDP session migration (NAT rebinding) terminates the session on a different worker.
 

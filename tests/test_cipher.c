@@ -7,6 +7,7 @@
 #include <sodium.h>
 #include "vectors/vectors.h"
 #include "../src/mieru_cipher.h"
+#include "../src/mieru_traffic_pattern.h"
 
 #include "vectors/cipher_vectors.c"
 
@@ -428,6 +429,334 @@ static void test_clean_zeroed(void) {
     check_bytes("clean all zero", (const uint8_t *)&c, zeros, sizeof(c));
 }
 
+
+static void check_true(const char *name, int condition) {
+    check_int(name, condition, 1);
+}
+
+static void test_nonce_pattern_tcp(void) {
+    static const char common64[] =
+        "WKYu29q87rl6ifoVgGGyiAN7JwYx8sgTSAebhHsySEeTfZKzWDOzhX6D1xneQlx0";
+    static const uint8_t prefix12[12] = {
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb
+    };
+    static const char *msgs[4] = { "", "short", "twelve-bytes", "a-longer-payload-for-implicit-nonce-check" };
+    mieru_traffic_pattern_t tp;
+    int types[3] = { MIERU_NONCE_TYPE_RANDOM, MIERU_NONCE_TYPE_PRINTABLE,
+                     MIERU_NONCE_TYPE_PRINTABLE_SUBSET };
+
+    for (size_t t = 0; t < 3; t++) {
+        mieru_cipher_t enc, dec;
+        uint8_t first_nonce[MIERU_NONCE_LEN];
+        char label[96];
+
+        mieru_traffic_pattern_init_default(&tp);
+        tp.enabled = 1;
+        tp.nonce_type = (uint8_t)types[t];
+        tp.nonce_min_len = 12;
+        tp.nonce_max_len = 12;
+
+        mieru_cipher_init_rc("alice", "tp tcp enc init", &enc);
+        mieru_cipher_init_rc("alice", "tp tcp dec init", &dec);
+        mieru_cipher_set_nonce_pattern(&enc, &tp);
+        check_true("set_nonce_pattern stores borrowed pointer and resets applied",
+                   enc.traffic_pattern == &tp && enc.nonce_pattern_applied == 0);
+
+        for (size_t s = 0; s < 4; s++) {
+            uint8_t wire[256], plain[256];
+            size_t wire_len = 0, pt_len = 0, mlen = strlen(msgs[s]);
+            snprintf(label, sizeof(label), "tcp pattern type=%d seg=%zu enc", types[t], s);
+            check_int(label, mieru_cipher_encrypt(&enc, (const uint8_t *)msgs[s],
+                                                 mlen, wire, &wire_len), 0);
+            snprintf(label, sizeof(label), "tcp pattern type=%d seg=%zu wire size", types[t], s);
+            check_size(label, wire_len, mlen + MIERU_TAG_LEN + (s == 0 ? MIERU_NONCE_LEN : 0));
+            snprintf(label, sizeof(label), "tcp pattern type=%d seg=%zu dec", types[t], s);
+            check_int(label, mieru_cipher_decrypt(&dec, wire, wire_len, plain, &pt_len), 0);
+            snprintf(label, sizeof(label), "tcp pattern type=%d seg=%zu pt", types[t], s);
+            check_true(label, pt_len == mlen && memcmp(plain, msgs[s], mlen) == 0);
+            if (s == 0) {
+                uint8_t want_hint[4];
+                memcpy(first_nonce, wire, MIERU_NONCE_LEN);
+                if (tp.nonce_type == MIERU_NONCE_TYPE_PRINTABLE) {
+                    int printable = 1;
+                    for (int k = 0; k < 12; k++)
+                        if (wire[k] < 0x20 || wire[k] > 0x7E) printable = 0;
+                    check_true("PRINTABLE first 12 nonce bytes all printable", printable);
+                } else if (tp.nonce_type == MIERU_NONCE_TYPE_PRINTABLE_SUBSET) {
+                    int in_set = 1;
+                    for (int k = 0; k < 12; k++)
+                        if (memchr(common64, wire[k], 64) == NULL) in_set = 0;
+                    check_true("PRINTABLE_SUBSET first 12 bytes from Common64Set", in_set);
+                }
+                mieru_cipher_nonce_user_hint("alice", wire, want_hint);
+                check_bytes("hint computed after prefix rewrite",
+                            wire + MIERU_NONCE_LEN - 4, want_hint, 4);
+            } else {
+                uint8_t expected_nonce[MIERU_NONCE_LEN];
+                memcpy(expected_nonce, first_nonce, MIERU_NONCE_LEN);
+                for (size_t step = 0; step < s; step++) {
+                    for (int k = MIERU_NONCE_LEN - 1; k >= 0; k--) {
+                        expected_nonce[k]++;
+                        if (expected_nonce[k] != 0) break;
+                    }
+                }
+                check_bytes("implicit nonce advanced by +s after first rewrite",
+                            enc.implicit_nonce, expected_nonce, MIERU_NONCE_LEN);
+            }
+        }
+        mieru_cipher_clean(&enc);
+        mieru_cipher_clean(&dec);
+    }
+
+    /* FIXED nonce prefix: single 12-byte entry and multi-entry selection. */
+    for (int multi = 0; multi < 2; multi++) {
+        mieru_cipher_t enc, dec;
+        mieru_traffic_pattern_init_default(&tp);
+        tp.enabled = 1;
+        tp.nonce_type = MIERU_NONCE_TYPE_FIXED;
+        tp.nonce_n_fixed = multi ? 2 : 1;
+        memcpy(tp.nonce_fixed[0].bytes, prefix12, 12);
+        tp.nonce_fixed[0].len = 12;
+        tp.nonce_fixed[1].len = 4;
+        tp.nonce_fixed[1].bytes[0] = 0xde;
+        tp.nonce_fixed[1].bytes[1] = 0xad;
+        tp.nonce_fixed[1].bytes[2] = 0xbe;
+        tp.nonce_fixed[1].bytes[3] = 0xef;
+
+        mieru_cipher_init_rc("", "fixed tcp enc", &enc);
+        mieru_cipher_init_rc("", "fixed tcp dec", &dec);
+        mieru_cipher_set_nonce_pattern(&enc, &tp);
+        for (int s = 0; s < 12; s++) {
+            uint8_t wire[128], plain[128];
+            size_t wlen = 0, plen = 0;
+            check_int("fixed enc", mieru_cipher_encrypt(&enc, (const uint8_t *)"abc", 3,
+                                                       wire, &wlen), 0);
+            check_int("fixed dec", mieru_cipher_decrypt(&dec, wire, wlen, plain, &plen), 0);
+            if (s == 0) {
+                if (!multi) {
+                    check_bytes("FIXED single prefix first 12 bytes exact",
+                                wire, prefix12, 12);
+                } else {
+                    int match = (memcmp(wire, prefix12, 12) == 0) ||
+                                (wire[0] == 0xde && wire[1] == 0xad &&
+                                 wire[2] == 0xbe && wire[3] == 0xef);
+                    check_true("FIXED multi prefix chosen from configured list", match);
+                }
+            }
+        }
+        mieru_cipher_clean(&enc);
+        mieru_cipher_clean(&dec);
+    }
+
+    /* min_len > max_len clamps to max_len for PRINTABLE: verify rewritten
+     * character range AND full round-trip decryption over multiple segments. */
+    {
+        mieru_cipher_t enc, dec;
+        mieru_traffic_pattern_init_default(&tp);
+        tp.enabled = 1;
+        tp.nonce_type = MIERU_NONCE_TYPE_PRINTABLE;
+        tp.nonce_min_len = 10;
+        tp.nonce_max_len = 4;
+        mieru_cipher_init_rc("clampuser", "clamp enc", &enc);
+        mieru_cipher_init_rc("clampuser", "clamp dec", &dec);
+        mieru_cipher_set_nonce_pattern(&enc, &tp);
+        for (int s = 0; s < 6; s++) {
+            static const char msg[] = "clamp-roundtrip-body";
+            uint8_t wire[128], plain[128];
+            size_t wlen = 0, plen = 0, off = s == 0 ? 24 : 0;
+            check_int("clamped rewrite encrypt",
+                      mieru_cipher_encrypt(&enc, (const uint8_t *)msg, sizeof(msg), wire, &wlen), 0);
+            check_size("clamped rewrite wire size", wlen, sizeof(msg) + 16 + off);
+            if (s == 0) {
+                int printable = 1;
+                for (int k = 0; k < 4; k++)
+                    if (wire[k] < 0x20 || wire[k] > 0x7E) printable = 0;
+                check_true("clamped rewrite first 4 nonce bytes printable", printable);
+            }
+            check_int("clamped rewrite decrypt roundtrip",
+                      mieru_cipher_decrypt(&dec, wire, wlen, plain, &plen), 0);
+            check_size("clamped rewrite plaintext size", plen, sizeof(msg));
+            check_bytes("clamped rewrite plaintext match", plain, (const uint8_t *)msg, sizeof(msg));
+        }
+        mieru_cipher_clean(&enc);
+        mieru_cipher_clean(&dec);
+    }
+
+    /* Explicit min_len=0, max_len=0: zero-byte rewrite still encrypts validly. */
+    {
+        mieru_cipher_t enc, dec;
+        mieru_traffic_pattern_init_default(&tp);
+        tp.enabled = 1;
+        tp.nonce_type = MIERU_NONCE_TYPE_PRINTABLE;
+        tp.nonce_min_len = 0;
+        tp.nonce_max_len = 0;
+        mieru_cipher_init_rc("zero", "zero-len enc", &enc);
+        mieru_cipher_init_rc("zero", "zero-len dec", &dec);
+        mieru_cipher_set_nonce_pattern(&enc, &tp);
+        for (int s = 0; s < 4; s++) {
+            uint8_t wire[96], plain[96];
+            size_t wlen = 0, plen = 0;
+            check_int("zero-len PRINTABLE encrypt",
+                      mieru_cipher_encrypt(&enc, (const uint8_t *)"abc", 3, wire, &wlen), 0);
+            check_int("zero-len PRINTABLE decrypt",
+                      mieru_cipher_decrypt(&dec, wire, wlen, plain, &plen), 0);
+            check_true("zero-len PRINTABLE roundtrip",
+                       plen == 3 && memcmp(plain, "abc", 3) == 0);
+        }
+        mieru_cipher_clean(&enc);
+        mieru_cipher_clean(&dec);
+    }
+
+    /* M3 invalid FIXED effective prefix len 13 and 24 rejected safely without
+     * modifying output, outlen or cipher state. */
+    for (int bad_len_idx = 0; bad_len_idx < 2; bad_len_idx++) {
+        uint8_t lens[2] = {13, 24};
+        mieru_cipher_t c, before;
+        uint8_t out[128], out_before[128];
+        size_t outlen = 0x77;
+        mieru_traffic_pattern_init_default(&tp);
+        tp.enabled = 1;
+        tp.nonce_type = MIERU_NONCE_TYPE_FIXED;
+        tp.nonce_n_fixed = 1;
+        tp.nonce_fixed[0].len = lens[bad_len_idx];
+        memset(tp.nonce_fixed[0].bytes, 0x42, sizeof(tp.nonce_fixed[0].bytes));
+        mieru_cipher_init_rc("", "bad fixed len", &c);
+        mieru_cipher_set_nonce_pattern(&c, &tp);
+        before = c;
+        memset(out, 0xA5, sizeof(out));
+        memcpy(out_before, out, sizeof(out));
+        check_int("invalid FIXED prefix len encrypt returns -1",
+                  mieru_cipher_encrypt(&c, (const uint8_t *)"data", 4, out, &outlen), -1);
+        check_true("invalid FIXED prefix len leaves out/outlen untouched",
+                   outlen == 0x77 && memcmp(out, out_before, sizeof(out)) == 0);
+        check_true("invalid FIXED prefix len leaves cipher state unchanged",
+                   memcmp(&c, &before, sizeof(c)) == 0);
+        /* Also rejected in stateless UDP mode. */
+        c.stateless_nonce = 1;
+        before = c;
+        check_int("invalid FIXED prefix len stateless returns -1",
+                  mieru_cipher_encrypt(&c, (const uint8_t *)"data", 4, out, &outlen), -1);
+        check_true("invalid FIXED prefix len stateless leaves state unchanged",
+                   memcmp(&c, &before, sizeof(c)) == 0);
+        mieru_cipher_clean(&c);
+    }
+
+    /* Failure must not commit nonce_pattern_applied, has_implicit_nonce or nonce. */
+    {
+        mieru_cipher_t c, before;
+        mieru_traffic_pattern_init_default(&tp);
+        tp.enabled = 1;
+        tp.nonce_type = MIERU_NONCE_TYPE_FIXED;
+        tp.nonce_n_fixed = 1;
+        tp.nonce_fixed[0].len = 12;
+        memcpy(tp.nonce_fixed[0].bytes, prefix12, 12);
+        mieru_cipher_init_rc("", "fail-state", &c);
+        mieru_cipher_set_nonce_pattern(&c, &tp);
+        c.stateless_nonce = 1;
+        before = c;
+        size_t outlen = 0x1234;
+        uint8_t out[64];
+        check_int("precheck failure returns -1 in stateless mode",
+                  mieru_cipher_encrypt(&c, (const uint8_t *)"x", SIZE_MAX, out, &outlen), -1);
+        check_true("precheck failure preserves cipher state and outlen",
+                   outlen == 0x1234 && memcmp(&c, &before, sizeof(c)) == 0);
+
+        mieru_cipher_init_rc("", "clean check", &c);
+        check_true("mieru_cipher_init resets traffic pattern fields",
+                   c.traffic_pattern == NULL && c.stateless_nonce == 0 &&
+                   c.nonce_pattern_applied == 0);
+    }
+
+    /* NULL tp clears nonce pattern; min=max=0 rewrites nothing. */
+    {
+        mieru_cipher_t c;
+        mieru_cipher_init_rc("", "null tp", &c);
+        mieru_cipher_set_nonce_pattern(&c, &tp);
+        mieru_cipher_set_nonce_pattern(&c, NULL);
+        check_true("set_nonce_pattern(NULL) clears pointer and applied flag",
+                   c.traffic_pattern == NULL && c.nonce_pattern_applied == 0);
+        mieru_cipher_set_nonce_pattern(NULL, &tp); /* NULL-safe */
+        mieru_cipher_clean(&c);
+    }
+}
+
+static void test_nonce_pattern_udp_stateless(void) {
+    static const uint8_t prefix12[12] = {
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+        0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98
+    };
+    mieru_traffic_pattern_t tp;
+    mieru_cipher_t enc;
+    uint8_t w1[128], w2[128], w3[128], plain[128];
+    size_t l1 = 0, l2 = 0, l3 = 0, plen = 0;
+
+    mieru_traffic_pattern_init_default(&tp);
+    tp.enabled = 1;
+    tp.nonce_type = MIERU_NONCE_TYPE_FIXED;
+    tp.nonce_apply_to_all_udp = 0;
+    tp.nonce_n_fixed = 1;
+    tp.nonce_fixed[0].len = 12;
+    memcpy(tp.nonce_fixed[0].bytes, prefix12, 12);
+
+    /* apply_to_all_udp = 0: only first packet rewritten. */
+    mieru_cipher_init_rc("", "udp stateless", &enc);
+    enc.stateless_nonce = 1;
+    mieru_cipher_set_nonce_pattern(&enc, &tp);
+    check_int("udp pkt1 enc", mieru_cipher_encrypt(&enc, (const uint8_t *)"first", 5, w1, &l1), 0);
+    check_int("udp pkt2 enc", mieru_cipher_encrypt(&enc, (const uint8_t *)"second", 6, w2, &l2), 0);
+    check_size("udp pkt1 wire len", l1, 24 + 5 + 16);
+    check_size("udp pkt2 wire len", l2, 24 + 6 + 16);
+    check_bytes("udp pkt1 fixed prefix applied", w1, prefix12, 12);
+    check_true("udp pkt2 falls back to unmodified random nonce prefix",
+               memcmp(w2, prefix12, 12) != 0);
+    check_true("udp stateless nonces differ across packets",
+               memcmp(w1, w2, MIERU_NONCE_LEN) != 0);
+    check_int("udp stateless does not set has_implicit_nonce", enc.has_implicit_nonce, 0);
+    check_int("udp stateless commits nonce_pattern_applied", enc.nonce_pattern_applied, 1);
+    check_int("udp pkt1 stateless decrypt",
+              mieru_cipher_decrypt_with_nonce(enc.key, w1, l1, plain, &plen), 0);
+    check_true("udp pkt1 plaintext", plen == 5 && memcmp(plain, "first", 5) == 0);
+    check_int("udp pkt2 stateless decrypt",
+              mieru_cipher_decrypt_with_nonce(enc.key, w2, l2, plain, &plen), 0);
+    check_true("udp pkt2 plaintext", plen == 6 && memcmp(plain, "second", 6) == 0);
+    mieru_cipher_clean(&enc);
+
+    /* apply_to_all_udp = 1: every packet rewritten with fresh random nonces. */
+    tp.nonce_apply_to_all_udp = 1;
+    mieru_cipher_init_rc("", "udp stateless all", &enc);
+    enc.stateless_nonce = 1;
+    mieru_cipher_set_nonce_pattern(&enc, &tp);
+    check_int("udp all pkt1", mieru_cipher_encrypt(&enc, (const uint8_t *)"aaa", 3, w1, &l1), 0);
+    check_int("udp all pkt2", mieru_cipher_encrypt(&enc, (const uint8_t *)"bbb", 3, w2, &l2), 0);
+    check_int("udp all pkt3", mieru_cipher_encrypt(&enc, (const uint8_t *)"ccc", 3, w3, &l3), 0);
+    check_bytes("udp all pkt1 prefix", w1, prefix12, 12);
+    check_bytes("udp all pkt2 prefix", w2, prefix12, 12);
+    check_bytes("udp all pkt3 prefix", w3, prefix12, 12);
+    check_true("udp all nonces remain pairwise random",
+               memcmp(w1, w2, 24) != 0 && memcmp(w2, w3, 24) != 0 &&
+               memcmp(w1, w3, 24) != 0);
+    check_int("udp all pkt3 decrypt",
+              mieru_cipher_decrypt_with_nonce(enc.key, w3, l3, plain, &plen), 0);
+    check_true("udp all pkt3 plaintext", plen == 3 && memcmp(plain, "ccc", 3) == 0);
+    mieru_cipher_clean(&enc);
+
+    /* FIXED with zero custom prefixes behaves as RANDOM (no rewrite). */
+    mieru_traffic_pattern_init_default(&tp);
+    tp.enabled = 1;
+    tp.nonce_type = MIERU_NONCE_TYPE_FIXED;
+    tp.nonce_n_fixed = 0;
+    mieru_cipher_init_rc("", "udp fixed empty", &enc);
+    enc.stateless_nonce = 1;
+    mieru_cipher_set_nonce_pattern(&enc, &tp);
+    check_int("fixed empty prefixes encrypt",
+              mieru_cipher_encrypt(&enc, (const uint8_t *)"zz", 2, w1, &l1), 0);
+    check_int("fixed empty prefixes decrypt",
+              mieru_cipher_decrypt_with_nonce(enc.key, w1, l1, plain, &plen), 0);
+    check_true("fixed empty prefixes roundtrip", plen == 2 && memcmp(plain, "zz", 2) == 0);
+    mieru_cipher_clean(&enc);
+}
+
 int main(void) {
     /* 在任何 libsodium 调用之前完成 sodium_init()（修复轮 1 Minor）。 */
     if (sodium_init() < 0) {
@@ -444,6 +773,8 @@ int main(void) {
     test_encrypt_length_reject();
     test_nonce_wraparound();
     test_clean_zeroed();
+    test_nonce_pattern_tcp();
+    test_nonce_pattern_udp_stateless();
 
     if (failures) {
         printf("%d test(s) FAILED\n", failures);

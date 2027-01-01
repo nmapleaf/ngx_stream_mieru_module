@@ -434,9 +434,13 @@ ptrdiff_t mieru_usession_write(mieru_usession_t *s, const uint8_t *data,
     int fragment = low ? mieru_low_entropy_fragment_size(s->mtu,
                                 s->config.low_entropy_mode) : s->mtu - 88;
     if (fragment <= 0) return -1;
+    /* 单 PDU 最多 256 片：fragment 倒计时 0..255 不截断，且 count <= 256
+     * 远小于 4096 队列容量，保证空队列总能容纳至少一个完整 PDU。 */
+    size_t max_chunk = (size_t)fragment * 256U;
+    if (max_chunk > MIERU_MAX_PAYLOAD) max_chunk = MIERU_MAX_PAYLOAD;
     while (done < len) {
         size_t chunk = len - done;
-        if (chunk > MIERU_MAX_PAYLOAD) chunk = MIERU_MAX_PAYLOAD;
+        if (chunk > max_chunk) chunk = max_chunk;
         size_t count = (chunk - 1) / (size_t)fragment + 1;
         if (mieru_useg_remaining(s->send_queue) <= count)
             return done ? (ptrdiff_t)done : MIERU_USESSION_EAGAIN;

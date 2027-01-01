@@ -6,9 +6,11 @@
  * timeout behavior must not leak into this component.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../src/mieru_session.h"
+#include "../src/mieru_traffic_pattern.h"
 
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -1175,6 +1177,190 @@ static void test_rejected_connect_accounting(void) {
     }
 }
 
+
+static void test_low_entropy_send_config_and_switch(void) {
+    mieru_session_t s;
+    callback_log_t log;
+    mieru_session_output_t out;
+    mieru_data_meta_t meta;
+    uint8_t *big = malloc(70000);
+    uint8_t *joined = malloc(70000);
+    size_t out_count, total;
+
+    check_true("LE test buffers allocated", big != NULL && joined != NULL);
+    if (big == NULL || joined == NULL) {
+        free(big);
+        free(joined);
+        return;
+    }
+    for (size_t i = 0; i < 70000; i++) big[i] = (uint8_t)(i * 131u + 7u);
+
+    /* Validation of set_low_entropy arguments and state preservation. */
+    check_long("set_low_entropy NULL session",
+               mieru_session_set_low_entropy(NULL, 1, 1, 0),
+               MIERU_SESSION_ERR_INVALID);
+    check_long("init session for LE config", init_session(&s, &log, 301, 100),
+               MIERU_SESSION_OK);
+    check_long("LE mode 0 invalid when enabled",
+               mieru_session_set_low_entropy(&s, 1, 0, 0),
+               MIERU_SESSION_ERR_INVALID);
+    check_long("LE mode 5 invalid when enabled",
+               mieru_session_set_low_entropy(&s, 1, 5, 0),
+               MIERU_SESSION_ERR_INVALID);
+    check_long("LE rotation 17 invalid",
+               mieru_session_set_low_entropy(&s, 1, 1, 17),
+               MIERU_SESSION_ERR_INVALID);
+    check_long("LE rotation 241 invalid",
+               mieru_session_set_low_entropy(&s, 1, 1, 241),
+               MIERU_SESSION_ERR_INVALID);
+    check_true("failed set_low_entropy leaves config disabled",
+               s.low_entropy_enabled == 0 && s.low_entropy_mode == 0 &&
+               s.low_entropy_mask_rotation == 0);
+    check_long("LE mode 4 normalizes to 3 on set",
+               mieru_session_set_low_entropy(&s, 1, 4, 32), MIERU_SESSION_OK);
+    check_true("LE mode 4 stored as mode 3 rot 32",
+               s.low_entropy_enabled == 1 && s.low_entropy_mode == 3 &&
+               s.low_entropy_mask_rotation == 32);
+    check_long("disable LE clears fields",
+               mieru_session_set_low_entropy(&s, 0, 0, 0), MIERU_SESSION_OK);
+    check_true("LE fields cleared", s.low_entropy_enabled == 0 &&
+               s.low_entropy_mode == 0 && s.low_entropy_mask_rotation == 0);
+    mieru_session_destroy(&s);
+
+    /* Mode 32: protocol 7 before client protocol 10, protocol 11 after. */
+    check_long("establish session for LE switch",
+               establish_session(&s, &log, 302, 200), MIERU_SESSION_OK);
+    check_long("configure mode 32 LE rotation 16",
+               mieru_session_set_low_entropy(&s, 1, 1, 16), MIERU_SESSION_OK);
+    check_long("queue 40000 before client LE",
+               mieru_session_queue_upstream_data(&s, big, 40000, 0, 201),
+               MIERU_SESSION_OK);
+    out_count = 0;
+    total = 0;
+    while (mieru_session_pop_output(&s, &out, 202) == MIERU_SESSION_OK) {
+        check_long("pre-LE segment is ordinary protocol 7", out.protocol,
+                   MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT);
+        check_true("pre-LE segment has no LE fields",
+                   out.low_entropy_mode == 0 && out.le_extracted_len == 0);
+        check_true("pre-LE default fragment <= 32768",
+                   out.payload_len <= MIERU_MAX_PAYLOAD);
+        total += out.payload_len;
+        out_count++;
+        mieru_session_output_release(&out);
+    }
+    check_long("pre-LE total payload bytes", total, 40000);
+    check_long("pre-LE 32768+7232 split count", out_count, 2);
+
+    /* Invalid LE metadata rejected and does not set client_use_low_entropy. */
+    meta = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER_LOW_ENTROPY,
+                     s.id, 1, 0, 4096, 0, 16);
+    meta.le_extracted_len = 15; /* mismatch against 16-byte payload */
+    check_long("mismatched le_extracted_len rejected",
+               mieru_session_handle_data(&s, &meta, big, 16, 203),
+               MIERU_SESSION_ERR_PROTOCOL);
+    check_long("failed protocol 10 does not set client_use_low_entropy",
+               s.client_use_low_entropy, 0);
+    mieru_session_destroy(&s);
+
+    check_long("re-establish session after invalid meta failure",
+               establish_session(&s, &log, 303, 300), MIERU_SESSION_OK);
+    check_long("re-configure mode 32 LE",
+               mieru_session_set_low_entropy(&s, 1, 1, 16), MIERU_SESSION_OK);
+    meta = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER_LOW_ENTROPY,
+                     s.id, 1, 0, 4096, 0, 16);
+    check_long("valid client protocol 10 accepted",
+               mieru_session_handle_data(&s, &meta, big, 16, 301),
+               MIERU_SESSION_OK);
+    check_long("client_use_low_entropy set after valid protocol 10",
+               s.client_use_low_entropy, 1);
+
+    /* max_fragment_payload = 0 clamps to LE32 32764 cap. */
+    check_long("queue 70000 under LE mode 32 default fragment",
+               mieru_session_queue_upstream_data(&s, big, 70000, 0, 302),
+               MIERU_SESSION_OK);
+    total = 0;
+    out_count = 0;
+    while (mieru_session_pop_output(&s, &out, 303) == MIERU_SESSION_OK) {
+        check_long("post-LE segment protocol is 11", out.protocol,
+                   MIERU_PROTOCOL_DATA_SERVER_TO_CLIENT_LOW_ENTROPY);
+        check_true("LE32 fragment part_len <= 32764",
+                   out.payload_len <= MIERU_MAX_PAYLOAD_LE32);
+        check_true("LE32 output fields populated",
+                   out.le_extracted_len == out.payload_len &&
+                   out.low_entropy_mode == 1 &&
+                   out.low_entropy_mask_rotation == 16);
+        check_true("LE32 payload bytes match source prefix/slice",
+                   memcmp(out.payload, big + total, out.payload_len) == 0);
+        memcpy(joined + total, out.payload, out.payload_len);
+        total += out.payload_len;
+        out_count++;
+        mieru_session_output_release(&out);
+    }
+    check_long("LE32 default 70000 total reassembled", total, 70000);
+    check_long("LE32 default 70000 split into 3 fragments", out_count, 3);
+    check_bytes("LE32 reassembled payload identical", joined, big, 70000);
+
+    /* Oversized max_fragment_payload is clamped to le_cap; explicit smaller
+     * max_fragment_payload still fragments and counts down per PDU. */
+    check_long("queue 32764 with max_fragment 50000 clamps to 32764",
+               mieru_session_queue_upstream_data(&s, big, 32764, 50000, 304),
+               MIERU_SESSION_OK);
+    check_long("one LE32 segment for 32764 even with 50000 hint",
+               mieru_session_output_count(&s), 1);
+    while (mieru_session_pop_output(&s, &out, 305) == MIERU_SESSION_OK) {
+        check_long("clamped 32764 single part len", out.payload_len, 32764);
+        mieru_session_output_release(&out);
+    }
+    check_long("queue 40000 with max_fragment 20000",
+               mieru_session_queue_upstream_data(&s, big, 40000, 20000, 306),
+               MIERU_SESSION_OK);
+    {
+        uint8_t expected_frag[3] = {1, 0, 0};
+        size_t idx = 0;
+        while (mieru_session_pop_output(&s, &out, 307) == MIERU_SESSION_OK) {
+            if (idx < 3) {
+                check_long("LE32 20000-fragment protocol 11", out.protocol, 11);
+                check_long("LE32 20000-fragment countdown", out.fragment,
+                           expected_frag[idx]);
+                check_true("LE32 20000-fragment part <= 20000",
+                           out.payload_len <= 20000);
+            }
+            idx++;
+            mieru_session_output_release(&out);
+        }
+        check_long("40000 with 20000 max_fragment yields 3 parts", idx, 3);
+    }
+    mieru_session_destroy(&s);
+
+    /* Mode 48 uses 32768 fragment cap. */
+    check_long("establish session for LE48",
+               establish_session(&s, &log, 304, 400), MIERU_SESSION_OK);
+    check_long("set LE mode 48", mieru_session_set_low_entropy(&s, 1, 3, 240),
+               MIERU_SESSION_OK);
+    meta = data_meta(MIERU_PROTOCOL_DATA_CLIENT_TO_SERVER_LOW_ENTROPY,
+                     s.id, 1, 0, 4096, 0, 8);
+    check_long("feed protocol 10 for LE48", mieru_session_handle_data(
+                   &s, &meta, big, 8, 401), MIERU_SESSION_OK);
+    check_long("queue 40000 LE48", mieru_session_queue_upstream_data(
+                   &s, big, 40000, 0, 402), MIERU_SESSION_OK);
+    check_long("LE48 first part uses 32768", (long)mieru_session_output_count(&s), 2);
+    check_long("pop LE48 part 0", mieru_session_pop_output(&s, &out, 403),
+               MIERU_SESSION_OK);
+    check_true("LE48 part 0 metadata",
+               out.protocol == 11 && out.payload_len == MIERU_MAX_PAYLOAD &&
+               out.low_entropy_mode == 3 && out.low_entropy_mask_rotation == 240 &&
+               out.le_extracted_len == MIERU_MAX_PAYLOAD);
+    mieru_session_output_release(&out);
+    check_long("pop LE48 part 1", mieru_session_pop_output(&s, &out, 404),
+               MIERU_SESSION_OK);
+    check_long("LE48 part 1 size 7232", out.payload_len, 7232);
+    mieru_session_output_release(&out);
+    mieru_session_destroy(&s);
+
+    free(big);
+    free(joined);
+}
+
 int main(void) {
     test_rejected_connect_accounting();
     test_rejected_command_accounting();
@@ -1188,6 +1374,7 @@ int main(void) {
     test_callback_reentry();
     test_invalid_initialization();
 
+    test_low_entropy_send_config_and_switch();
     if (failures != 0) {
         printf("%d session test(s) failed\n", failures);
         return 1;
